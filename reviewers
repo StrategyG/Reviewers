@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+ops/secrets/*.txt
+node_modules/
+storage/private_bucket/
+storage/tmp/
+storage/tmp_render/
+storage/backups/
+storage/studio_state.json
+db/studio_state.json
+*.log
