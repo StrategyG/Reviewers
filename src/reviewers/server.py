@@ -1,7 +1,10 @@
 """MCP protocol adapter. Domain logic lives in core.py."""
 import json
 from mcp.server.fastmcp import FastMCP
-from .core import (create_project,list_projects,get_project,register_source,list_sources,add_requirement,list_requirements,propose_plan,validate_plan,approve_plan,prepare_generation_task,get_context_bundle,submit_generated_document,get_documents,validate_document,approve_document_revision)
+from .core import (create_project,list_projects,get_project,register_source,list_sources,add_requirement,
+                   list_requirements,validate_plan,prepare_generation_task,get_context_bundle,
+                   submit_generated_document,get_documents,validate_document,approve_document_revision)
+from .plan_engine import propose_plan,submit_document_plan,approve_plan
 mcp=FastMCP("Universal Document Generation MCP")
 @mcp.tool()
 def create_project_tool(title:str,brief:str,language:str="en")->dict:
@@ -36,16 +39,20 @@ def propose_document_plan(project_id:str)->dict:
     """Propose a project-specific starter plan based on explicit requirements; not auto-approved."""
     return propose_plan(project_id)
 @mcp.tool()
+def submit_document_plan_tool(project_id:str,plan_json:str)->dict:
+    """Submit a host-proposed dynamic plan as a DRAFT; normalize and validate before saving."""
+    return submit_document_plan(project_id,plan_json)
+@mcp.tool()
 def validate_document_plan(plan_json:str)->dict:
     """Validate document codes, paths, dangling dependencies and dependency cycles."""
     return validate_plan(json.loads(plan_json))
 @mcp.tool()
 def approve_document_plan_tool(project_id:str,plan_id:str,actor:str)->dict:
-    """Approve an exact plan after validation. Actor identity must be governed by deployment authentication."""
+    """Approve an exact plan only when mandatory requirements are mapped."""
     return approve_plan(project_id,plan_id,actor)
 @mcp.tool()
 def prepare_generation_task_tool(project_id:str,plan_id:str,document_code:str,source_ids:list[str]=[])->dict:
-    """Prepare immutable host-assisted context for one approved plan node and explicitly selected sources."""
+    """Prepare immutable host-assisted context for one approved plan node and selected sources."""
     return prepare_generation_task(project_id,plan_id,document_code,source_ids)
 @mcp.tool()
 def get_context_bundle_tool(project_id:str,context_bundle_id:str)->dict:
