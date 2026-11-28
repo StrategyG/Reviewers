@@ -84,7 +84,7 @@ form `[code] message`, using the same codes as the REST API
 | `get_brief` | any member | Brief + current revision |
 | `update_brief` | OWNER/ADMIN/EDITOR | Save a brief; only given fields change, rest carried over; new immutable revision each save |
 | `list_sources` | any member | Sources with authority class + checksums |
-| `add_source` | OWNER/ADMIN/EDITOR | Add a source: inline `content` (file source) or `reference_url`; `authority` is mandatory (PRIMARY / REFERENCE / EXAMPLE_ONLY / CONSTRAINT / UNTRUSTED) |
+| `add_source` | OWNER/ADMIN/EDITOR | Add a source: inline `content` (file source) or `reference_url`; `authority` is mandatory (PRIMARY / REFERENCE / EXAMPLE_ONLY / CONSTRAINT / UNTRUSTED); inline content is capped at 10 MB, same as the HTTP upload |
 | `propose_plan` | OWNER/ADMIN/EDITOR | Deterministic plan proposal from the active brief (not an AI call) |
 | `get_plan` | any member | Plan with nodes, dependencies, summary, validation |
 | `approve_plan` | OWNER/ADMIN | Approve a DRAFT plan (frozen; later changes are a new revision) |
@@ -97,8 +97,8 @@ form `[code] message`, using the same codes as the REST API
 | `list_findings` | any member | Findings of the latest validation run (empty before the first run) |
 | `mark_ready_for_export` | OWNER/ADMIN/EDITOR | READY_FOR_EXPORT when the release threshold passes, else 409-style error listing blockers |
 | `submit_review` | OWNER/ADMIN/EDITOR | Submit one exact revision for review, assign a reviewer |
-| `decide_review` | assigned reviewer or OWNER/ADMIN | APPROVE / REQUEST_CHANGES / COMMENT; APPROVE binds to the exact revision |
-| `create_waiver` | OWNER/ADMIN | Waiver with reason + scope (FINDING / RULE / DOCUMENT) |
+| `decide_review` | assigned reviewer or OWNER/ADMIN | APPROVE / REQUEST_CHANGES / COMMENT; APPROVE binds to the exact revision. A reviewer may not approve their own revision (403), except a project OWNER — an OWNER self-approval is recorded explicitly as `self_approval_override` in the audit detail |
+| `create_waiver` | OWNER/ADMIN | Waiver with reason + scope (FINDING / RULE / DOCUMENT); optional `target_revision_id` binds the waiver to one exact revision — it never waives the same finding on a later revision |
 | `create_export` | OWNER/ADMIN/EXPORTER | Immutable versioned ZIP (real SHA-256 manifest); required docs must be ready or the export is blocked with the blocker list |
 | `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) |
 | `get_job` | any member | Generation job status, per-document items, error |

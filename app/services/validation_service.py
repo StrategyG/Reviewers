@@ -48,6 +48,7 @@ from sqlalchemy.orm import Session
 from app.domain.enums import (
     AuditEventType,
     DocumentStatus,
+    PlanStatus,
     ValidationSeverity,
     ValidationStatus,
 )
@@ -954,10 +955,49 @@ def _unwaived_blocking_findings(db: Session, run: ValidationRun) -> list[Validat
     return out
 
 
+def _latest_approved_plan(db: Session, project_id: uuid.UUID) -> DocumentPlan | None:
+    """Latest APPROVED plan for a project (m2, PR #1: both the
+    readiness gate and the export gate use this plan — never the
+    newest plan whatever its status, which may be a superseding
+    DRAFT). None when no plan has been approved yet."""
+    return db.execute(
+        select(DocumentPlan).where(
+            DocumentPlan.project_id == project_id,
+            DocumentPlan.status == PlanStatus.APPROVED,
+        ).order_by(DocumentPlan.version.desc())
+    ).scalars().first()
+
+
+def _plan_for_readiness(db: Session, document: Document) -> DocumentPlan | None:
+    """Plan whose node governs a document's readiness (m2, PR #1):
+    the latest APPROVED plan when it contains this document's node,
+    else the document's own plan (e.g. a document generated from a
+    draft plan with allow_unapproved_plan, before any approval)."""
+    own = db.get(DocumentPlan, document.plan_id) if document.plan_id else None
+    approved = _latest_approved_plan(db, document.project_id)
+    if approved is not None and approved.id != (own.id if own else None):
+        node_in_approved = db.execute(
+            select(DocumentNode).where(
+                DocumentNode.plan_id == approved.id, DocumentNode.node_id == document.node_id
+            )
+        ).scalar_one_or_none()
+        if node_in_approved is not None:
+            return approved
+    return own
+
+
 def evaluate_document_readiness(db: Session, document: Document) -> dict:
-    """Blockers for ONE document becoming READY_FOR_EXPORT."""
+    """Blockers for ONE document becoming READY_FOR_EXPORT.
+
+    Unified gate (m2, PR #1): approval is required only when the
+    node's ``approval_required`` is true, and the node is read from
+    the latest APPROVED plan (see ``_plan_for_readiness``). The
+    export gate (``export_service.check_document_exportable``)
+    applies exactly the same rule, so a document that is READY can
+    be exported and an exportable document is READY.
+    """
     blockers: list[dict] = []
-    plan = db.get(DocumentPlan, document.plan_id) if document.plan_id else None
+    plan = _plan_for_readiness(db, document)
     node = None
     if plan is not None:
         node = db.execute(
@@ -1031,17 +1071,19 @@ def evaluate_document_readiness(db: Session, document: Document) -> dict:
 
 
 def evaluate_project_readiness(db: Session, project: Project) -> dict:
-    """Blockers for the whole project becoming READY_FOR_EXPORT."""
-    plans = db.execute(
-        select(DocumentPlan).where(DocumentPlan.project_id == project.id)
-        .order_by(DocumentPlan.version.desc())
-    ).scalars().all()
-    if not plans:
+    """Blockers for the whole project becoming READY_FOR_EXPORT.
+
+    Unified gate (m2, PR #1): evaluated against the latest APPROVED
+    plan — the same plan the export gate packages — never the newest
+    plan whatever its status. A newer DRAFT plan (e.g. a proposed
+    v2 not yet approved) therefore does not move the readiness goalposts.
+    """
+    plan = _latest_approved_plan(db, project.id)
+    if plan is None:
         return {"ready": False, "blockers": [{
             "type": "missing_plan", "severity": "CRITICAL", "document_id": None,
-            "node_id": None, "message": "project has no document plan",
+            "node_id": None, "message": "project has no approved document plan",
         }], "documents": []}
-    plan = plans[0]
     nodes = db.execute(
         select(DocumentNode).where(DocumentNode.plan_id == plan.id)
         .order_by(DocumentNode.node_id)

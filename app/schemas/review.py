@@ -66,6 +66,9 @@ class WaiverCreateRequest(BaseModel):
     scope_finding_id: uuid.UUID | None = None
     scope_rule_id: str | None = None
     scope_document_id: uuid.UUID | None = None
+    # m4 (PR #1): bind the waiver to one exact revision; when set,
+    # only findings on that revision are waived.
+    target_revision_id: uuid.UUID | None = None
 
 
 class WaiverResponse(BaseModel):
@@ -75,6 +78,7 @@ class WaiverResponse(BaseModel):
     scope_finding_id: uuid.UUID | None
     scope_rule_id: str | None
     scope_document_id: uuid.UUID | None
+    target_revision_id: uuid.UUID | None = None
     scope: dict
     reason: str
     approver_id: uuid.UUID

@@ -27,22 +27,40 @@ cd "$REPO_DIR"
 BACKUP_DIR="$REPO_DIR/backups"
 mkdir -p "$BACKUP_DIR"
 
-# Parse DATABASE_URL from .env without printing it.
-DATABASE_URL="$(python3 -c "
-import re
+# Parse DATABASE_URL from .env into separate connection fields.
+# The password is NEVER passed on a command line (m8, PR #1): it
+# would be visible to anyone who can read the process list. Instead
+# it is exported as PGPASSWORD (visible only in the process's own
+# environment, same user) and pg_dump/psql connect with -h/-p/-U/-d.
+# The URL itself is never printed and never used as an argument.
+IFS=$'\x1f' read -r DB_USER DB_PASSWORD DB_HOST DB_PORT DB_NAME \
+    <<< "$(python3 -c "
+import re, sys
+from urllib.parse import unquote, urlparse
+url = None
 for line in open('.env'):
-    m = re.match(r'DATABASE_URL=(.+)\s*$', line.strip())
+    m = re.match(r'DATABASE_URL=(.+)\s*\$', line.strip())
     if m:
-        print(m.group(1).strip())
+        url = m.group(1).strip()
         break
-")"
-if [ -z "$DATABASE_URL" ]; then
+if not url:
+    sys.exit(1)
+u = urlparse(url.replace('postgresql+psycopg', 'postgresql', 1))
+print('\x1f'.join([
+    unquote(u.username or ''),
+    unquote(u.password or ''),
+    u.hostname or 'localhost',
+    str(u.port or 5432),
+    (u.path or '/gde').lstrip('/'),
+]))")"
+if [ -z "${DB_NAME:-}" ]; then
     echo "ERROR: DATABASE_URL not found in .env" >&2
     exit 1
 fi
-# pg_dump/psql do not understand SQLAlchemy's `postgresql+psycopg://`
-# scheme — strip the driver suffix for the CLI tools.
-DATABASE_URL="${DATABASE_URL/postgresql+psycopg/postgresql}"
+export PGPASSWORD="$DB_PASSWORD"
+trap 'unset PGPASSWORD' EXIT
+# NOTE: DB_PASSWORD is also cleared from the shell at exit via the
+# trap above; it is never echoed or passed as an argument.
 
 # Scratch database used only by --test-restore.
 RESTORE_DB="gde_restore_test"
@@ -53,7 +71,7 @@ timestamp() { date +%Y%m%d-%H%M%S; }
 do_backup() {
     local file="$BACKUP_DIR/gde-$(timestamp).sql.gz"
     echo "Backing up database 'gde' -> $file"
-    pg_dump "$DATABASE_URL" | gzip > "$file"
+    pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" | gzip > "$file"
     gzip -t "$file"
     sha256sum "$file" > "$file.sha256"
     echo "Backup OK: $file ($(stat -c%s "$file") bytes)"
@@ -78,15 +96,14 @@ do_test_restore() {
     # app role.
     sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
         -c "DROP DATABASE IF EXISTS $RESTORE_DB" \
-        -c "CREATE DATABASE $RESTORE_DB OWNER gde_app" >/dev/null
-    local restore_url="${DATABASE_URL%/gde}/$RESTORE_DB"
+        -c "CREATE DATABASE $RESTORE_DB OWNER $DB_USER" >/dev/null
     # Restore as the postgres superuser: the dump contains ALTER
     # DEFAULT PRIVILEGES / GRANT statements owned by the postgres role,
     # which the app role cannot replay. Object ownership is preserved
     # by the dump's OWNER TO statements.
     gunzip -c "$file" | sudo -u postgres psql -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -q
     echo "Restore OK. Verifying scratch database ..."
-    psql "$restore_url" -v ON_ERROR_STOP=1 -tAc "
+    psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -tAc "
         SELECT 'tables=' || count(*) FROM information_schema.tables
         WHERE table_schema = 'public';
         SELECT 'alembic_version=' || COALESCE((SELECT version_num FROM alembic_version), 'none');

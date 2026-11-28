@@ -150,7 +150,7 @@ def test_validate_json_schema_and_csv(client):
     headers, project, plan = _setup_approved(client)
     # Schema with one required + one constrained field.
     resp = client.post("/api/v1/schemas", json={
-        "scope": "GLOBAL", "name": "register-schema",
+        "scope": "PROJECT", "project_id": project["id"], "name": "register-schema",
         "fields": [
             {"name": "title", "type": "string", "required": True},
             {"name": "version", "type": "integer", "required": True,

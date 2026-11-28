@@ -5,6 +5,8 @@ briefs, sources, document plans, templates/schemas, documents,
 generation jobs). Feature routers for reviews/exports land in Fase 4+.
 """
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 
 from app.api.v1 import (
@@ -22,14 +24,28 @@ from app.api.v1 import (
     validation,
     workspaces,
 )
+from app.core.config import settings, validate_production_secret
 from app.core.errors import register_error_handlers
 from app.infra.db.session import check_db_connection
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Fail fast at startup (M1): never serve production traffic with
+    # the default / too-short signing key. Settings construction
+    # already validates this; the lifespan re-checks so a key rotated
+    # (or weakened) after import is still caught before serving.
+    if settings.app_env.strip().lower() == "production":
+        validate_production_secret(settings.jwt_key)
+    yield
+
 
 app = FastAPI(
     title="Generative Document Engine",
     description="Domain-neutral workspace that turns briefs and sources into "
     "structured, validated, versioned text-document packages.",
     version="0.5.0",
+    lifespan=lifespan,
 )
 
 register_error_handlers(app)

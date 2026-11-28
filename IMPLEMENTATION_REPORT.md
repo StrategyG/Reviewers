@@ -413,3 +413,62 @@ tanpa provider AI (by design); audit append-only by convention.
    penambahan reviewer harus lewat REST API.
 4. Push branch `strategy/review` ke GitHub setelah user membuat
    repo + install App (di luar tugas ini).
+
+---
+
+## Addendum — Review fixes (PR #1) — 28 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum MCP
+> di atas tidak diubah. Semua temuan berasal dari review independen
+> atas PR #1 (branch `strategy/review`, commit dasar `d8d9a7f`).
+> Perbaikan dikerjakan berurutan, satu temuan demi satu, dengan tes
+> regresi untuk setiap perbaikan; tidak ada push ke GitHub dalam
+> tugas ini.
+
+### MAJOR
+
+| Temuan | Status | Perbaikan | Tes |
+|---|---|---|---|
+| M1 — `app_secret_key` default `change-me-in-env` tanpa fail-fast (`app/core/config.py:17`) | FIXED | `Settings` kini punya `model_validator` + `validate_production_secret()`: saat `app_env=production`, kunci efektif (`jwt_key` = `JWT_SECRET_KEY` atau `APP_SECRET_KEY`) yang masih default atau <32 karakter menolak start dengan pesan jelas (cara generate + rotasi). `app/main.py` menambahkan lifespan yang memeriksa ulang kunci yang sama sebelum melayani request. Development tetap jalan dengan default. Rotasi didokumentasikan di README ("Secret-key rotation"). | `test_m1_production_default_secret_refuses_settings`, `test_m1_production_short_secret_refuses_settings`, `test_m1_production_long_secret_ok_and_dev_default_ok`, `test_m1_production_jwt_override_is_the_effective_key` |
+| M2 — `add_member` saat ubah role tidak cek last-OWNER (`app/services/project_service.py:154`) | FIXED | Saat role diubah DARI OWNER ke role lain, hitung OWNER tersisa; bila tinggal satu, kembalikan `ConflictError` (409) — cerminan `remove_member`. | `test_m2_demote_last_owner_returns_409`, `test_m2_demote_owner_ok_when_another_owner_exists` |
+| M3 — isolasi template bocor (`template_service.py:130,137,177-179`, `templates.py:46`) | FIXED | Aturan baca yang sama diterapkan di `get_template`, `list_templates`, `resolve_template` (termasuk pin eksplisit) dan skema (`get_schema`, `list_schemas`, `resolve_schema`), dengan `caller` diteruskan dari semua call site (routes + `generation_service`): GLOBAL boleh dibaca semua; PROJECT hanya member proyek itu; WORKSPACE hanya owner workspace / member proyek di workspace itu. Akses lintas proyek = 404 (eksistensi tidak bocor). Pembuatan template/skema GLOBAL via API dinonaktifkan sementara di MVP: 403 "GLOBAL templates disabled until global-admin role exists". Template GLOBAL lama (seed `general-report` dsb.) tetap bisa dibaca semua user. Seed GLOBAL tetap lewat service (`seed_templates.py`), bukan route. Tes Fase 3/4 yang dulu membuat GLOBAL via API dimigrasikan: seed via service, skema via PROJECT scope, duplikat diuji di PROJECT scope. | `test_m3_other_project_user_cannot_get_project_template`, `test_m3_other_project_user_cannot_list_project_template`, `test_m3_create_global_template_forbidden_but_seeded_global_readable`, `test_m3_explicit_pin_of_other_project_template_fails_generation` |
+
+### MINOR
+
+| Temuan | Status | Perbaikan | Tes |
+|---|---|---|---|
+| m1 — upload dibaca seluruhnya ke RAM dulu baru cek 10 MB (`sources.py:44`); `mcp/server.py:290` `add_source` tanpa batas | FIXED | Upload HTTP kini dibaca chunked 64 KiB dan abort begitu total >10 MB. `add_source` MCP memeriksa `len(data) > settings.max_upload_bytes` sebelum menyimpan (service tetap memeriksa ulang). | `test_m1_upload_over_10mb_rejected`, `test_m1_mcp_add_source_over_10mb_rejected` |
+| m2 — gate ekspor vs gate readiness tidak sepakat (approval untuk SEMUA dokumen vs hanya bila `node.approval_required`; readiness pakai `plans[0]`) | FIXED | **Pilihan yang disamakan (didokumentasikan di kedua service):** approval hanya disyaratkan bila `node.approval_required` — ekspor mengikuti aturan itu (bila node tidak ditemukan, approval tetap disyaratkan sebagai default konservatif) — dan KEDUA gate memakai plan APPROVED terbaru (`_latest_approved_plan`; readiness dokumen memakai node dari plan APPROVED terbaru bila node itu ada di sana, bila tidak memakai plan dokumen sendiri). Dokumen dengan node tanpa approval tetap harus mencapai status READY_FOR_EXPORT (via `mark_ready_for_export`) sebelum diekspor; status revisi DRAFT tetap tidak bisa diekspor. | `test_m2_project_readiness_uses_latest_approved_plan_not_draft`, `test_m2_export_without_approval_when_node_does_not_require_it` |
+| m3 — `decide_review` tidak menolak approver == pembuat revisi (`review_service.py:157`) | FIXED | APPROVE oleh pembuat revisi ditolak 403, KECUALI OWNER proyek; bila OWNER approve karyanya sendiri, override itu dicatat eksplisit (`self_approval_override: true` + catatan) di audit `APPROVAL_GRANTED` dan `REVIEW_DECISION`. Hanya keputusan APPROVE yang dibatasi (REQUEST_CHANGES/COMMENT oleh pembuat revisi tetap boleh). | `test_m3_non_owner_cannot_approve_own_revision`, `test_m3_owner_approving_own_revision_is_allowed_and_audited` |
+| m4 — waiver tidak terikat revisi (`review_service.py:52`) | FIXED | Kolom baru `waivers.target_revision_id` (nullable FK ke `document_revisions`; migrasi Alembic `a1b2c3d4e5f6`, head baru; `alembic check` bersih — model dan migrasi sinkron). `waiver_covers_finding` hanya me-waive temuan yang `target_revision_id`-nya cocok; waiver lama (NULL) tetap berperilaku scope-only. Field baru di API (`WaiverCreateRequest`/`WaiverResponse`) dan MCP `create_waiver`. | `test_m4_waiver_on_v1_does_not_waive_same_finding_on_v2` |
+| m5 — mutasi status DECIDED sebelum cek revisi-basi (`review_service.py:182`) | FIXED | Cek revisi-basi (dan cek dokumen/revisi hilang) untuk keputusan APPROVE dipindah ke SEBELUM mutasi apa pun pada review. | `test_m5_stale_revision_decision_does_not_mutate_review` (409 + review tetap PENDING, decision null) |
+| m6 — password hasil generate di-print ke stdout (`seed_admin.py:46-48`) | FIXED | Password generate ditulis ke file mode 0600 (default `admin-password.txt` di cwd, atau `$GDE_ADMIN_PASSWORD_FILE`); stdout hanya mencetak LOKASI file. Bila user sudah ada, file generate yang tak terpakai dihapus. Di production (`APP_ENV=production`) perintah gagal (exit 1) bila `GDE_ADMIN_PASSWORD` tidak diset. (Catatan: dengan kunci default, import app di production sudah gagal lebih dulu oleh fail-fast M1 — perilaku itu juga benar.) | `test_m6_generated_password_written_to_0600_file_not_stdout` (login dengan password dari file berhasil), `test_m6_production_requires_explicit_admin_password` |
+| m7 — rate limiting `/auth/login` dan `/auth/register` | FIXED | Limiter in-memory per proses (`app/core/rate_limit.py`, thread-safe): login mengunci IP+akun 15 menit setelah 5 gagal beruntun (429 selama lockout, bahkan dengan password benar; sukses mereset hitungan); register dibatasi 20/jam/IP (429). Batas didokumentasikan di README. Keterbatasan: state hilang saat restart; deployment multi-proses butuh store bersama (Redis) — follow-up. `limiter.reset()` dipanggil `tests/conftest.py` antar tes agar tes tidak saling mengunci. | `test_m7_login_lockout_after_repeated_failures`, `test_m7_register_capped_per_ip` |
+| m8 — password DB terlihat di process list lewat URL (`scripts/backup_db.sh:56,87,89`) | FIXED | Skrip kini mem-parse `DATABASE_URL` menjadi field terpisah dan memakai `PGPASSWORD` + argumen `-h/-p/-U/-d` untuk `pg_dump`/`psql`; tidak ada URL ber-password di argv mana pun. `CREATE DATABASE ... OWNER` kini memakai user dari URL (`$DB_USER`, sama dengan `gde_app` di dev) alih-alih hardcode. `bash -n` lolos; `shellcheck` TIDAK TERSEDIA di VM ini sehingga tidak bisa dijalankan. Backup live dijalankan setelah perbaikan: `backups/gde-20261128-152527.sql.gz` (8.253 byte, checksum cocok). | `test_m8_backup_script_uses_pgpassword_not_url` (statis + `bash -n`) |
+| m9 — ekspresi mati `brief_revision_id=context["brief"]["version"] and None` (`generation_service.py:291`) | FIXED | Baris dihapus; `brief_revision_id` tetap diisi dari `context["brief_revision_id"]` seperti sebelumnya. | `test_m9_generated_revision_records_brief_revision_id` |
+
+### CI
+
+`.github/workflows/ci.yml` (baru): trigger `push` + `pull_request`,
+Python 3.12, service PostgreSQL 16 (`postgres:16`, health check
+`pg_isready`), install `requirements.txt`, buat `.env` + database
+`gde_test`, jalankan `pytest tests -q`. YAML divalidasi dengan
+`python -c "yaml.safe_load(...)"` (valid; kunci `on` ter-parse sebagai
+`True` sesuai YAML 1.1 — normal untuk GitHub Actions).
+
+### Tes — hasil akhir
+
+- Baru: `tests/test_pr1_review_fixes.py`, **24 tes — 24/24 lolos**.
+- Full suite: **117/117 lolos** (baseline 93 + 24 baru), tanpa regresi.
+  Rincian run akhir ada di laporan pengiriman (bukan di sini).
+- Verifikasi live via API (server dev, dimatikan sesudahnya): demote
+  OWNER terakhir → 409; get template proyek lain → 404; buat
+  GLOBAL → 403; start production + kunci default → ditolak.
+  Rincian ada di laporan pengiriman.
+
+### Keterbatasan / follow-up
+
+- Rate limit auth in-memory per proses (lihat m7); multi-proses butuh Redis.
+- `shellcheck` tidak tersedia di VM — skrip backup hanya dicek `bash -n` + backup live.
+- Pembuatan GLOBAL template/skema tetap nonaktif sampai ada role global-admin.
+- CI belum pernah berjalan di GitHub Actions (repo belum ada di GitHub) — workflow hanya divalidasi YAML-nya secara lokal.

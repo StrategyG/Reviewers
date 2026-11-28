@@ -126,6 +126,7 @@ def create_waiver(project_id: uuid.UUID, payload: WaiverCreateRequest,
         scope_finding_id=payload.scope_finding_id,
         scope_rule_id=payload.scope_rule_id,
         scope_document_id=payload.scope_document_id,
+        target_revision_id=payload.target_revision_id,
     )
     db.commit()
     db.refresh(waiver)

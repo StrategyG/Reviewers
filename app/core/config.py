@@ -4,8 +4,12 @@ Reads settings from environment variables / .env (see .env.example).
 Secrets are never hard-coded and never logged.
 """
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_SECRET_KEY = "change-me-in-env"
+# Minimum effective signing-key length enforced in production (M1).
+MIN_PRODUCTION_SECRET_LENGTH = 32
 
 
 class Settings(BaseSettings):
@@ -14,7 +18,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
 
     app_env: str = "development"
-    app_secret_key: str = "change-me-in-env"  # overridden by APP_SECRET_KEY in .env
+    app_secret_key: str = DEFAULT_SECRET_KEY  # overridden by APP_SECRET_KEY in .env
     # Application version stamped on every export manifest (spec 11)
     # and reported by GET /api/v1/ops/status (Fase 5, D27).
     app_version: str = "0.5.0"
@@ -58,6 +62,44 @@ class Settings(BaseSettings):
     @property
     def jwt_key(self) -> str:
         return self.jwt_secret_key or self.app_secret_key
+
+    @model_validator(mode="after")
+    def _fail_fast_on_weak_production_secret(self) -> "Settings":
+        """Fail fast at startup (M1): in production the effective
+        signing key (JWT_SECRET_KEY, else APP_SECRET_KEY) must not be
+        the shipped default and must be at least
+        MIN_PRODUCTION_SECRET_LENGTH characters. Development keeps the
+        default so local work still boots; rotate with
+        ``openssl rand -hex 32`` and set APP_SECRET_KEY (see README)."""
+        if self.app_env.strip().lower() == "production":
+            validate_production_secret(self.jwt_key)
+        return self
+
+
+def validate_production_secret(effective_key: str) -> None:
+    """Raise ValueError when a production signing key is unsafe.
+
+    Kept as a free function so the app lifespan (app/main.py) can
+    re-check it at startup even if settings were constructed before
+    the environment changed.
+    """
+    if effective_key == DEFAULT_SECRET_KEY:
+        raise ValueError(
+            "refusing to start in production: APP_SECRET_KEY is still the "
+            "default 'change-me-in-env'. Set APP_SECRET_KEY (or "
+            "JWT_SECRET_KEY) to a random secret of at least "
+            f"{MIN_PRODUCTION_SECRET_LENGTH} characters; generate one with "
+            "'openssl rand -hex 32' and rotate it as described in the README."
+        )
+    if len(effective_key) < MIN_PRODUCTION_SECRET_LENGTH:
+        raise ValueError(
+            "refusing to start in production: the effective signing key "
+            "(JWT_SECRET_KEY or APP_SECRET_KEY) is shorter than "
+            f"{MIN_PRODUCTION_SECRET_LENGTH} characters "
+            f"({len(effective_key)} given). Set a random secret of at least "
+            f"{MIN_PRODUCTION_SECRET_LENGTH} characters; generate one with "
+            "'openssl rand -hex 32'."
+        )
 
 
 settings = Settings()

@@ -18,9 +18,10 @@ from sqlalchemy.orm import Session
 
 from app.domain.enums import AuditEventType, TemplateScope
 from app.domain.errors import ConflictError, NotFoundError, ValidationError
-from app.models.project import Project
+from app.models.project import Project, ProjectMember
 from app.models.template import SchemaDefinition, SchemaRevision, Template, TemplateRevision
 from app.models.user import User
+from app.models.workspace import Workspace
 from app.services import audit_service
 
 # --- Seeded built-in templates (also inserted by the Fase 3 migration
@@ -76,6 +77,65 @@ def _next_version(revisions) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Scope / membership isolation (M3, PR #1 review fix)
+#
+# Read rule, applied identically by get/list/resolve (templates and
+# schemas): GLOBAL is readable by every authenticated user; PROJECT
+# is readable only by members of that project; WORKSPACE is readable
+# only by the workspace owner or a member of a project in that
+# workspace. A template the caller may not read is reported as 404
+# (never 403) so its existence does not leak across projects.
+# ``caller=None`` keeps the pre-fix behaviour for trusted internal
+# callers (seed scripts); every HTTP/MCP entry point passes a caller.
+# ---------------------------------------------------------------------------
+
+def _is_workspace_member(db: Session, *, user: User, workspace_id: uuid.UUID | None) -> bool:
+    if workspace_id is None:
+        return False
+    workspace = db.get(Workspace, workspace_id)
+    if workspace is None:
+        return False
+    if workspace.owner_id == user.id:
+        return True
+    return db.execute(
+        select(ProjectMember)
+        .join(Project, Project.id == ProjectMember.project_id)
+        .where(Project.workspace_id == workspace_id, ProjectMember.user_id == user.id)
+    ).scalar_one_or_none() is not None
+
+
+def _can_read_scoped(db: Session, *, user: User, scope: TemplateScope,
+                     workspace_id: uuid.UUID | None, project_id: uuid.UUID | None) -> bool:
+    if scope == TemplateScope.GLOBAL:
+        return True
+    if scope == TemplateScope.PROJECT:
+        if project_id is None:
+            return False
+        return db.execute(
+            select(ProjectMember).where(
+                ProjectMember.project_id == project_id, ProjectMember.user_id == user.id
+            )
+        ).scalar_one_or_none() is not None
+    if scope == TemplateScope.WORKSPACE:
+        return _is_workspace_member(db, user=user, workspace_id=workspace_id)
+    return False
+
+
+def can_read_template(db: Session, *, user: User, template: Template) -> bool:
+    return _can_read_scoped(
+        db, user=user, scope=template.scope,
+        workspace_id=template.workspace_id, project_id=template.project_id,
+    )
+
+
+def can_read_schema(db: Session, *, user: User, schema: SchemaDefinition) -> bool:
+    return _can_read_scoped(
+        db, user=user, scope=schema.scope,
+        workspace_id=schema.workspace_id, project_id=schema.project_id,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Templates
 # ---------------------------------------------------------------------------
 
@@ -127,16 +187,19 @@ def create_template_revision(db: Session, *, template: Template, actor: User, co
     return revision
 
 
-def get_template(db: Session, *, template_id: uuid.UUID) -> Template:
+def get_template(db: Session, *, template_id: uuid.UUID, caller: User | None = None) -> Template:
     template = db.get(Template, template_id)
     if template is None:
+        raise NotFoundError("template not found")
+    if caller is not None and not can_read_template(db, user=caller, template=template):
         raise NotFoundError("template not found")
     return template
 
 
 def list_templates(db: Session, *, scope: TemplateScope | None = None,
                    project_id: uuid.UUID | None = None, workspace_id: uuid.UUID | None = None,
-                   document_type: str | None = None) -> list[Template]:
+                   document_type: str | None = None,
+                   caller: User | None = None) -> list[Template]:
     q = select(Template)
     if scope is not None:
         q = q.where(Template.scope == scope)
@@ -146,7 +209,10 @@ def list_templates(db: Session, *, scope: TemplateScope | None = None,
         q = q.where(Template.workspace_id == workspace_id)
     if document_type is not None:
         q = q.where(Template.document_type == document_type)
-    return list(db.execute(q.order_by(Template.name)).scalars().all())
+    templates = list(db.execute(q.order_by(Template.name)).scalars().all())
+    if caller is not None:
+        templates = [t for t in templates if can_read_template(db, user=caller, template=t)]
+    return templates
 
 
 def get_template_revision(db: Session, *, template: Template, version: int | None) -> TemplateRevision:
@@ -165,19 +231,22 @@ def get_template_revision(db: Session, *, template: Template, version: int | Non
 def resolve_template(
     db: Session, *, project: Project, document_type: str,
     template_id: uuid.UUID | None = None, version: int | None = None,
-    name: str | None = None,
+    name: str | None = None, caller: User | None = None,
 ) -> tuple[Template, TemplateRevision]:
     """Resolve the template for a generation.
 
     Explicit pin wins: ``template_id`` (+ optional ``version``) is used
-    verbatim. Otherwise precedence is PROJECT override > WORKSPACE >
-    GLOBAL, matched by ``name`` (if given) or by ``document_type``
-    (first match, name order). Raises NotFoundError when nothing matches.
+    verbatim — but only when the caller may read that template (M3):
+    pinning a PROJECT template of another project is a 404, exactly
+    like a direct GET. Otherwise precedence is PROJECT override >
+    WORKSPACE > GLOBAL, matched by ``name`` (if given) or by
+    ``document_type`` (first match, name order). Raises NotFoundError
+    when nothing matches.
     """
     if template_id is not None:
-        template = get_template(db, template_id=template_id)
+        template = get_template(db, template_id=template_id, caller=caller)
         return template, get_template_revision(db, template=template, version=version)
-    candidates = list_templates(db, document_type=document_type)
+    candidates = list_templates(db, document_type=document_type, caller=caller)
     if name is not None:
         candidates = [t for t in candidates if t.name == name]
     # Precedence: project (this project) > workspace (this workspace) > global.
@@ -200,12 +269,12 @@ def resolve_template(
     # template; the pinned template id/version is recorded on the
     # revision either way. Only when the registry is completely empty
     # does generation fail with NotFoundError.
-    fallback = [t for t in list_templates(db) if t.name == "general-report"]
+    fallback = [t for t in list_templates(db, caller=caller) if t.name == "general-report"]
     fallback.sort(key=lambda t: (rank(t), t.name))
     for template in fallback:
         if rank(template) <= 2:
             return template, get_template_revision(db, template=template, version=version)
-    global_templates = [t for t in list_templates(db) if t.scope == TemplateScope.GLOBAL]
+    global_templates = [t for t in list_templates(db, caller=caller) if t.scope == TemplateScope.GLOBAL]
     global_templates.sort(key=lambda t: t.name)
     if global_templates:
         template = global_templates[0]
@@ -261,15 +330,18 @@ def create_schema_revision(db: Session, *, schema: SchemaDefinition, actor: User
     return revision
 
 
-def get_schema(db: Session, *, schema_id: uuid.UUID) -> SchemaDefinition:
+def get_schema(db: Session, *, schema_id: uuid.UUID, caller: User | None = None) -> SchemaDefinition:
     schema = db.get(SchemaDefinition, schema_id)
     if schema is None:
+        raise NotFoundError("schema not found")
+    if caller is not None and not can_read_schema(db, user=caller, schema=schema):
         raise NotFoundError("schema not found")
     return schema
 
 
 def list_schemas(db: Session, *, scope: TemplateScope | None = None,
-                 project_id: uuid.UUID | None = None, workspace_id: uuid.UUID | None = None) -> list[SchemaDefinition]:
+                 project_id: uuid.UUID | None = None, workspace_id: uuid.UUID | None = None,
+                 caller: User | None = None) -> list[SchemaDefinition]:
     q = select(SchemaDefinition)
     if scope is not None:
         q = q.where(SchemaDefinition.scope == scope)
@@ -277,7 +349,10 @@ def list_schemas(db: Session, *, scope: TemplateScope | None = None,
         q = q.where(SchemaDefinition.project_id == project_id)
     if workspace_id is not None:
         q = q.where(SchemaDefinition.workspace_id == workspace_id)
-    return list(db.execute(q.order_by(SchemaDefinition.name)).scalars().all())
+    schemas = list(db.execute(q.order_by(SchemaDefinition.name)).scalars().all())
+    if caller is not None:
+        schemas = [s for s in schemas if can_read_schema(db, user=caller, schema=s)]
+    return schemas
 
 
 def get_schema_revision(db: Session, *, schema: SchemaDefinition, version: int | None) -> SchemaRevision:
@@ -294,14 +369,16 @@ def get_schema_revision(db: Session, *, schema: SchemaDefinition, version: int |
 
 
 def resolve_schema(db: Session, *, project: Project, schema_id: uuid.UUID | None = None,
-                   version: int | None = None, name: str | None = None) -> SchemaRevision | None:
+                   version: int | None = None, name: str | None = None,
+                   caller: User | None = None) -> SchemaRevision | None:
     """Resolve a schema the same way as templates (explicit pin wins,
     else project > workspace > global by name). Returns None when no
-    schema is requested and none matches — schemas are optional."""
+    schema is requested and none matches — schemas are optional.
+    A pinned schema the caller may not read is a 404 (M3)."""
     if schema_id is not None:
-        schema = get_schema(db, schema_id=schema_id)
+        schema = get_schema(db, schema_id=schema_id, caller=caller)
         return get_schema_revision(db, schema=schema, version=version)
-    candidates = list_schemas(db)
+    candidates = list_schemas(db, caller=caller)
     if name is not None:
         candidates = [s for s in candidates if s.name == name]
     else:

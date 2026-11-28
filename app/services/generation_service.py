@@ -288,7 +288,9 @@ def _save_revision(
         provider_request_id=getattr(provider, "provider_request_id", None) if provider else None,
         generation_job_id=job.id,
         plan_id=context.get("plan_id"), plan_version=context.get("plan_version"),
-        brief_revision_id=context["brief"]["version"] and None,  # id recorded below if available
+        # Brief revision id is set below from context["brief_revision_id"]
+        # when the context carries it (m9, PR #1: removed the dead
+        # expression ``context["brief"]["version"] and None`` here).
         template_id=tpl.get("template_id"), template_version=tpl.get("template_version"),
         schema_id=sch.get("schema_id"), schema_version=sch.get("schema_version"),
         source_refs=context["source_refs"], depends_on=context["depends_on"],
@@ -346,11 +348,11 @@ def _generate_one(
     # workspace > global precedence).
     template, template_rev = template_service.resolve_template(
         db, project=project, document_type=node.node_type.value,
-        template_id=template_id, version=template_version,
+        template_id=template_id, version=template_version, caller=actor,
     )
     schema_rev = template_service.resolve_schema(
         db, project=project, schema_id=schema_id, version=schema_version,
-        name=((template_rev.content or {}).get("schema_name")),
+        name=((template_rev.content or {}).get("schema_name")), caller=actor,
     )
     # Target revision for REVISE-family modes.
     previous = None

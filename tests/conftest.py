@@ -78,6 +78,11 @@ def _clean_state():
     with TEST_ENGINE.begin() as conn:
         conn.execute(text(f"TRUNCATE TABLE {_TABLES} CASCADE"))
     shutil.rmtree("/tmp/gde_test_storage", ignore_errors=True)
+    # Auth rate-limit state is process-local (m7, PR #1); clear it
+    # between tests so one test's failed logins cannot lock out the next.
+    from app.core.rate_limit import limiter
+
+    limiter.reset()
 
 
 @pytest.fixture()

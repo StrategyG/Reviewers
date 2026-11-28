@@ -50,7 +50,16 @@ def _audit(db, *, event_type, actor, project_id, entity_type, entity_id, detail)
 
 
 def waiver_covers_finding(waiver: Waiver, finding: ValidationFinding) -> bool:
-    """True iff the waiver's scope covers this finding (D23)."""
+    """True iff the waiver's scope covers this finding (D23).
+
+    m4 (PR #1): a revision-bound waiver only covers findings on that
+    exact revision — a waiver granted against v1 never waives the
+    same finding on v2. An unbound waiver (``target_revision_id`` is
+    None, e.g. legacy waivers) keeps the old scope-only behaviour."""
+    if waiver.target_revision_id is not None and (
+        finding.target_revision_id != waiver.target_revision_id
+    ):
+        return False
     if waiver.scope_type == WaiverScopeType.FINDING:
         return waiver.scope_finding_id == finding.id
     if waiver.scope_type == WaiverScopeType.RULE:
@@ -179,12 +188,13 @@ def decide_review(
     revision = db.get(DocumentRevision, review.revision_id)
     approval: Approval | None = None
     now = datetime.now(timezone.utc)
-    review.status = ReviewStatus.DECIDED
-    review.decision = decision
-    review.decided_by_id = actor.id
-    review.decided_at = now
-    if comment is not None:
-        review.comment = comment
+    # m5 (PR #1): the stale-revision check runs BEFORE any mutation,
+    # so a rejected decision leaves the review untouched (previously
+    # the review was marked DECIDED first and only then rejected).
+    # m3 (PR #1): self-approval is rejected, except by a project
+    # OWNER — and an OWNER approving their own revision is recorded
+    # explicitly as an override in the audit detail (see below).
+    self_approval_override = False
     if decision == ReviewDecision.APPROVE:
         if document is None or revision is None:
             raise NotFoundError("reviewed document or revision no longer exists")
@@ -193,6 +203,20 @@ def decide_review(
                 f"revision v{revision.version} is no longer the document's current "
                 "revision; approve the current revision instead"
             )
+        if revision.created_by_id == actor.id:
+            if member.role != Role.OWNER:
+                raise ForbiddenError(
+                    "you cannot approve your own revision; ask another "
+                    "reviewer or a project OWNER to approve it"
+                )
+            self_approval_override = True
+    review.status = ReviewStatus.DECIDED
+    review.decision = decision
+    review.decided_by_id = actor.id
+    review.decided_at = now
+    if comment is not None:
+        review.comment = comment
+    if decision == ReviewDecision.APPROVE:
         approval = Approval(
             project_id=review.project_id, target_type="document_revision",
             document_id=document.id, revision_id=revision.id,
@@ -206,7 +230,10 @@ def decide_review(
         _audit(db, event_type=AuditEventType.APPROVAL_GRANTED, actor=actor,
                project_id=review.project_id, entity_type="approval", entity_id=approval.id,
                detail={"document_id": str(document.id), "revision_id": str(revision.id),
-                       "revision_version": revision.version, "review_id": str(review.id)})
+                       "revision_version": revision.version, "review_id": str(review.id),
+                       **({"self_approval_override": True,
+                           "note": "approver is a project OWNER approving their own revision"}
+                          if self_approval_override else {})})
     elif decision == ReviewDecision.REQUEST_CHANGES:
         if document is not None:
             document.status = DocumentStatus.REVISION_REQUIRED
@@ -215,7 +242,8 @@ def decide_review(
     _audit(db, event_type=AuditEventType.REVIEW_DECISION, actor=actor,
            project_id=review.project_id, entity_type="review", entity_id=review.id,
            detail={"document_id": str(review.document_id), "revision_id": str(review.revision_id),
-                   "decision": decision.value, "decided_by": str(actor.id)})
+                   "decision": decision.value, "decided_by": str(actor.id),
+                   **({"self_approval_override": True} if self_approval_override else {})})
     return review, approval
 
 
@@ -241,12 +269,22 @@ def create_waiver(
     scope_finding_id: uuid.UUID | None = None,
     scope_rule_id: str | None = None,
     scope_document_id: uuid.UUID | None = None,
+    target_revision_id: uuid.UUID | None = None,
 ) -> Waiver:
     """Create a waiver. OWNER/ADMIN only (enforced by the route).
     The reason is mandatory; the scope must identify exactly what
-    the waiver covers."""
+    the waiver covers. ``target_revision_id`` (m4, PR #1) optionally
+    binds the waiver to one exact revision: only findings on that
+    revision are waived."""
     if not (reason or "").strip():
         raise ValidationError("a waiver requires a reason")
+    if target_revision_id is not None:
+        revision = db.get(DocumentRevision, target_revision_id)
+        if revision is None:
+            raise NotFoundError("waiver target revision not found")
+        revision_doc = db.get(Document, revision.document_id)
+        if revision_doc is None or revision_doc.project_id != project_id:
+            raise NotFoundError("waiver target revision not found in this project")
     if scope_type == WaiverScopeType.FINDING:
         if scope_finding_id is None:
             raise ValidationError("a FINDING waiver requires scope_finding_id")
@@ -271,11 +309,13 @@ def create_waiver(
         "finding_id": str(scope_finding_id) if scope_finding_id else None,
         "rule_id": scope_rule_id,
         "document_id": str(scope_document_id) if scope_document_id else None,
+        "target_revision_id": str(target_revision_id) if target_revision_id else None,
     }
     waiver = Waiver(
         project_id=project_id, scope_type=scope_type,
         scope_finding_id=scope_finding_id, scope_rule_id=scope_rule_id,
         scope_document_id=scope_document_id, scope=scope,
+        target_revision_id=target_revision_id,
         reason=reason.strip(), approver_id=actor.id,
     )
     db.add(waiver)

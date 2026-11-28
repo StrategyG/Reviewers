@@ -43,8 +43,12 @@ def _check_template_scope(db: Session, user: User, scope: TemplateScope,
 
     PROJECT scope: caller must be a project member with a write role
     (OWNER/ADMIN/EDITOR). WORKSPACE scope: caller must own the
-    workspace. GLOBAL scope: any authenticated user may create one in
-    the MVP (no global-admin role exists yet — recorded limitation).
+    workspace. GLOBAL scope: creation is DISABLED in the MVP (M3, PR
+    #1): there is no global-admin role yet, so any authenticated user
+    creating a global template/schema would pollute the shared
+    registry. Returns 403 with a clear message. The built-in global
+    templates/schemas are seeded by ``app.scripts.seed_templates``
+    (service level, not this route) and remain readable by everyone.
     Non-members get 404; insufficient roles get 403, matching the
     project-access contract in deps.py.
     """
@@ -52,6 +56,11 @@ def _check_template_scope(db: Session, user: User, scope: TemplateScope,
 
     from app.domain.enums import Role
 
+    if scope == TemplateScope.GLOBAL:
+        raise HTTPException(
+            status_code=403,
+            detail="GLOBAL templates disabled until global-admin role exists",
+        )
     if scope == TemplateScope.PROJECT:
         project = db.get(Project, project_id) if project_id else None
         member = None
@@ -124,19 +133,20 @@ def list_templates(scope: TemplateScope | None = None, project_id: uuid.UUID | N
                    workspace_id: uuid.UUID | None = None, document_type: str | None = None,
                    db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return [_template_response(db, t) for t in template_service.list_templates(
-        db, scope=scope, project_id=project_id, workspace_id=workspace_id, document_type=document_type)]
+        db, scope=scope, project_id=project_id, workspace_id=workspace_id, document_type=document_type,
+        caller=user)]
 
 
 @router.get("/templates/{template_id}", response_model=TemplateResponse)
 def get_template(template_id: uuid.UUID, db: Session = Depends(get_db),
                  user: User = Depends(get_current_user)):
-    return _template_response(db, template_service.get_template(db, template_id=template_id))
+    return _template_response(db, template_service.get_template(db, template_id=template_id, caller=user))
 
 
 @router.post("/templates/{template_id}/revisions", response_model=TemplateRevisionResponse, status_code=201)
 def create_template_revision(template_id: uuid.UUID, payload: TemplateRevisionCreate,
                              db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    template = template_service.get_template(db, template_id=template_id)
+    template = template_service.get_template(db, template_id=template_id, caller=user)
     _check_template_scope(db, user, template.scope, template.workspace_id, template.project_id)
     revision = template_service.create_template_revision(db, template=template, actor=user, content=payload.content)
     return TemplateRevisionResponse.model_validate(revision)
@@ -145,14 +155,14 @@ def create_template_revision(template_id: uuid.UUID, payload: TemplateRevisionCr
 @router.get("/templates/{template_id}/revisions", response_model=list[TemplateRevisionResponse])
 def list_template_revisions(template_id: uuid.UUID, db: Session = Depends(get_db),
                             user: User = Depends(get_current_user)):
-    template = template_service.get_template(db, template_id=template_id)
+    template = template_service.get_template(db, template_id=template_id, caller=user)
     return [TemplateRevisionResponse.model_validate(r) for r in template.revisions]
 
 
 @router.get("/templates/{template_id}/revisions/{version}", response_model=TemplateRevisionResponse)
 def get_template_revision(template_id: uuid.UUID, version: int, db: Session = Depends(get_db),
                           user: User = Depends(get_current_user)):
-    template = template_service.get_template(db, template_id=template_id)
+    template = template_service.get_template(db, template_id=template_id, caller=user)
     return TemplateRevisionResponse.model_validate(
         template_service.get_template_revision(db, template=template, version=version))
 
@@ -177,19 +187,19 @@ def list_schemas(scope: TemplateScope | None = None, project_id: uuid.UUID | Non
                  workspace_id: uuid.UUID | None = None,
                  db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     return [_schema_response(db, s) for s in template_service.list_schemas(
-        db, scope=scope, project_id=project_id, workspace_id=workspace_id)]
+        db, scope=scope, project_id=project_id, workspace_id=workspace_id, caller=user)]
 
 
 @router.get("/schemas/{schema_id}", response_model=SchemaResponse)
 def get_schema(schema_id: uuid.UUID, db: Session = Depends(get_db),
                user: User = Depends(get_current_user)):
-    return _schema_response(db, template_service.get_schema(db, schema_id=schema_id))
+    return _schema_response(db, template_service.get_schema(db, schema_id=schema_id, caller=user))
 
 
 @router.post("/schemas/{schema_id}/revisions", response_model=SchemaRevisionResponse, status_code=201)
 def create_schema_revision(schema_id: uuid.UUID, payload: SchemaRevisionCreate,
                            db: Session = Depends(get_db), user: User = Depends(get_current_user)):
-    schema = template_service.get_schema(db, schema_id=schema_id)
+    schema = template_service.get_schema(db, schema_id=schema_id, caller=user)
     _check_template_scope(db, user, schema.scope, schema.workspace_id, schema.project_id)
     revision = template_service.create_schema_revision(
         db, schema=schema, actor=user, fields=[f.model_dump(mode="json") for f in payload.fields])
@@ -199,5 +209,5 @@ def create_schema_revision(schema_id: uuid.UUID, payload: SchemaRevisionCreate,
 @router.get("/schemas/{schema_id}/revisions", response_model=list[SchemaRevisionResponse])
 def list_schema_revisions(schema_id: uuid.UUID, db: Session = Depends(get_db),
                           user: User = Depends(get_current_user)):
-    schema = template_service.get_schema(db, schema_id=schema_id)
+    schema = template_service.get_schema(db, schema_id=schema_id, caller=user)
     return [SchemaRevisionResponse.model_validate(r) for r in schema.revisions]

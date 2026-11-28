@@ -102,7 +102,14 @@ Rules that matter:
 - **Templates/schemas are versioned** (project override > workspace >
   global, D20 generic fallback to `general-report`); updating a
   template never rewrites an existing document — documents pin the
-  template/schema version they were generated with.
+  template/schema version they were generated with. **Scope isolation
+  (PR #1):** PROJECT templates are readable only by members of that
+  project, WORKSPACE templates only by the workspace owner / members
+  of its projects, GLOBAL templates by everyone; cross-project access
+  is 404. Creating a GLOBAL template/schema via the API is **disabled**
+  in the MVP (403, "GLOBAL templates disabled until global-admin role
+  exists") — the built-in GLOBAL templates are seeded by
+  `seed_templates.py` only.
 - **Post-generation pipeline**: front-matter parse → required-section +
   front-matter checks → duplicate-heading check → reference resolution
   → save draft revision + provenance + job record. A deterministic
@@ -235,7 +242,9 @@ Rules that matter:
   superuser — the app role cannot `CREATE DATABASE` — and restored as
   superuser because the dump contains `ALTER DEFAULT PRIVILEGES`
   statements owned by `postgres`), verifies table count + Alembic
-  version + key row counts, then drops the scratch database. Restore
+  version + key row counts, then drops the scratch database. The DB
+  password is passed via `PGPASSWORD`, never on a command line
+  (PR #1, m8) — it never appears in the process list. Restore
   test verified 2026-11-28: 27 tables, Alembic `7de0ce8906cd`, users=1,
   projects/documents/exports=0 (dev DB held only the seeded admin).
   Retention: backups are local files in `backups/` (gitignored); keep
@@ -272,7 +281,10 @@ python3 -m venv .venv
 
 # 4. Seed the admin user (reads GDE_ADMIN_EMAIL / GDE_ADMIN_PASSWORD
 #    from the environment/.env; if unset, email admin@example.com and a
-#    randomly generated password printed ONCE — change it after first login)
+#    randomly generated password written to `admin-password.txt`
+#    (mode 0600) in the current directory — only the file location is
+#    printed, never the password. In production
+#    (APP_ENV=production) GDE_ADMIN_PASSWORD is REQUIRED.)
 GDE_ADMIN_EMAIL=admin@example.com GDE_ADMIN_PASSWORD='<strong-password>' \
   .venv/bin/python -m app.scripts.seed_admin
 
@@ -304,7 +316,27 @@ Roles (spec §1): `OWNER` / `ADMIN` / `EDITOR` / `REVIEWER` / `VIEWER` /
 archive) require `OWNER`/`ADMIN`/`EDITOR`; member management requires
 `OWNER`/`ADMIN`; every member may read. A user who is not a member gets
 **404** (project existence is not leaked); a member with an insufficient
-role gets **403**.
+role gets **403**. Demoting the last `OWNER` is rejected (409), same as
+removing them. **Rate limits (PR #1, in-memory, per process):**
+`POST /auth/login` locks an IP+account for 15 minutes after 5
+consecutive failed logins (429 during lockout, even with the right
+password); `POST /auth/register` is capped at 20/hour per IP (429).
+A multi-process deployment needs a shared store (Redis) for these
+limits — follow-up, not in the MVP.
+
+## Secret-key rotation (PR #1)
+
+`APP_SECRET_KEY` (JWT signing key; override independently with
+`JWT_SECRET_KEY`) must be a random secret of at least 32 characters.
+Generate one with `openssl rand -hex 32` and set it in `.env`. In
+**production** (`APP_ENV=production`) the app refuses to start when
+the effective key is still the shipped default `change-me-in-env`
+or shorter than 32 characters (fail-fast at settings validation and
+again in the app lifespan). To rotate: generate a new key, set
+`APP_SECRET_KEY` (and `JWT_SECRET_KEY` if used), restart the app —
+existing JWTs signed with the old key stop working immediately, so
+users must log in again. Development keeps the default so local work
+boots without a key.
 
 ## API (Fase 1, all under `/api/v1/`)
 
@@ -330,13 +362,16 @@ roles, policy, or configuration (tested, §16 scenario 3).
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 93 passed (83 Fase 1–5 + 10 MCP server tests, spec §16 scenarios
-# 1–23 all covered; the provider mock adapter lives ONLY in
+# 117 passed (93 Fase 1–5 + MCP, + 24 PR #1 review-fix tests in
+# tests/test_pr1_review_fixes.py; spec §16 scenarios 1–23 all covered;
+# the provider mock adapter lives ONLY in
 # tests/test_phase3_generation.py as MockProviderAdapterTestOnly).
 # Defect seeding in Fase 4/5 tests inserts crafted revisions through
 # the test DB session; validation/export itself always runs through
 # the real API against real PostgreSQL rows.
 # Tests run against the separate `gde_test` database, never `gde`.
+# CI: .github/workflows/ci.yml (push + PR, Python 3.12, PostgreSQL 16
+# service, pytest).
 ```
 
 ## MCP server (stdio)

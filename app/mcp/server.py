@@ -30,6 +30,7 @@ from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.domain.enums import (
     EXPORT_ROLES,
     READ_ROLES,
@@ -309,10 +310,19 @@ def add_source(
                 "[validation_error] exactly one of 'content' or 'reference_url' must be given"
             )
         if content is not None:
+            # m1 (PR #1): same 10 MB cap as the HTTP upload endpoint
+            # (settings.max_upload_bytes); the service re-checks it,
+            # this fails fast before storing anything.
+            data = content.encode("utf-8")
+            if len(data) > settings.max_upload_bytes:
+                raise ToolError(
+                    "[validation_error] file exceeds the "
+                    f"{settings.max_upload_bytes} byte upload limit"
+                )
             source = source_service.add_file_source(
                 db, project=project, actor=user,
                 filename=filename or "source.md",
-                data=content.encode("utf-8"),
+                data=data,
                 title=title, authority=authority_enum, rights_note=rights_note,
             )
         else:
@@ -641,6 +651,7 @@ def create_waiver(
     scope_finding_id: Annotated[str | None, Field(description="Finding UUID (scope_type=FINDING).")] = None,
     scope_rule_id: Annotated[str | None, Field(description="Rule ID, e.g. 'B-REQUIRED-SECTION' (scope_type=RULE).")] = None,
     scope_document_id: Annotated[str | None, Field(description="Document UUID (scope_type=RULE or DOCUMENT).")] = None,
+    target_revision_id: Annotated[str | None, Field(description="Revision UUID the waiver is bound to (m4, PR #1): only findings on this exact revision are waived. Omit for an unbound (legacy-style) waiver.")] = None,
 ) -> dict:
     """Create a waiver (OWNER/ADMIN only). The waiver records the
     approver, reason, scope, and timestamp, and covers findings only
@@ -655,6 +666,7 @@ def create_waiver(
             scope_finding_id=_uuid(scope_finding_id, "scope_finding_id") if scope_finding_id else None,
             scope_rule_id=scope_rule_id,
             scope_document_id=_uuid(scope_document_id, "scope_document_id") if scope_document_id else None,
+            target_revision_id=_uuid(target_revision_id, "target_revision_id") if target_revision_id else None,
         )
         db.commit()
         db.refresh(waiver)

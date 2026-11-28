@@ -18,12 +18,19 @@ successes; brief COMPLETE setter (D19); all generation modes.
 from __future__ import annotations
 
 import re
+import uuid
 
 import yaml
+from sqlalchemy import select
 
+from app.domain.enums import TemplateScope
 from app.domain.errors import ProviderTimeoutError
 from app.infra.providers.base import BaseProviderAdapter, ProviderResponse
 from app.infra.providers.registry import register_adapter
+from app.models.project import Project
+from app.models.template import Template
+from app.models.user import User
+from app.services import template_service
 from app.services.template_service import GENERAL_REPORT_TEMPLATE
 from tests.conftest import TestSessionLocal, auth_headers, make_project, make_user, register_user
 from tests.test_phase2_plans import BRIEF, _add_member, _propose, _save_brief, _setup
@@ -43,24 +50,36 @@ BRIEF3 = {
 }
 
 
-def _ensure_seed_templates(client, headers):
-    """Create the built-in global templates in the test DB (the test
+def _ensure_seed_templates(client, headers, project=None):
+    """Create the built-in global template in the test DB (the test
     database is built with create_all, not migrations, so the dev-DB
-    seed does not apply here). Ignores 409 (already present)."""
-    for name, doc_type, content in [
-        ("general-report", "REPORT", GENERAL_REPORT_TEMPLATE),
-    ]:
-        resp = client.post("/api/v1/templates", json={
-            "scope": "GLOBAL", "name": name, "document_type": doc_type,
-            "content": content,
-        }, headers=headers)
-        assert resp.status_code in (201, 409), resp.text
+    seed does not apply here). Seeded via the service layer, like
+    ``app.scripts.seed_templates``: creating GLOBAL templates through
+    the API is disabled (M3, PR #1 — 403 until a global-admin role
+    exists), so the API route cannot be used for seeding."""
+    with TestSessionLocal() as db:
+        existing = db.execute(select(Template).where(
+            Template.scope == TemplateScope.GLOBAL, Template.name == "general-report"
+        )).scalar_one_or_none()
+        if existing is not None:
+            return
+        author = None
+        if project is not None:
+            proj = db.get(Project, uuid.UUID(project["id"]))
+            author = db.get(User, proj.created_by_id) if proj is not None else None
+        if author is None:
+            author = db.execute(select(User)).scalars().first()
+        assert author is not None
+        template_service.create_template(
+            db, actor=author, scope=TemplateScope.GLOBAL, name="general-report",
+            document_type="REPORT", content=GENERAL_REPORT_TEMPLATE,
+        )
 
 
 def _setup_approved(client, brief_payload=None):
     """User + project + brief + approved plan (3 nodes)."""
     headers, project = _setup(client, brief_payload or BRIEF3)
-    _ensure_seed_templates(client, headers)
+    _ensure_seed_templates(client, headers, project)
     plan = _propose(client, headers, project["id"])
     resp = client.post(f"/api/v1/document-plans/{plan['id']}/approve", json={}, headers=headers)
     assert resp.status_code == 200, resp.text
@@ -504,16 +523,25 @@ def test_template_precedence_and_update_does_not_rewrite_documents(client):
 
     # Duplicate template name at the same scope is rejected.
     dup = client.post("/api/v1/templates", json={
-        "scope": "GLOBAL", "name": "general-report", "document_type": "REPORT",
+        "scope": "PROJECT", "project_id": project["id"], "name": "general-report",
+        "document_type": "REPORT",
         "content": GENERAL_REPORT_TEMPLATE,
     }, headers=headers)
     assert dup.status_code == 409
 
+    # Creating a GLOBAL template via the API is disabled in the MVP
+    # (M3, PR #1): no global-admin role exists yet.
+    glob = client.post("/api/v1/templates", json={
+        "scope": "GLOBAL", "name": "general-report", "document_type": "REPORT",
+        "content": GENERAL_REPORT_TEMPLATE,
+    }, headers=headers)
+    assert glob.status_code == 403
+
 
 def test_schema_crud_and_front_matter_schema_version(client):
-    headers, _project, _plan = _setup_approved(client)
+    headers, project, _plan = _setup_approved(client)
     resp = client.post("/api/v1/schemas", json={
-        "scope": "GLOBAL", "name": "document-schema",
+        "scope": "PROJECT", "project_id": project["id"], "name": "document-schema",
         "fields": [
             {"name": "title", "type": "string", "required": True},
             {"name": "version", "type": "integer", "required": True},

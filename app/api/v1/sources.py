@@ -41,9 +41,19 @@ async def upload_source(
     db: Session = Depends(get_db),
     access: ProjectAccess = Depends(require_project_write),
 ):
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_BYTES:
-        raise ValidationError("file exceeds the 10 MB upload limit")
+    # m1 (PR #1): read chunked and abort as soon as the 10 MB limit is
+    # exceeded, instead of loading the whole file into RAM first.
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(64 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_UPLOAD_BYTES:
+            raise ValidationError("file exceeds the 10 MB upload limit")
+        chunks.append(chunk)
+    data = b"".join(chunks)
     return source_service.add_file_source(
         db,
         project=access.project,

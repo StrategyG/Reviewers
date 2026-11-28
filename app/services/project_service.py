@@ -151,6 +151,16 @@ def add_member(
     if existing is not None:
         if existing.role == role:
             raise ConflictError("user is already a member with this role")
+        if existing.role == Role.OWNER and role != Role.OWNER:
+            # M2: demoting an OWNER is the same last-OWNER hazard as
+            # removing one — a project must always keep >= 1 OWNER.
+            owners = db.execute(
+                select(ProjectMember).where(
+                    ProjectMember.project_id == project.id, ProjectMember.role == Role.OWNER
+                )
+            ).scalars().all()
+            if len(owners) <= 1:
+                raise ConflictError("cannot demote the last OWNER of a project")
         existing.role = role
         audit_service.record_event(
             db, event_type=AuditEventType.PROJECT_MEMBER_ROLE_CHANGED, user_id=actor.id,

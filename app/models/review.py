@@ -116,6 +116,15 @@ class Waiver(Base):
     scope_document_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("documents.id"), nullable=True
     )
+    # m4 (PR #1): the exact revision this waiver was granted against.
+    # Null = unbound (legacy waivers, e.g. a RULE waiver granted
+    # before this field existed): covers findings on any revision.
+    # When set, the waiver only covers findings whose
+    # ``target_revision_id`` matches — a waiver on v1 never waives
+    # the same finding re-appearing on v2.
+    target_revision_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_revisions.id"), nullable=True
+    )
     # Human-readable scope description, stored for the report.
     scope: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
     reason: Mapped[str] = mapped_column(Text, nullable=False)

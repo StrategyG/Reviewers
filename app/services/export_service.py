@@ -4,7 +4,9 @@
   the latest APPROVED plan — never a stale or unapproved revision.
   A document is exportable only when its current revision is
   APPROVED / READY_FOR_EXPORT / EXPORTED, a valid approval exists on
-  that exact revision, and the release-threshold evaluation
+  that exact revision *when its plan node requires approval*
+  (``node.approval_required``; the readiness gate applies the same
+  rule — m2, PR #1), and the release-threshold evaluation
   (``evaluate_document_readiness``) has no blockers. Required
   documents that are not ready BLOCK the export (409 with the
   explicit blocker list); optional documents that are not ready are
@@ -304,7 +306,18 @@ def _latest_run(db: Session, document_id: uuid.UUID) -> ValidationRun | None:
 
 def check_document_exportable(db: Session, document: Document) -> list[dict]:
     """Blockers preventing this document from being exported. Empty
-    means the exact current revision may be exported."""
+    means the exact current revision may be exported.
+
+    Unified gate (m2, PR #1): approval is required only when the
+    node's ``approval_required`` is true — the same rule the
+    readiness gate (``validation_service.evaluate_document_readiness``)
+    applies — and both gates read the node from the latest APPROVED
+    plan. A document whose node does not require approval can be
+    exported once its revision is READY_FOR_EXPORT (e.g. via
+    ``mark_ready_for_export``) with validation passing; a document
+    whose node requires approval still needs a valid approval on its
+    exact current revision. When the node cannot be found, approval
+    is required (conservative default)."""
     blockers: list[dict] = []
     if document.current_revision_id is None:
         return [{
@@ -328,15 +341,25 @@ def check_document_exportable(db: Session, document: Document) -> list[dict]:
                        "READY_FOR_EXPORT or EXPORTED revisions may be exported",
             "revision_version": revision.version,
         })
-    approval = review_service.get_valid_approval_for_revision(
-        db, document=document, revision_id=document.current_revision_id)
-    if approval is None:
-        blockers.append({
-            "type": "missing_approval", "severity": "MAJOR",
-            "document_id": str(document.id), "node_id": document.node_id,
-            "message": f"document '{document.title}' (revision v{revision.version}) "
-                       "has no valid approval on its exact current revision",
-        })
+    node = None
+    if document.plan_id is not None:
+        node = db.execute(
+            select(DocumentNode).where(
+                DocumentNode.plan_id == document.plan_id,
+                DocumentNode.node_id == document.node_id,
+            )
+        ).scalar_one_or_none()
+    approval_required = node.approval_required if node is not None else True
+    if approval_required:
+        approval = review_service.get_valid_approval_for_revision(
+            db, document=document, revision_id=document.current_revision_id)
+        if approval is None:
+            blockers.append({
+                "type": "missing_approval", "severity": "MAJOR",
+                "document_id": str(document.id), "node_id": document.node_id,
+                "message": f"document '{document.title}' (revision v{revision.version}) "
+                           "has no valid approval on its exact current revision",
+            })
     readiness = validation_service.evaluate_document_readiness(db, document)
     seen = {b["message"] for b in blockers}
     for blocker in readiness["blockers"]:
