@@ -13,4 +13,5 @@ jobs:
         with:
           python-version: '3.11'
       - run: pip install -e '.[test]'
+      - run: python -c "from reviewers.server import mcp; print('MCP server import OK')"
       - run: pytest -q

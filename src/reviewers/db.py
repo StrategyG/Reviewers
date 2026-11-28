@@ -1,4 +1,4 @@
-"""SQLite persistence adapter for the MVP. Domain services use short-lived connections."""
+"""SQLite persistence adapter for the local MVP."""
 from __future__ import annotations
 import os, sqlite3
 from contextlib import contextmanager
@@ -17,6 +17,9 @@ CREATE TABLE IF NOT EXISTS context_bundles(id TEXT PRIMARY KEY,project_id TEXT N
 CREATE TABLE IF NOT EXISTS generation_tasks(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,plan_id TEXT NOT NULL REFERENCES plans(id),context_bundle_id TEXT REFERENCES context_bundles(id),document_code TEXT NOT NULL,context_json TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'AWAITING_HOST_OUTPUT',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS validations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,document_id TEXT NOT NULL REFERENCES documents(id),revision_id TEXT NOT NULL REFERENCES revisions(id),status TEXT NOT NULL,findings_json TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,document_id TEXT NOT NULL REFERENCES documents(id),revision_id TEXT NOT NULL REFERENCES revisions(id),actor TEXT NOT NULL,decision TEXT NOT NULL,rationale TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS releases(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,plan_id TEXT NOT NULL REFERENCES plans(id),status TEXT NOT NULL,manifest_json TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS release_items(id TEXT PRIMARY KEY,release_id TEXT NOT NULL REFERENCES releases(id) ON DELETE CASCADE,document_id TEXT NOT NULL REFERENCES documents(id),revision_id TEXT NOT NULL REFERENCES revisions(id),document_code TEXT NOT NULL,path TEXT NOT NULL,format TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exports(id TEXT PRIMARY KEY,release_id TEXT NOT NULL REFERENCES releases(id),status TEXT NOT NULL,archive_path TEXT,archive_sha256 TEXT,manifest_json TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT,project_id TEXT REFERENCES projects(id) ON DELETE SET NULL,action TEXT NOT NULL,detail TEXT NOT NULL DEFAULT '{}',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE INDEX IF NOT EXISTS idx_sources_project ON sources(project_id);
 CREATE INDEX IF NOT EXISTS idx_requirements_project ON requirements(project_id);
@@ -32,7 +35,7 @@ def connect() -> Iterator[sqlite3.Connection]:
     try:
         conn.executescript(SCHEMA)
         migrations={"documents":[("plan_id","TEXT REFERENCES plans(id)")],"revisions":[("content_format","TEXT NOT NULL DEFAULT 'markdown'")],"generation_tasks":[("context_bundle_id","TEXT REFERENCES context_bundles(id)")]}
-        for table, columns in migrations.items():
+        for table,columns in migrations.items():
             existing={row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
             for name,definition in columns:
                 if name not in existing: conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")

@@ -1,6 +1,6 @@
-# Implementation MVP 0.4
+# Implementation MVP 0.5
 
-A domain-neutral, text-only MCP server MVP. MCP protocol handling is separated from domain services. The implemented generation handoff is host-assisted; the server does not claim to run model inference itself.
+A universal, domain-neutral, text-only MCP server. The MCP protocol adapter is transport-facing; document planning, generation handoff, validation, revision and release logic live in separate services.
 
 ## Run
 
@@ -9,32 +9,34 @@ A domain-neutral, text-only MCP server MVP. MCP protocol handling is separated f
     pip install -e '.[test]'
     reviewers-mcp
 
-The server uses stdio transport and SQLite. Set REVIEWERS_DB to choose the database file.
+The current server transport is stdio and persistence is SQLite. Configure `REVIEWERS_DB` and `REVIEWERS_EXPORT_DIR` for database/export locations.
 
 ## Implemented
-- Project create/list/read with persistent state.
-- Text source registry with authority labels, locator and SHA-256.
-- Atomic requirement registration; inferred requirements remain proposed.
-- Requirement-sensitive deterministic starter plan.
-- Host-proposed dynamic plan intake: accepts nodes/document_nodes, normalizes format/dependencies/sections, validates path/code/dependency graph and maps requirement IDs.
-- Plan approval gate blocks plans that leave MUST requirements unmapped.
-- Host-assisted generation task with explicit source selection.
-- Immutable context bundle and SHA-256 context snapshot.
-- Draft submission as immutable document revision with parent linkage and content hash.
-- Baseline Markdown blueprint-section validation, JSON parsing and CSV header/row-width validation.
-- Validation and approval bound to the exact current revision.
-- Audit records for core project/source/requirement/plan/generation/revision/validation/approval events.
 
-## Local verification
+- Persistent project create/list/read.
+- Text source registry with explicit authority, locator and SHA-256.
+- Atomic requirements with origin and priority; inferred requirements remain proposed.
+- Deterministic starter plan and host-assisted custom plan submission.
+- Plan normalization, path/dependency validation and MUST requirement coverage gate.
+- Plan approval before generation.
+- Host-assisted generation task with explicitly selected sources.
+- Immutable context bundles with SHA-256.
+- Draft document revisions with revision numbers, parent linkage and content hashes.
+- Baseline Markdown blueprint-section, JSON syntax and CSV structure validation.
+- Validation and human approval bound to the exact current revision.
+- Release candidate composition requiring each mandatory document revision to be approved and validated.
+- Export to ZIP with document index, package readme, source/dependency registers, manifest, file SHA-256 list and archive SHA-256.
+- GitHub Actions verifies MCP server import and runs unit tests.
 
-    PYTHONPATH=src pytest -q
-    python -m py_compile src/reviewers/*.py
+## Verification
 
-Latest local result: 15 tests passed; syntax compilation passed. Latest GitHub Actions run must be checked separately for the newest commit. MCP runtime/client interoperability is not yet verified.
+Latest local domain test command: `PYTHONPATH=src pytest -q` — 17 passed before release/export integration tests were added. Release/export tests are included in the current branch update and must be re-run by CI. Python syntax compilation passed locally. MCP package import is checked in CI because the local environment does not have the MCP SDK installed.
 
 ## Limitations
-- Planner is rule-based plus host-assisted plan intake; no server-side model provider gateway is configured.
-- Validation is baseline, not full requirement entailment, citation verification, semantic consistency, or arbitrary cross-document invariants.
-- Actor identity is a caller parameter in this local MVP; production authentication, role authorization and multi-tenant isolation are not implemented.
-- Binary source extraction, remote HTTP transport, release composition, ZIP export, manifest verification and backup/restore are not implemented.
-- Production readiness is NOT VERIFIED.
+
+- Dynamic plan proposals are host-assisted or deterministic; no server-side model provider gateway is configured.
+- Semantic and cross-document validation remain limited; current validation checks document format, mandatory headings, placeholders, and exact revision state.
+- Actor identity is supplied as a parameter in this local MVP. Production authentication, role authorization and tenant isolation are not implemented.
+- Source registry currently accepts text content; binary extraction is not implemented.
+- No remote HTTP transport, release lifecycle UI, backup/restore or production hardening yet.
+- Production readiness remains NOT VERIFIED.
