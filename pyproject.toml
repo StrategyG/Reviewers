@@ -3,8 +3,8 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 [project]
 name = "reviewers-universal-document-mcp"
-version = "0.1.0"
-description = "Domain-neutral MCP server for structured document generation workflows"
+version = "0.2.0"
+description = "Domain-neutral MCP server for structured text document generation"
 requires-python = ">=3.10"
 dependencies = ["mcp>=1.0.0"]
 [project.optional-dependencies]
