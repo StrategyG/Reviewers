@@ -1,14 +1,77 @@
-import os, tempfile
-from pathlib import Path
+import json
 import pytest
-from reviewers import db,core
+from reviewers import db, core
+
 @pytest.fixture(autouse=True)
-def isolated(tmp_path,monkeypatch):
- monkeypatch.setattr(db,"DB_PATH",tmp_path/"test.sqlite"); db.connect().close()
-def test_project_and_plan():
- p=core.create_project("Test","brief"); plan=core.propose_plan(p["project_id"]); assert core.validate_plan(plan)["status"]=="PASS"
-def test_cycle_and_dangling():
- assert core.validate_plan([{"code":"A","dependencies":["B"]}])["status"]=="FAIL"
- assert core.validate_plan([{"code":"A","dependencies":["A"]}])["status"]=="FAIL"
-def test_save_document():
- p=core.create_project("Test","brief"); d=core.save_document(p["project_id"],"D1","Doc","content"); assert d["revision"]==1; assert len(core.get_documents(p["project_id"]))==1
+def isolated(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.sqlite3")
+    with db.connect():
+        pass
+
+def test_project_and_dynamic_plan():
+    p = core.create_project("Test", "Create a structured project document.")
+    plan = core.propose_plan(p["project_id"])
+    assert plan["status"] == "DRAFT"
+    assert [n["code"] for n in plan["nodes"]] == ["PROJECT_OVERVIEW"]
+    assert core.validate_plan(plan)["status"] == "PASS"
+
+def test_requirements_change_plan_shape():
+    p = core.create_project("Test", "Write a document set.")
+    core.add_requirement(p["project_id"], "Every MUST requirement shall have a validation check.")
+    plan = core.propose_plan(p["project_id"])
+    assert "REQUIREMENTS_REGISTER" in [n["code"] for n in plan["nodes"]]
+    assert "VALIDATION_PLAN" in [n["code"] for n in plan["nodes"]]
+
+def test_plan_rejects_duplicate_and_dangling():
+    assert core.validate_plan([{"code":"A","path":"a.md","dependencies":["B"]}])["status"] == "FAIL"
+    assert core.validate_plan([{"code":"A","path":"a.md","dependencies":[]},{"code":"A","path":"b.md","dependencies":[]}])["status"] == "FAIL"
+
+def test_plan_rejects_cycles_and_unsafe_paths():
+    cycle = [{"code":"A","title":"A","purpose":"A doc","format":"md","path":"a.md","dependencies":["B"]},{"code":"B","title":"B","purpose":"B doc","format":"md","path":"b.md","dependencies":["A"]}]
+    assert "mandatory dependency cycle" in core.validate_plan(cycle)["errors"]
+    unsafe = [{"code":"A","title":"A","purpose":"A doc","format":"md","path":"../x.md","dependencies":[]}]
+    assert any("unsafe or invalid document path" in e for e in core.validate_plan(unsafe)["errors"])
+
+def test_host_assisted_generation_and_validation():
+    p = core.create_project("Test", "Generate overview.")
+    plan = core.propose_plan(p["project_id"])
+    core.approve_plan(p["project_id"], plan["plan_id"], "owner")
+    task = core.prepare_generation_task(p["project_id"], plan["plan_id"], "PROJECT_OVERVIEW")
+    doc = core.submit_generated_document(p["project_id"], task["generation_task_id"], "Overview", "# Overview\n\nA complete draft.")
+    assert doc["status"] == "DRAFT"
+    result = core.validate_document(p["project_id"], doc["document_id"], doc["revision_id"])
+    assert result["status"] == "PASS"
+    approved = core.approve_document_revision(p["project_id"], doc["document_id"], doc["revision_id"], "owner", "Reviewed")
+    assert approved["status"] == "APPROVED"
+
+def test_inferred_requirement_not_auto_accepted():
+    p = core.create_project("Test", "brief")
+    r = core.add_requirement(p["project_id"], "Possible extra deliverable", origin="INFERRED_PROPOSED")
+    assert r["status"] == "PROPOSED"
+
+def test_duplicate_paths_and_windows_paths_rejected():
+    duplicate = [
+        {"code": "A", "title": "A", "purpose": "A doc", "format": "md", "path": "same.md", "dependencies": []},
+        {"code": "B", "title": "B", "purpose": "B doc", "format": "md", "path": "SAME.md", "dependencies": []},
+    ]
+    assert "duplicate document paths" in core.validate_plan(duplicate)["errors"]
+    windows = [{"code": "A", "title": "A", "purpose": "A doc", "format": "md", "path": "C:\\temp\\x.md", "dependencies": []}]
+    assert any("unsafe or invalid document path" in e for e in core.validate_plan(windows)["errors"])
+
+def test_generation_task_cannot_be_submitted_twice():
+    p = core.create_project("Test", "Generate overview.")
+    plan = core.propose_plan(p["project_id"])
+    core.approve_plan(p["project_id"], plan["plan_id"], "owner")
+    task = core.prepare_generation_task(p["project_id"], plan["plan_id"], "PROJECT_OVERVIEW")
+    core.submit_generated_document(p["project_id"], task["generation_task_id"], "Overview", "Draft")
+    with pytest.raises(ValueError, match="not awaiting output"):
+        core.submit_generated_document(p["project_id"], task["generation_task_id"], "Overview", "Duplicate")
+
+def test_approved_plan_record_does_not_rewrite_plan_snapshot():
+    p = core.create_project("Test", "Generate overview.")
+    plan = core.propose_plan(p["project_id"])
+    core.approve_plan(p["project_id"], plan["plan_id"], "owner")
+    with db.connect() as conn:
+        row = conn.execute("SELECT status, plan_json FROM plans WHERE id=?", (plan["plan_id"],)).fetchone()
+    assert row["status"] == "APPROVED"
+    assert json.loads(row["plan_json"])["status"] == "DRAFT"
