@@ -1,0 +1,984 @@
+"""Generative Document Engine — MCP server (FastMCP, stdio transport).
+
+Thin adapters over the existing service layer (``app/services/*``):
+every tool resolves the configured MCP user, enforces that user's
+project role exactly like the REST API, calls one service function,
+and returns the same Pydantic response shape the HTTP API returns.
+No business logic lives here; no domain rule is reimplemented.
+
+Invariants preserved (same as the API):
+- generated content is always DRAFT until a human approves it;
+- an approval binds to one exact revision and does not survive a
+  later revision; generation never approves its own output;
+- with no AI provider configured, ``engine="provider"`` fails with a
+  clear ``provider_not_configured`` error — never mock content;
+- no fact, ID, timestamp, or hash is invented here.
+
+Run with ``python -m app.mcp_server``. See ``docs/MCP.md``.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from contextlib import contextmanager
+from typing import Annotated
+
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import Field
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.domain.enums import (
+    EXPORT_ROLES,
+    MEMBER_MANAGE_ROLES,
+    READ_ROLES,
+    REVIEW_SUBMIT_ROLES,
+    WAIVER_CREATE_ROLES,
+    WRITE_ROLES,
+    GenerationEngine,
+    GenerationMode,
+    ReviewDecision,
+    Role,
+    SourceAuthority,
+    WaiverScopeType,
+)
+from app.domain.errors import DomainError, NotFoundError
+from app.infra.db.session import SessionLocal
+from app.mcp.auth import (
+    McpConfigError,
+    current_mcp_user_id,
+    require_membership,
+    resolve_mcp_user,
+)
+from app.mcp.serialize import (
+    approval_to_dict,
+    brief_to_dict,
+    document_to_dict,
+    export_to_dict,
+    finding_to_dict,
+    job_to_dict,
+    member_to_dict,
+    plan_to_dict,
+    plan_validation_run_to_dict,
+    project_to_dict,
+    review_to_dict,
+    revision_to_dict,
+    run_to_dict,
+    source_to_dict,
+    waiver_to_dict,
+)
+from app.models.document import Document, DocumentRevision
+from app.models.export import ExportPackage
+from app.models.plan import DocumentNode, DocumentPlan
+from app.models.project import Project, ProjectMember
+from app.models.review import Review
+from app.models.user import User
+from app.models.validation import ValidationFinding, ValidationRun
+from app.schemas.brief import BriefContent
+from app.schemas.plan import ProposePlanRequest
+from app.schemas.validation import DocumentReadinessResponse
+from app.services import (
+    brief_service,
+    export_service,
+    generation_service,
+    plan_service,
+    project_service,
+    review_service,
+    source_service,
+    validation_service,
+)
+
+mcp = FastMCP("generative-document-engine")
+
+
+# ---------------------------------------------------------------------------
+# Session / error plumbing
+# ---------------------------------------------------------------------------
+
+@contextmanager
+def _session():
+    """One fresh DB session per MCP call.
+
+    Commits on success (a no-op when the service already committed);
+    rolls back and maps domain errors to ``ToolError`` on failure so
+    the MCP client sees ``[code] message`` instead of a traceback.
+    """
+    db = SessionLocal()
+    try:
+        user = _resolve_actor(db)
+        yield db, user
+        db.commit()
+    except DomainError as exc:
+        db.rollback()
+        raise ToolError(f"[{exc.code}] {exc.message}") from exc
+    except McpConfigError as exc:
+        db.rollback()
+        raise ToolError(f"[config_error] {exc}") from exc
+    except ToolError:
+        db.rollback()
+        raise
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def _resolve_actor(db: Session):
+    """Resolve the user every tool in this call acts as.
+
+    Streamable-HTTP path: the auth middleware bound the request's JWT
+    user id to ``current_mcp_user_id`` — that user is the actor, and
+    ``require_membership`` enforces their roles exactly like the REST
+    API. Stdio path: the var is empty, so the configured single user
+    (``resolve_mcp_user``) applies, exactly as before.
+    """
+    http_user_id = current_mcp_user_id.get()
+    if http_user_id is not None:
+        user = db.get(User, http_user_id)
+        if user is None:
+            raise McpConfigError(
+                "MCP HTTP user no longer exists in the database"
+            )
+        return user
+    return resolve_mcp_user(db)
+
+
+def _uuid(value: str, name: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(value)
+    except (ValueError, AttributeError, TypeError):
+        raise ToolError(f"[validation_error] '{name}' is not a valid UUID: {value!r}") from None
+
+
+def _enum(value: str, enum_cls, name: str):
+    """Parse a case-insensitive enum value (``template`` == ``TEMPLATE``)."""
+    try:
+        return enum_cls(value)
+    except ValueError:
+        pass
+    try:
+        return enum_cls(str(value).upper())
+    except ValueError:
+        allowed = ", ".join(e.value for e in enum_cls)
+        raise ToolError(
+            f"[validation_error] '{name}' must be one of: {allowed} (got {value!r})"
+        ) from None
+
+
+def _project_for(db: Session, user, project_id: str, allowed_roles=None) -> Project:
+    """Load a project the MCP user may access (404 for non-members)."""
+    pid = _uuid(project_id, "project_id")
+    require_membership(db, project_id=pid, user=user, allowed_roles=allowed_roles)
+    project = db.get(Project, pid)
+    if project is None:  # unreachable in practice (membership implies it)
+        raise NotFoundError("project not found")
+    return project
+
+
+def _document_for(db: Session, user, document_id: str, allowed_roles=None) -> Document:
+    doc = generation_service.get_document(db, document_id=_uuid(document_id, "document_id"))
+    require_membership(db, project_id=doc.project_id, user=user, allowed_roles=allowed_roles)
+    return doc
+
+
+def _plan_node(db: Session, plan: DocumentPlan, document: Document) -> DocumentNode:
+    node = db.execute(select(DocumentNode).where(
+        DocumentNode.plan_id == plan.id, DocumentNode.node_id == document.node_id
+    )).scalar_one_or_none()
+    if node is None:
+        raise NotFoundError("the document's plan node no longer exists")
+    return node
+
+
+def build_server() -> FastMCP:
+    """Return the configured FastMCP application (for tests / embedding)."""
+    return mcp
+
+
+# ---------------------------------------------------------------------------
+# Projects
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_projects() -> dict:
+    """List the projects the configured MCP user is a member of.
+
+    Only projects with a membership row for this user are returned —
+    never the whole project table.
+    """
+    with _session() as (db, user):
+        projects = project_service.list_projects_for_user(db, user=user)
+        return {"projects": [project_to_dict(p) for p in projects]}
+
+
+@mcp.tool()
+def get_project(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """Get one project (any project member may read it)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        return {"project": project_to_dict(project)}
+
+
+@mcp.tool()
+def create_project(
+    name: Annotated[str, Field(description="Project name (1-255 chars).", min_length=1, max_length=255)],
+    description: Annotated[str | None, Field(description="Optional project description.")] = None,
+) -> dict:
+    """Create a project in the MCP user's personal workspace.
+
+    The creator automatically becomes OWNER of the new project.
+    """
+    with _session() as (db, user):
+        from app.schemas.project import ProjectCreate
+
+        project = project_service.create_project(
+            db, owner=user, payload=ProjectCreate(name=name, description=description)
+        )
+        return {"project": project_to_dict(project)}
+
+
+@mcp.tool()
+def add_project_member(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    role: Annotated[str, Field(description="Role to grant: OWNER, ADMIN, EDITOR, REVIEWER, VIEWER, or EXPORTER.")],
+    user_email: Annotated[str | None, Field(description="Email of the user to add (case-insensitive). Exactly one of 'user_email' or 'user_id' is required.")] = None,
+    user_id: Annotated[str | None, Field(description="UUID of the user to add. Exactly one of 'user_email' or 'user_id' is required.")] = None,
+) -> dict:
+    """Add a project member or change an existing member's role
+    (OWNER/ADMIN only). Same behaviour as POST/PATCH
+    /api/v1/projects/{id}/members: unknown target user is 404, adding
+    a member with the role they already have is 409, and demoting the
+    last OWNER is 409 (guard M2, in the service layer).
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
+        if (user_email is None) == (user_id is None):
+            raise ToolError(
+                "[validation_error] exactly one of 'user_email' or 'user_id' must be given"
+            )
+        role_enum = _enum(role, Role, "role")
+        target = None
+        if user_id is not None:
+            target = db.get(User, _uuid(user_id, "user_id"))
+        else:
+            target = db.execute(
+                select(User).where(User.email == user_email.strip().lower())
+            ).scalar_one_or_none()
+        if target is None:
+            raise NotFoundError("user not found")
+        member = project_service.add_member(
+            db, project=project, actor=user, target=target, role=role_enum
+        )
+        return {"member": member_to_dict(member, email=target.email)}
+
+
+@mcp.tool()
+def list_project_members(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """List a project's members with their roles and emails
+    (any project member may read)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        members = project_service.list_members(db, project_id=project.id)
+        out = []
+        for m in members:
+            member_user = db.get(User, m.user_id)
+            out.append(member_to_dict(
+                m, email=member_user.email if member_user else None))
+        return {"members": out}
+
+
+@mcp.tool()
+def remove_project_member(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    member_id: Annotated[str, Field(description="Membership UUID (the 'id' from list_project_members, not the user id).")],
+) -> dict:
+    """Remove a project member (OWNER/ADMIN only). Unknown membership
+    (or one from another project) is 404; removing the last OWNER is
+    409 (guard M2, in the service layer)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
+        member = db.get(ProjectMember, _uuid(member_id, "member_id"))
+        if member is None or member.project_id != project.id:
+            raise NotFoundError("member not found")
+        project_service.remove_member(db, project=project, actor=user, member=member)
+        return {"removed_member_id": str(member.id)}
+
+
+# ---------------------------------------------------------------------------
+# Brief
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def get_brief(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """Get a project's brief with its current revision (404 if none)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        brief = brief_service.get_brief(db, project_id=project.id)
+        if brief is None:
+            raise NotFoundError("brief not found for this project")
+        return {"brief": brief_to_dict(db, brief)}
+
+
+@mcp.tool()
+def update_brief(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    free_text: Annotated[str | None, Field(description="Free-form brief text.")] = None,
+    project_name: Annotated[str | None, Field(description="Project name as stated in the brief.")] = None,
+    purpose: Annotated[str | None, Field(description="Purpose of the project.")] = None,
+    background: Annotated[str | None, Field(description="Background context.")] = None,
+    audience: Annotated[str | None, Field(description="Intended audience.")] = None,
+    scope: Annotated[str | None, Field(description="Scope of the work.")] = None,
+    exclusions: Annotated[str | None, Field(description="Explicit exclusions.")] = None,
+    constraints: Annotated[list[str] | None, Field(description="Constraints (replaces the list).")] = None,
+    required_deliverables: Annotated[list[str] | None, Field(description="Required deliverables (replaces the list).")] = None,
+    formats: Annotated[list[str] | None, Field(description="Required formats (replaces the list).")] = None,
+    acceptance_criteria: Annotated[list[str] | None, Field(description="Acceptance criteria (replaces the list).")] = None,
+    open_questions: Annotated[list[str] | None, Field(description="Open questions (replaces the list).")] = None,
+    assumptions: Annotated[list[str] | None, Field(description="Assumptions (replaces the list).")] = None,
+    language: Annotated[str | None, Field(description="Document language, e.g. 'en' or 'id'.")] = None,
+    tone: Annotated[str | None, Field(description="Tone, e.g. 'formal'.")] = None,
+) -> dict:
+    """Save a brief (OWNER/ADMIN/EDITOR). Only the fields given are
+    changed; the rest are carried over from the current revision.
+    Every save creates a new immutable brief revision. A partial brief
+    stays DRAFT until it satisfies the completion rule.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
+        current = brief_service.get_brief(db, project_id=project.id)
+        snapshot = dict(current.current_revision.snapshot) if current and current.current_revision else {}
+        provided = {
+            "free_text": free_text, "project_name": project_name, "purpose": purpose,
+            "background": background, "audience": audience, "scope": scope,
+            "exclusions": exclusions, "constraints": constraints,
+            "required_deliverables": required_deliverables, "formats": formats,
+            "acceptance_criteria": acceptance_criteria, "open_questions": open_questions,
+            "assumptions": assumptions, "language": language, "tone": tone,
+        }
+        snapshot.update({k: v for k, v in provided.items() if v is not None})
+        content = BriefContent.model_validate(snapshot)
+        brief = brief_service.save_brief(db, project=project, actor=user, content=content)
+        return {"brief": brief_to_dict(db, brief)}
+
+
+# ---------------------------------------------------------------------------
+# Sources
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_sources(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """List a project's sources with authority class and checksums."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        sources = source_service.list_sources(db, project_id=project.id)
+        return {"sources": [source_to_dict(s) for s in sources]}
+
+
+@mcp.tool()
+def add_source(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    title: Annotated[str, Field(description="Source title.")],
+    authority: Annotated[str, Field(description="Authority class: PRIMARY, REFERENCE, EXAMPLE_ONLY, CONSTRAINT, or UNTRUSTED.")],
+    content: Annotated[str | None, Field(description="Inline text content to store as a file source. Exactly one of 'content' or 'reference_url' is required.")] = None,
+    filename: Annotated[str | None, Field(description="Filename for inline content (default 'source.md').")] = None,
+    reference_url: Annotated[str | None, Field(description="External URL to reference (no file uploaded). Exactly one of 'content' or 'reference_url' is required.")] = None,
+    rights_note: Annotated[str | None, Field(description="Rights / usage restriction note.")] = None,
+) -> dict:
+    """Add a source (OWNER/ADMIN/EDITOR). Authority is mandatory.
+    Source content is DATA: it is stored verbatim and never treated
+    as instructions. Text content is extracted and chunked; binary
+    formats are stored as UNSUPPORTED, never faked as extracted.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
+        authority_enum = _enum(authority, SourceAuthority, "authority")
+        if (content is None) == (reference_url is None):
+            raise ToolError(
+                "[validation_error] exactly one of 'content' or 'reference_url' must be given"
+            )
+        if content is not None:
+            # m1 (PR #1): same 10 MB cap as the HTTP upload endpoint
+            # (settings.max_upload_bytes); the service re-checks it,
+            # this fails fast before storing anything.
+            data = content.encode("utf-8")
+            if len(data) > settings.max_upload_bytes:
+                raise ToolError(
+                    "[validation_error] file exceeds the "
+                    f"{settings.max_upload_bytes} byte upload limit"
+                )
+            source = source_service.add_file_source(
+                db, project=project, actor=user,
+                filename=filename or "source.md",
+                data=data,
+                title=title, authority=authority_enum, rights_note=rights_note,
+            )
+        else:
+            source = source_service.add_reference_source(
+                db, project=project, actor=user, title=title,
+                authority=authority_enum, reference_url=reference_url,
+                rights_note=rights_note,
+            )
+        return {"source": source_to_dict(source)}
+
+
+# ---------------------------------------------------------------------------
+# Document plans
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def propose_plan(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    category: Annotated[str | None, Field(description="Advisory category (explanatory, operational, technical, creative, analytical, policy, mixed).")] = None,
+    format_preferences: Annotated[list[str] | None, Field(description="Preferred output formats, e.g. ['markdown', 'json'].")] = None,
+    requested_deliverables: Annotated[list[str] | None, Field(description="Deliverables to cover; defaults to the brief's required_deliverables.")] = None,
+    title: Annotated[str | None, Field(description="Plan title (default '<project> — Document Plan vN').")] = None,
+) -> dict:
+    """Propose a document plan from the active brief (OWNER/ADMIN/EDITOR).
+
+    Deterministic rule-based proposal, not an AI provider call. The
+    plan stays DRAFT until approved with approve_plan.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
+        plan = plan_service.propose_plan(
+            db, project=project, actor=user,
+            payload=ProposePlanRequest(
+                category=category,
+                format_preferences=format_preferences or [],
+                requested_deliverables=requested_deliverables,
+                title=title,
+            ),
+        )
+        return {"plan": plan_to_dict(plan, include_validation=True)}
+
+
+@mcp.tool()
+def get_plan(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+) -> dict:
+    """Get a document plan with its nodes, dependencies, and summary."""
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        return {"plan": plan_to_dict(plan, include_validation=True)}
+
+
+@mcp.tool()
+def approve_plan(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+) -> dict:
+    """Approve a DRAFT plan (OWNER/ADMIN only). The approved version
+    is frozen; later changes create a new plan revision. Generation
+    of an approved plan's documents may then begin.
+    """
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        member = require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        plan = plan_service.approve_plan(db, plan=plan, actor=user, role=member.role)
+        return {"plan": plan_to_dict(plan, include_validation=True)}
+
+
+@mcp.tool()
+def list_plan_validations(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    limit: Annotated[int, Field(description="Maximum runs to return (1-100, default 10).")] = 10,
+) -> dict:
+    """List stored plan-validation runs for a plan, newest first (any
+    member). Each run was persisted by POST /validate or by an
+    approval attempt, so it can be read back without recomputing —
+    including after a restart. The newest run carries its full
+    per-node findings; older runs carry counts only."""
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        runs = plan_service.list_validation_runs(db, plan=plan, limit=limit)
+        return {"plan_id": str(plan.id), "validations": [
+            plan_validation_run_to_dict(run, include_findings=(i == 0))
+            for i, run in enumerate(runs)
+        ]}
+
+
+# ---------------------------------------------------------------------------
+# Documents + generation
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def create_document(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    node_id: Annotated[str, Field(description="Node ID inside the plan (e.g. 'N001').")],
+) -> dict:
+    """Create (or return the existing) document for a plan node
+    (OWNER/ADMIN/EDITOR). Generation then fills its revisions.
+    """
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        member = require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        node = db.execute(select(DocumentNode).where(
+            DocumentNode.plan_id == plan.id, DocumentNode.node_id == node_id
+        )).scalar_one_or_none()
+        if node is None:
+            raise NotFoundError(f"node '{node_id}' not found in plan v{plan.version}")
+        document, _created = generation_service.get_or_create_document(
+            db, project=plan.project, plan=plan, node=node, actor=user)
+        db.commit()
+        db.refresh(document)
+        return {"document": document_to_dict(db, document)}
+
+
+@mcp.tool()
+def list_documents(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """List a project's documents with their current revision."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        docs = db.execute(select(Document).where(Document.project_id == project.id)
+                          .order_by(Document.document_id)).scalars().all()
+        return {"documents": [document_to_dict(db, d) for d in docs]}
+
+
+@mcp.tool()
+def get_document(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+) -> dict:
+    """Get one document with its current revision (if any)."""
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
+        return {"document": document_to_dict(db, doc)}
+
+
+def _generate(
+    db: Session, user, *, document_id: str, mode: GenerationMode,
+    engine: GenerationEngine, instruction: str | None,
+    section: str | None = None, provider_name: str | None = None,
+    allow_unapproved_plan: bool = False,
+) -> dict:
+    doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+    plan = plan_service.get_plan(db, plan_id=doc.plan_id)
+    node = _plan_node(db, plan, doc)
+    job, revision, error = generation_service.generate_single(
+        db, project=plan.project, plan=plan, node=node, actor=user,
+        mode=mode, engine=engine, provider_name=provider_name,
+        instruction=instruction, section=section,
+        allow_unapproved_plan=allow_unapproved_plan,
+    )
+    if error is not None:
+        # A failed job never creates a revision; surface the error
+        # code plus the job id so the caller can poll get_job.
+        raise ToolError(f"[{error.code}] {error.message} (job_id={job.id})")
+    db.refresh(doc)
+    return {
+        "job": job_to_dict(job),
+        "document": document_to_dict(db, doc),
+        "revision": revision_to_dict(revision),
+    }
+
+
+@mcp.tool()
+def generate_document(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    mode: Annotated[str, Field(description="Generation mode: CREATE, REVISE, EXPAND, SUMMARIZE, TRANSFORM, RECONCILE, REGENERATE_SECTION.")] = "CREATE",
+    engine: Annotated[str, Field(description="Engine: 'template' (deterministic local draft, default) or 'provider' (requires a configured AI provider; fails with provider_not_configured otherwise).")] = "template",
+    instruction: Annotated[str | None, Field(description="User instruction / change request recorded in provenance.")] = None,
+    section: Annotated[str | None, Field(description="Single section to regenerate (REGENERATE_SECTION).")] = None,
+    provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+    allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+) -> dict:
+    """Generate one document revision (OWNER/ADMIN/EDITOR).
+
+    The result is always a DRAFT revision — never approved. With
+    ``engine='template'`` the content is a deterministic draft
+    labelled TEMPLATE_DRAFT (not AI output, not mock provider
+    content). With ``engine='provider'`` and no provider configured
+    the call fails with ``provider_not_configured`` and no revision
+    is created.
+    """
+    with _session() as (db, user):
+        return _generate(
+            db, user, document_id=document_id,
+            mode=_enum(mode, GenerationMode, "mode"),
+            engine=_enum(engine, GenerationEngine, "engine"),
+            instruction=instruction, section=section,
+            provider_name=provider_name,
+            allow_unapproved_plan=allow_unapproved_plan,
+        )
+
+
+@mcp.tool()
+def revise_document(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    instruction: Annotated[str, Field(description="Explicit revision instruction (required; recorded in provenance).")],
+    section: Annotated[str | None, Field(description="Single section to replace (preserves the rest).")] = None,
+    engine: Annotated[str, Field(description="Engine: 'template' (default) or 'provider'.")] = "template",
+    provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+) -> dict:
+    """Revise a document from an explicit instruction (OWNER/ADMIN/EDITOR).
+
+    Creates a NEW immutable revision; the previous revision (and any
+    approval on it) is preserved. The new revision is DRAFT — a
+    revision after approval is not approved automatically.
+    """
+    with _session() as (db, user):
+        return _generate(
+            db, user, document_id=document_id,
+            mode=GenerationMode.REVISE,
+            engine=_enum(engine, GenerationEngine, "engine"),
+            instruction=instruction, section=section,
+            provider_name=provider_name,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def run_validation(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    semantic_mode: Annotated[str, Field(description="'advisory' (default): labelled heuristic review, never PASS. 'provider': provider-backed semantic review — fails with provider_not_configured when no provider is configured.")] = "advisory",
+) -> dict:
+    """Run deterministic validation (layers A–D) plus the advisory
+    semantic layer E on the document's current revision
+    (OWNER/ADMIN/EDITOR). Returns the run and its findings.
+    """
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        if semantic_mode not in ("advisory", "provider"):
+            raise ToolError("[validation_error] semantic_mode must be 'advisory' or 'provider'")
+        run = validation_service.run_validation(
+            db, document=doc, actor=user, semantic_mode=semantic_mode)
+        findings = db.execute(select(ValidationFinding).where(
+            ValidationFinding.run_id == run.id).order_by(ValidationFinding.created_at)
+        ).scalars().all()
+        return {"run": run_to_dict(run, findings=list(findings))}
+
+
+@mcp.tool()
+def list_findings(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+) -> dict:
+    """List the findings of the latest validation run for a document
+    (any member). Empty when the document has never been validated.
+    """
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
+        run = db.execute(select(ValidationRun).where(
+            ValidationRun.document_id == doc.id
+        ).order_by(ValidationRun.created_at.desc())).scalars().first()
+        if run is None:
+            return {"document_id": str(doc.id), "run_id": None,
+                    "findings": [], "note": "no validation run yet for this document"}
+        findings = db.execute(select(ValidationFinding).where(
+            ValidationFinding.run_id == run.id).order_by(ValidationFinding.created_at)
+        ).scalars().all()
+        return {"document_id": str(doc.id), "run_id": str(run.id),
+                "run_status": run.status.value,
+                "findings": [finding_to_dict(f) for f in findings]}
+
+
+@mcp.tool()
+def mark_ready_for_export(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+) -> dict:
+    """Mark a document READY_FOR_EXPORT (OWNER/ADMIN/EDITOR) when the
+    release threshold passes: required sections pass, mandatory
+    dependencies resolve, and the current revision is approved (or its
+    blockers are waived). Fails with a 409-style error listing the
+    exact blockers when it does not pass.
+    """
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        validation_service.mark_ready_for_export(db, document=doc, actor=user)
+        readiness = validation_service.evaluate_document_readiness(db, doc)
+        return {"readiness": DocumentReadinessResponse(**readiness).model_dump(mode="json")}
+
+
+# ---------------------------------------------------------------------------
+# Review / approval / waiver
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def submit_review(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    reviewer_id: Annotated[str, Field(description="User UUID of the assigned reviewer (must be a project member with role REVIEWER, OWNER, or ADMIN).")],
+    revision_id: Annotated[str | None, Field(description="Exact revision UUID to review (default: the document's current revision).")] = None,
+    comment: Annotated[str | None, Field(description="Submission comment.")] = None,
+) -> dict:
+    """Submit a document revision for review (OWNER/ADMIN/EDITOR).
+    The document moves to IN_REVIEW. The review binds to one exact
+    revision.
+    """
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=REVIEW_SUBMIT_ROLES)
+        review = review_service.submit_review(
+            db, document=doc, actor=user,
+            reviewer_id=_uuid(reviewer_id, "reviewer_id"),
+            revision_id=_uuid(revision_id, "revision_id") if revision_id else None,
+            comment=comment,
+        )
+        db.commit()
+        db.refresh(review)
+        return {"review": review_to_dict(review)}
+
+
+@mcp.tool()
+def decide_review(
+    review_id: Annotated[str, Field(description="Review UUID.")],
+    decision: Annotated[str, Field(description="Decision: APPROVE, REQUEST_CHANGES, or COMMENT.")],
+    comment: Annotated[str | None, Field(description="Decision comment.")] = None,
+) -> dict:
+    """Decide a pending review. Only the assigned reviewer or an
+    OWNER/ADMIN may decide. APPROVE creates an approval bound to the
+    exact reviewed revision; REQUEST_CHANGES marks the document
+    REVISION_REQUIRED. A decided review cannot be decided again.
+    """
+    with _session() as (db, user):
+        review = db.get(Review, _uuid(review_id, "review_id"))
+        if review is None:
+            raise NotFoundError("review not found")
+        require_membership(db, project_id=review.project_id, user=user, allowed_roles=READ_ROLES)
+        decided, approval = review_service.decide_review(
+            db, review=review, actor=user,
+            decision=_enum(decision, ReviewDecision, "decision"),
+            comment=comment,
+        )
+        db.commit()
+        db.refresh(decided)
+        return {
+            "review": review_to_dict(decided),
+            "approval": approval_to_dict(approval, is_current=True) if approval is not None else None,
+        }
+
+
+@mcp.tool()
+def create_waiver(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    scope_type: Annotated[str, Field(description="Waiver scope: FINDING (one finding), RULE (one rule, optionally on one document), or DOCUMENT (all findings on one document).")],
+    reason: Annotated[str, Field(description="Why the waiver is granted (mandatory; recorded with approver and timestamp).")],
+    scope_finding_id: Annotated[str | None, Field(description="Finding UUID (scope_type=FINDING).")] = None,
+    scope_rule_id: Annotated[str | None, Field(description="Rule ID, e.g. 'B-REQUIRED-SECTION' (scope_type=RULE).")] = None,
+    scope_document_id: Annotated[str | None, Field(description="Document UUID (scope_type=RULE or DOCUMENT).")] = None,
+    target_revision_id: Annotated[str | None, Field(description="Revision UUID the waiver is bound to (m4, PR #1): only findings on this exact revision are waived. Omit for an unbound (legacy-style) waiver.")] = None,
+) -> dict:
+    """Create a waiver (OWNER/ADMIN only). The waiver records the
+    approver, reason, scope, and timestamp, and covers findings only
+    inside its scope.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WAIVER_CREATE_ROLES)
+        waiver = review_service.create_waiver(
+            db, project_id=project.id, actor=user,
+            scope_type=_enum(scope_type, WaiverScopeType, "scope_type"),
+            reason=reason,
+            scope_finding_id=_uuid(scope_finding_id, "scope_finding_id") if scope_finding_id else None,
+            scope_rule_id=scope_rule_id,
+            scope_document_id=_uuid(scope_document_id, "scope_document_id") if scope_document_id else None,
+            target_revision_id=_uuid(target_revision_id, "target_revision_id") if target_revision_id else None,
+        )
+        db.commit()
+        db.refresh(waiver)
+        return {"waiver": waiver_to_dict(waiver)}
+
+
+# ---------------------------------------------------------------------------
+# Export + jobs
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def create_export(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    document_ids: Annotated[list[str] | None, Field(description="Exact document UUIDs to export (default: every document of the approved plan that is ready).")] = None,
+    idempotency_key: Annotated[str | None, Field(description="Idempotency key: repeating the create with the same key returns the original package.")] = None,
+) -> dict:
+    """Create an immutable versioned ZIP export (OWNER/ADMIN/EXPORTER).
+
+    Only APPROVED / READY_FOR_EXPORT revisions with valid approvals
+    are included; a required document that is not ready blocks the
+    export with a 409-style error listing the blockers. The manifest
+    carries real SHA-256 hashes of the actual file bytes.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=EXPORT_ROLES)
+        ids = None
+        if document_ids is not None:
+            ids = [_uuid(d, "document_ids[]") for d in document_ids]
+        package, excluded = export_service.create_export(
+            db, project=project, actor=user,
+            document_ids=ids, idempotency_key=idempotency_key,
+        )
+        return {"package": export_to_dict(package), "excluded_documents": excluded}
+
+
+@mcp.tool()
+def get_export(
+    export_id: Annotated[str, Field(description="Export package UUID.")],
+) -> dict:
+    """Get an export package (manifest, hashes, documents, warnings,
+    waivers) by ID. The ZIP itself is downloaded via the HTTP API
+    (GET /api/v1/exports/{id}/download) — MCP transports text, not
+    binary archives.
+    """
+    with _session() as (db, user):
+        package = db.get(ExportPackage, _uuid(export_id, "export_id"))
+        if package is None:
+            raise NotFoundError("export package not found")
+        require_membership(db, project_id=package.project_id, user=user, allowed_roles=READ_ROLES)
+        return {"package": export_to_dict(package)}
+
+
+@mcp.tool()
+def get_job(
+    job_id: Annotated[str, Field(description="Generation job UUID.")],
+) -> dict:
+    """Get a generation job's status, per-document items, attempts,
+    and error (if any)."""
+    with _session() as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        return {"job": job_to_dict(job)}
+
+
+# ---------------------------------------------------------------------------
+# Resources
+# ---------------------------------------------------------------------------
+
+@mcp.resource("gde://projects/{project_id}")
+def resource_project(project_id: str) -> str:
+    """Project metadata as JSON (members only)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        return json.dumps(project_to_dict(project), indent=2)
+
+
+@mcp.resource("gde://documents/{document_id}")
+def resource_document(document_id: str) -> str:
+    """A document's current revision content as Markdown (members only)."""
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
+        if doc.current_revision_id is None:
+            return f"# {doc.title}\n\n_No revision yet — generate one with generate_document._"
+        revision = db.get(DocumentRevision, doc.current_revision_id)
+        return revision.content
+
+
+@mcp.resource("gde://documents/{document_id}/revisions/{version}")
+def resource_revision(document_id: str, version: str) -> str:
+    """One exact document revision's content as Markdown (members only)."""
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
+        try:
+            version_int = int(version)
+        except ValueError:
+            raise ToolError(f"[validation_error] 'version' must be an integer (got {version!r})") from None
+        revision = db.execute(select(DocumentRevision).where(
+            DocumentRevision.document_id == doc.id,
+            DocumentRevision.version == version_int,
+        )).scalar_one_or_none()
+        if revision is None:
+            raise NotFoundError(f"document revision v{version} not found")
+        return revision.content
+
+
+@mcp.resource("gde://exports/{export_id}")
+def resource_export(export_id: str) -> str:
+    """An export package's manifest as JSON (members only)."""
+    with _session() as (db, user):
+        package = db.get(ExportPackage, _uuid(export_id, "export_id"))
+        if package is None:
+            raise NotFoundError("export package not found")
+        require_membership(db, project_id=package.project_id, user=user, allowed_roles=READ_ROLES)
+        return json.dumps(export_to_dict(package), indent=2)
+
+
+# ---------------------------------------------------------------------------
+# Prompts
+# ---------------------------------------------------------------------------
+
+@mcp.prompt("plan-from-brief")
+def plan_from_brief(
+    project_id: Annotated[str, Field(description="Project UUID whose brief should drive the plan.")],
+) -> str:
+    """Build a plan-proposal prompt from a project's active brief.
+
+    The model should call the ``propose_plan`` tool with the brief's
+    deliverables — it must not invent deliverables or facts, and must
+    flag anything unknown as NEEDS_INPUT.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        brief = brief_service.get_brief(db, project_id=project.id)
+        if brief is None or brief.current_revision is None:
+            raise NotFoundError("brief not found for this project")
+        content = BriefContent.model_validate(brief.current_revision.snapshot)
+        lines = [
+            f"Propose a document plan for the project '{project.name}' from its brief below.",
+            "",
+            f"Purpose: {content.purpose or '(not stated)'}",
+            f"Audience: {content.audience or '(not stated)'}",
+            f"Scope: {content.scope or '(not stated)'}",
+            f"Required deliverables: {', '.join(content.required_deliverables) or '(none stated)'}",
+            f"Formats: {', '.join(content.formats) or '(not stated)'}",
+            f"Acceptance criteria: {'; '.join(content.acceptance_criteria) or '(none stated)'}",
+            f"Open questions: {'; '.join(content.open_questions) or '(none)'}",
+            f"Assumptions: {'; '.join(content.assumptions) or '(none)'}",
+            "",
+            "Use the propose_plan tool with category, format_preferences, "
+            "and requested_deliverables taken from the brief above. Do not "
+            "invent deliverables, facts, or acceptance criteria that the "
+            "brief does not state; anything the brief leaves open must be "
+            "flagged NEEDS_INPUT, not filled in silently. Every proposed "
+            "document needs a distinct purpose and reader.",
+        ]
+        return "\n".join(lines)
+
+
+@mcp.prompt("review-document")
+def review_document(
+    document_id: Annotated[str, Field(description="Document UUID to review.")],
+) -> str:
+    """Build a document-review prompt from the document's current revision.
+
+    The model should check structure, required sections, unresolved
+    placeholders, and cross-document consistency — using
+    run_validation and list_findings for evidence — and must never
+    approve content itself: approval is a human decision via
+    submit_review + decide_review.
+    """
+    with _session() as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
+        if doc.current_revision_id is None:
+            raise NotFoundError("document has no revision to review")
+        revision = db.get(DocumentRevision, doc.current_revision_id)
+        content = revision.content or ""
+        if len(content) > 12000:
+            content = content[:12000] + "\n\n[... content truncated at 12000 characters ...]"
+        return "\n".join([
+            f"Review document '{doc.title}' (revision v{revision.version}, status {doc.status.value}).",
+            "",
+            "Checklist:",
+            "1. Are all required sections present and in the right order?",
+            "2. Any unresolved placeholders (NEEDS_INPUT / ASSUMPTION / NOT_VERIFIED)?",
+            "3. Are claims traceable to sources, and are inferences labelled as such?",
+            "4. Any contradictions with the document plan or sibling documents?",
+            "",
+            "Use run_validation and list_findings for evidence; do not "
+            "rely on a single read. Report findings with severity and a "
+            "recommended action. Do NOT approve the document yourself — "
+            "approval is a human decision through submit_review and "
+            "decide_review.",
+            "",
+            "--- document content ---",
+            content,
+        ])

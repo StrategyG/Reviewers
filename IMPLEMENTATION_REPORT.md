@@ -1,0 +1,686 @@
+# Final Implementation Report — Generative Document Engine
+## Format §17 of the Master Build Prompt
+
+**Date:** 28 Nov 2026 (UTC+7). **Repo:** `~/workspace/generative-document-engine/`
+**App version:** 0.5.0. **Status: MVP USABLE** — all 6 phases complete, 83/83 tests pass,
+independent coordinator end-to-end verification passed (see §7–§9).
+
+---
+
+## 1. Repository / runtime summary
+
+| Item | Value |
+|---|---|
+| Repository | `~/workspace/generative-document-engine/` — git, 5 commits (`8c4a2f8` → `de467fc`), working tree clean |
+| Backend | Python 3.12.3, FastAPI 0.115.6, SQLAlchemy 2.0.36, Alembic 1.14.0, psycopg 3.2.3, Pydantic v2, PyJWT 2.10.1, bcrypt 4.3.0 |
+| Frontend | Next.js 15.1 + React 19 + TypeScript 5.7.2 (node_modules installed; `next build` passes, 7 routes) |
+| Database | PostgreSQL 16.15, cluster `main`, port 5432 — databases `gde` (dev) and `gde_test` (tests); 27 tables |
+| Runtime | Linux VM, 1.5 CPU, ~8 GB RAM (only ~125–930 MB free during the build — one server at a time); 143 GB disk free; no Docker |
+| Start | `.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000` (or 8001); `GET /health` → `{"status":"ok","database":"ok"}` |
+
+**Environment note (verified twice):** the PostgreSQL cluster was once fresh/reset mid-build
+(Fase 3: roles + `gde`/`gde_test` lost). Everything was rebuilt from `.env` + migrations + seeds.
+The database is therefore **not guaranteed persistent across VM resets** — it is rebuildable
+from migrations + seeds, and `scripts/backup_db.sh` exists for that reason.
+
+## 2. Implemented modules (exact paths)
+
+```
+app/main.py                      FastAPI app, /health, /docs, router mounting, version 0.5.0
+app/core/config.py               .env settings (DB, JWT, storage, admin, app_version)
+app/core/security.py             JWT HS256 (24 h), bcrypt hashing, role helpers
+app/core/errors.py               Error envelope {"error":{"code","message"}}
+app/domain/enums.py              Roles, project/document/job/validation states, severity, authority
+app/domain/errors.py             Domain exceptions
+app/domain/rules.py              Deterministic plan proposal + plan-ruleset-1.0 validation
+app/models/{user,workspace,project,brief,source,audit,plan,template,schema,
+  document,job,validation,review,export}.py
+app/services/{auth,project,brief,source,audit,plan,template_service,
+  context_service,local_draft,generation,validation_service,
+  review_service,revision_service,export_service}.py
+app/infra/db/session.py          Engine/session/Base/check_db_connection
+app/infra/storage.py             Local storage adapter (production: S3-compatible)
+app/infra/providers/{base,registry,null_provider}.py
+app/api/v1/{deps,auth,workspaces,projects,briefs,sources,plans,templates,
+  documents,jobs,validation,reviews,exports,ops}.py
+app/scripts/{seed_admin,seed_templates}.py
+scripts/backup_db.sh             pg_dump + checksum + --test-restore
+frontend/src/app/                page.tsx, projects/page.tsx,
+  projects/[id]/page.tsx, projects/[id]/{validation,reviews,exports}/page.tsx
+frontend/src/lib/api.ts          Typed API client
+tests/test_health.py, test_phase{1..5}_*.py
+IMPLEMENTATION_PLAN.md, REQUIREMENTS_TRACEABILITY.md, README.md
+examples/sample-generated-user-guide-v1.md
+```
+
+## 3. Database migrations and entities
+
+Alembic head: `7de0ce8906cd` (diff-check autogenerate: 0 ops — models in sync).
+
+| Migration | Content |
+|---|---|
+| `9cbc65b8a3ab` | Phase 0 empty baseline |
+| `144e478fe334` | users, workspaces, projects, project_members, briefs, brief_revisions, sources, source_chunks, audit_events |
+| `4a1d73271c45` | `fk_briefs_current_revision` (autogenerate gap, fixed) |
+| `9c8abf52dcf7` | document_plans, document_nodes, dependencies, plan_change_log |
+| `8b4937776eef` | templates, template_revisions, schemas, schema_revisions, documents, document_revisions, generation_jobs |
+| `9fb6eba96bdc` | deferred foreign keys (Phase 3b) |
+| `bf749e18157c` | validation_runs, validation_findings, reviews, approvals, waivers |
+| `7de0ce8906cd` | export_packages |
+
+Entities (§5): Workspace, Project, ProjectMember/RoleAssignment, Brief + BriefRevision,
+Source + SourceChunk, DocumentPlan + DocumentNode, Template + TemplateRevision,
+Schema + SchemaRevision, Document + DocumentRevision, Dependency, GenerationJob,
+ValidationRun + ValidationFinding, Review, Approval, Waiver, ExportPackage, AuditEvent.
+State enums implemented exactly as specified (12 project states, 9 document states,
+7 job states incl. PAUSED, validation PASS/FAIL/BLOCKED/NOT_VERIFIED, 5 severities).
+
+## 4. API routes (67 paths, prefix `/api/v1/`)
+
+Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/me`.
+Workspaces: `GET /workspaces`. Projects: `POST/GET /projects`, `GET/PATCH /projects/{id}`,
+`POST /{id}/archive|restore`, members CRUD, `GET /{id}/audit`, `GET /{id}/readiness`.
+Briefs: `POST/GET /projects/{id}/brief`, `GET .../brief/revisions[/{version}]`,
+`POST .../brief/complete`. Sources: `POST .../sources/upload` (multipart, max 10 MB),
+`POST/GET/PATCH/DELETE .../sources[/{id}]`, `GET .../sources/{id}/chunks`.
+Plans: `POST /projects/{id}/document-plans/propose`, `GET /projects/{id}/document-plans`,
+`GET/PATCH /document-plans/{id}`, node CRUD + `/move`, dependency CRUD,
+`POST .../validate|approve|revise`, `GET .../impact|history`.
+Templates/schemas: `POST/GET /templates[/{id}/revisions[/{version}]]` (same for `/schemas`).
+Documents: `POST /document-plans/{id}/nodes/{node_id}/documents`,
+`GET /projects/{id}/documents`, `GET /documents/{id}[/revisions[/{version}]]`,
+`POST /documents/{id}/generate|revise|validate|submit-review|ready-for-export`,
+`GET /documents/{id}/validations[/{run_id}]`,
+`GET /documents/{id}/revisions/{v1}/diff/{v2}`, `GET /documents/{id}/impact|reviews`.
+Jobs: `POST /document-plans/{id}/generate-batch`, `GET /jobs/{id}`,
+`POST /jobs/{id}/pause|resume|cancel`, `GET /projects/{id}/jobs`.
+Reviews: `POST /reviews/{id}/decision`, `GET /reviews/{id}`,
+`GET /projects/{id}/{reviews,approvals,waivers}`, `POST /projects/{id}/waivers`.
+Exports: `POST/GET /projects/{id}/exports`, `GET /exports/{id}`,
+`GET /exports/{id}/download` (header `X-Package-SHA256`), `DELETE /exports/{id}`.
+Ops: `GET /api/v1/ops/status`. Health: `GET /health`.
+
+## 5. UI routes / screens
+
+`/` (login/entry), `/projects` (list), `/projects/[id]` (dashboard: brief, plan tree,
+documents, generate, job status), `/projects/[id]/validation` (findings + filters),
+`/projects/[id]/reviews` (review queue, decisions, approvals/waivers),
+`/projects/[id]/exports` (release candidate, blockers/waivers, tree preview,
+create/download/delete package). All screens call the real API; no mock UI.
+`next build` passes (7 routes); `tsc --noEmit` clean. `npm run dev` NOT_VERIFIED
+(never run — RAM).
+
+## 6. Provider adapter status
+
+- Interface `BaseProviderAdapter` + registry implemented (`app/infra/providers/`).
+- **No AI provider is configured in this MVP — by design.** Default adapter
+  `NoProviderConfiguredAdapter`: any `engine=PROVIDER` request fails with
+  `503 provider_not_configured` and zero content, zero revisions (verified live).
+- Generation for the MVP uses the deterministic, template-based `LocalDraftGenerator`
+  (`generation_mode: TEMPLATE_DRAFT`, labelled in front matter, content, and job records).
+  It never fabricates facts/citations/dates; missing information is marked
+  `NEEDS_INPUT` / `NOT_VERIFIED` / `ASSUMPTION`, and claims are typed
+  `SOURCE_FACT` / `USER_REQUIREMENT` / `INFERENCE` / `RECOMMENDATION` / `GENERATED_PROPOSAL`.
+- No mock provider exists in production code. Test-only mock adapter lives only in test files.
+
+## 7. Tests run — exact results
+
+**Full suite, run independently by the coordinator:**
+`.venv/bin/python -m pytest tests/ -q` → **83 passed, 0 failed, 0 skipped in 134.65 s**
+(2 warnings: 1 SQLAlchemy `SAWarning` about unresolvable FK cycles between
+`document_revisions, generation_jobs, validation_findings, waivers`; 1 anyio
+`DeprecationWarning` from starlette TestClient — both non-failing).
+
+Coverage of the 23 required scenarios (§16):
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Create project + incomplete brief as DRAFT | PASS |
+| 2 | Upload source, preserve authority/metadata/checksum | PASS |
+| 3 | Prompt-like source content cannot override policy | PASS |
+| 4 | Propose document plan from brief | PASS |
+| 5 | Duplicate document paths and IDs detected | PASS |
+| 6 | Missing dependencies and dependency cycles detected | PASS |
+| 7 | Approve plan; silent mutation of approved revision prevented | PASS |
+| 8 | Generate one document with provenance + missing-input markers | PASS |
+| 9 | Three interdependent documents in dependency order | PASS |
+| 10 | Provider timeout + retry without duplicate revisions (mock adapter, tests only) | PASS |
+| 11 | Failed jobs do not overwrite approved content | PASS |
+| 12 | Validate Markdown, JSON, CSV, sections, references, schema | PASS |
+| 13 | Seeded cross-document terminology/date/ID conflicts detected | PASS |
+| 14 | Revision diff stored; prior revision preserved | PASS |
+| 15 | Review/approval restricted by role | PASS |
+| 16 | Approval bound to exact revision; later revision unapproved | PASS |
+| 17 | Dynamic package tree generation | PASS |
+| 18 | Actual SHA-256 hashes computed and verified | PASS |
+| 19 | Path traversal / ZIP Slip filenames rejected | PASS |
+| 20 | ZIP integrity and manifest completeness verified | PASS |
+| 21 | `READY_FOR_EXPORT` cannot be set while mandatory blockers remain | PASS |
+| 22 | No AI generation job can assign itself an approval | PASS |
+| 23 | Exported package readable outside the live application | PASS |
+
+**Coordinator independent E2E (live server, port 8001, fresh user/project — not the test suite):**
+register 201 → login 200 → project 201 (`SETUP`) → brief 201 (DRAFT v1) →
+brief/complete correctly 422 without `required_deliverables`, then 200 COMPLETE with it →
+source upload 201 (`PRIMARY`/`EXTRACTED`) → plan propose 201 (4 nodes) → plan validate
+200 (0 errors) → plan approve 200 → `engine=PROVIDER` generate → **503**
+→ batch generate → **SUCCEEDED N001→N004** → validate each doc (9 PASS + 1 FAIL
+placeholder each) → 4 placeholder findings waived (authorized, with reason) →
+review approve + ready-for-export per document → export 201 → download 200.
+Test data was removed afterwards (dev DB back to 0 projects, 1 admin user; server stopped).
+
+## 8. Security checks performed
+
+- Server-side authorization on every project-scoped operation (non-member → 404,
+  insufficient role → 403) — verified by tests + live checks (VIEWER edit → 403,
+  non-member GET → 404, editor review decision → 403, VIEWER export → 403).
+- JWT HS256 (24 h), bcrypt password hashing, password >72 bytes rejected.
+- Secrets only in `.env` (mode 0600, gitignored); grep found no secret in the repo.
+- Upload validation: type/size (max 10 MB), SHA-256 + MIME recorded; no virus scan (see §10).
+- Path traversal / ZIP Slip rejected with 422 on entry names, document paths, and ZIP contents
+  (tested with `../../evil.md`, `../escape`, absolute paths, drive letters, NUL).
+- Source content treated as data, never as instructions (scenario 3 tested).
+- No provider secrets exposed (no provider configured; adapter errors are generic).
+- Audit events append-only for material actions (project, brief, source, plan, generation,
+  validation, review, approval, waiver, export).
+
+## 9. Export / ZIP test result
+
+- Live export: `E2E_VERIFICATION_PROJECT_package_v1.zip`, **77,972 bytes**,
+  SHA-256 `af73df2a59db5ee24fb26babf8e15fd3a5224a8e41f83a9e2974641531ec603f`,
+  integrity `VERIFIED`, 11 files (4 documents + 7 control files incl.
+  `PACKAGE_MANIFEST.json`, `SOURCE_REGISTER.csv`, `DEPENDENCY_REGISTER.csv`,
+  `REVISION_HISTORY.md`, `VALIDATION_REPORT.md`, `PACKAGE_README.md`, `DOCUMENT_INDEX.md`).
+- Verified offline with stdlib only (no API/DB): ZIP extracted, **manifest SHA-256 4/4 match**.
+- Re-export after a new revision creates version+1; the old package stays intact.
+  Idempotency key returns the original package (200). Delete removes file + row but keeps
+  the audit record.
+- Backup/restore tested for real: `bash scripts/backup_db.sh` → backup 8,228 bytes, checksum
+  OK → `--test-restore` → scratch DB `gde_restore_test`: 27 tables, alembic head
+  `7de0ce8906cd`, users=1, projects/documents/exports=0 → scratch DB deleted (confirmed 0).
+  Two fixes were needed during that test (pg_dump URL scheme; restore via superuser).
+
+## 10. Known limitations
+
+1. No AI provider configured (503 by design); generation is template-based drafts only.
+2. Batch jobs run synchronously in-process with DB checkpoints; no Redis worker; pause/cancel
+   only between documents.
+3. Semantic review is heuristic/advisory only (labelled, never PASS); provider-backed semantic
+   review returns 503 without a provider.
+4. Plan validation results are computed live, not persisted (D16); only document validation
+   runs are persisted.
+5. Global template/schema creation is open to all authenticated users (no global-admin role).
+6. No upload virus scan (R6); no PDF/DOCX export (R7, out of MVP scope); package format ZIP only.
+7. No Docker; audit append-only by convention (no DB-level trigger/REVOKE hardening).
+8. `npm run dev` never run (RAM); UI verified via `next build` + `tsc` only.
+9. Restore test needs `sudo -u postgres`; DB not guaranteed persistent across VM resets
+   (rebuildable from migrations + seeds).
+10. Plan validator does not warn on duplicate document titles across different folders
+    (observed in coordinator E2E: two "Project Overview" nodes, distinct paths/IDs —
+    handled correctly in export, but no warning is raised). Candidate warning rule.
+11. Circular foreign keys between revisions/jobs/findings/waivers (SQLAlchemy `SAWarning`)
+    make manual row-level cleanup awkward; no application impact observed.
+
+## 11. Status per major acceptance group (§17)
+
+| Group | Status |
+|---|---|
+| Fase 0 — Repository audit + implementation plan | PASS |
+| Fase 1 — Foundation (workspace/project, auth+roles+isolation, brief, sources, audit) | PASS |
+| Fase 2 — Document architecture (proposal, tree editor, validation, approval/freeze) | PASS |
+| Fase 3 — Generation (templates/schemas, provider adapter, context, single+batch, revisions) | PASS |
+| Fase 4 — Validation, revision, approval (deterministic + advisory, diff, review, waiver, gate) | PASS |
+| Fase 5 — Export + operations (ZIP, manifest+SHA-256, integrity, roles, backup/restore, ops) | PASS |
+| §16 test scenarios 1–23 | PASS (23/23) |
+| Security checks (§14) | PASS (except virus scan — NOT_VERIFIED, no scanner available) |
+| MVP usable (§17, 9 items below) | PASS |
+| Deployment / external provider configuration / production readiness | NOT_VERIFIED (not claimed; local dev only) |
+| `npm run dev` live frontend serving | NOT_VERIFIED (RAM; build+types verified instead) |
+| BLOCKED items | None outstanding |
+
+## 12. MVP usable — §17 checklist (9 items)
+
+1. Create a project and enter a non-trivial brief — PASS (live E2E).
+2. Add and classify source material — PASS (PRIMARY upload, SHA-256, EXTRACTED).
+3. Approve a proposed document plan — PASS (deterministic proposal, approve, freeze 409).
+4. Generate at least three interdependent Markdown documents — PASS (batch SUCCEEDED, dependency order).
+5. Validate them and detect seeded defects — PASS (placeholder/term/date/ref/schema defects detected).
+6. Revise one document without overwriting approved history — PASS (immutable revisions, diff, approval invalidated on new revision).
+7. Obtain human approval of exact revisions — PASS (review assignment + approval bound to exact revision).
+8. Export an immutable ZIP with manifest, checksums, source/dependency registers, validation report — PASS (77,972 bytes, hashes verified offline).
+9. Reopen the package independently of the application — PASS (stdlib-only extraction + hash verification).
+
+## 13. Next highest-priority implementation tasks
+
+1. Configure a real AI provider adapter (or document the provider onboarding flow) and wire
+   `engine=PROVIDER` + provider-backed semantic review behind it.
+2. Redis-backed background worker for batch generation (replace in-process synchronous jobs).
+3. Plan-validation persistence (close D16) + duplicate-title warning rule for the plan validator.
+4. Global-admin role for template/schema administration; DB-level audit append-only hardening
+   (trigger/REVOKE); upload virus scanning (ClamAV).
+5. Run `npm run dev` on a machine with more RAM and do a manual UI walkthrough; add PDF/DOCX
+   export if required; Docker packaging + deployment guide.
+6. Resolve the circular-FK `SAWarning` (deferred FKs / association cleanup) to silence the
+   test warning and simplify maintenance.
+
+---
+*Evidence: full test suite 83/83 (134.65 s, run by the coordinator); coordinator live E2E
+script `/tmp/gde_e2e.py` (all steps passed except two script-ordering artefacts, both
+proven to be correct app behaviour on re-check); exported ZIP
+`/tmp/gde_e2e_package.zip` (SHA-256 above); git log `8c4a2f8 → de467fc`.*
+
+---
+
+## Addendum — MCP server (stdio) — 28 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 di atas tidak diubah.
+
+### Yang dibangun
+
+MCP server (Model Context Protocol, transport stdio) di atas aplikasi
+yang sudah ada — adapter tipis di atas service layer, tanpa duplikasi
+business logic dan tanpa penulisan ulang aturan domain. Entry point:
+`python -m app.mcp_server`.
+
+| File | Isi |
+|---|---|
+| `app/mcp_server.py` | Entry point stdio; fail-fast bila `GDE_MCP_USER_EMAIL` tidak diset / user tidak ada (exit 2) |
+| `app/mcp/__init__.py` | Ekspor `build_server`, `mcp` |
+| `app/mcp/auth.py` | Model auth single-user: resolve user dari `GDE_MCP_USER_EMAIL`, membership + role check persis seperti `app/api/v1/deps.py` (non-member → 404 `not_found`, role kurang → 403 `forbidden`) |
+| `app/mcp/serialize.py` | Serialisasi via response schema Pydantic yang sama dengan REST API |
+| `app/mcp/server.py` | FastMCP app: 24 tools, 4 resource template, 2 prompt |
+| `app/core/config.py` | Tambah `mcp_user_email` (alias env `GDE_MCP_USER_EMAIL`) |
+| `requirements.txt` | `mcp==1.21.0` + pin pendamping (di bawah) |
+| `docs/MCP.md` | Dokumentasi lengkap: install, client config JSON, daftar tools/resources/prompts, auth, keterbatasan |
+| `tests/test_mcp_server.py` | 10 tes MCP (in-memory FastMCP client vs `gde_test`) |
+
+**Tools (24):** `list_projects`, `get_project`, `create_project`,
+`get_brief`, `update_brief` (merge, revisi baru tiap save),
+`list_sources`, `add_source` (authority wajib; `content` inline atau
+`reference_url`), `propose_plan`, `get_plan`, `approve_plan`
+(OWNER/ADMIN), `create_document`, `list_documents`, `get_document`,
+`generate_document`, `revise_document`, `run_validation`,
+`list_findings`, `mark_ready_for_export`, `submit_review`,
+`decide_review`, `create_waiver`, `create_export`, `get_export`,
+`get_job`. Dua tool tambahan di luar daftar minimum (diperlukan alur
+lengkap): `create_document` (dokumen dari node plan) dan
+`mark_ready_for_export` (gerbang release threshold).
+
+**Resources (4):** `gde://projects/{id}`,
+`gde://documents/{id}`, `gde://documents/{id}/revisions/{version}`,
+`gde://exports/{id}` (manifest JSON; ZIP biner tetap via HTTP API).
+
+**Prompts (2):** `plan-from-brief`, `review-document`.
+
+**Invarian dipertahankan:** konten generate selalu DRAFT sampai
+disetujui manusia; approval mengikat revisi eksak (revisi baru =
+belum approved); generator tidak pernah approve output sendiri;
+tanpa provider, `engine="provider"` / `semantic_mode="provider"`
+gagal dengan `[provider_not_configured]` dan TIDAK membuat revisi;
+template engine berlabel `TEMPLATE_DRAFT`; tidak ada fakta/ID/
+timestamp/hash yang diinventarisasi.
+
+### Keputusan dependensi (terverifikasi dari kegagalan nyata)
+
+- `mcp==1.21.0` (bukan 2.x): `mcp` 2.3.0 mengganti nama FastMCP
+  → `MCPServer`, butuh pydantic ≥2.12 + starlette ≥0.49, dan
+  menaikkan starlette ke 1.10.0 yang konflik dengan fastapi 0.115.6
+  (`starlette<0.42`). Dipin ke 1.21.0 (FastMCP asli).
+- `pydantic 2.10.4 → 2.11.9`: mcp 1.21 butuh pydantic ≥2.11, dan
+  pydantic 2.14 menghapus `eval_type_backport` yang dipakai
+  FastMCP 1.21. Paket yatim `mcp-types 2.3.0` (sisa instalasi mcp
+  2.x) di-uninstall.
+- `starlette==0.41.3`, `sse-starlette==2.3.6`: sse-starlette 3.x
+  butuh starlette ≥0.49.1 (konflik fastapi); 2.3.6 kompatibel.
+  `pip check` bersih setelahnya.
+- **Bug ditemukan saat verifikasi live:** `GDE_MCP_USER_EMAIL`
+  tidak dibaca Settings karena pydantic-settings memetakan field
+  `mcp_user_email` ke env `MCP_USER_EMAIL`. Diperbaiki dengan
+  `Field(validation_alias="GDE_MCP_USER_EMAIL")` di
+  `app/core/config.py` (tes entry-point fail-fast ikut membuktikan
+  perbaikan ini).
+
+### Tes
+
+- **Baru: 10/10 lolos** (`tests/test_mcp_server.py`, 13,77 dtk):
+  inventaris tools/resources/prompts; happy path E2E lengkap
+  (brief → plan → approve → generate → validasi → waiver →
+  review → approve → ready → export, + baca resource/prompt);
+  `provider_not_configured` tanpa revisi; penolakan peran
+  (EDITOR tidak bisa approve plan, VIEWER tidak bisa edit,
+  non-member → `not_found`); approval mengikat revisi eksak;
+  draft template berlabel bukan mock; validasi authority sumber;
+  merge brief + versioning; `semantic_mode="provider"` gagal tanpa
+  provider; entry point fail-fast (exit 2) tanpa env var.
+- **Full suite: 93/93 lolos** (83 lama + 10 baru, 150,25 dtk,
+  2 warning non-fatal yang sudah ada sebelumnya). Tanpa regresi.
+
+### Verifikasi live (server stdio ASLI + client MCP ASLI)
+
+Skrip `/tmp/gde_mcp_live.py`: spawn `python -m app.mcp_server`
+sebagai subprocess, hubungkan `ClientSession` + `stdio_client`,
+jalankan alur penuh terhadap DB dev (`gde`), lalu verifikasi
+langsung di DB. Hasil: **LIVE_E2E_PASS**.
+
+- 24 tools / 4 resource template / 2 prompt terdaftar.
+- Proyek `MCP Live Verification` (`a9c3322a-7a70-4717-9f1b-d8c2e9818001`)
+  → brief → sumber PRIMARY → plan N001+N002 → approve.
+- `generate_document(engine="provider")` → `[provider_not_configured]`,
+  tanpa revisi (2 job FAILED/PROVIDER di DB).
+- Kedua dokumen generate template (`TEMPLATE_DRAFT`, engine
+  TEMPLATE, 2 job SUCCEEDED) → validasi (11 findings, 1 waiver
+  FINDING) → submit review → decide APPROVE (2 approval v1) →
+  ready-for-export → export v1, SHA-256
+  `48261269b88565765285e3d0e6941a960b1c8f34f83a614c851a9c5e21f8b21d`,
+  2 dokumen, ZIP 35.876 byte di disk.
+- 4 resource + 2 prompt dibaca dan berisi konten yang benar.
+- Verifikasi DB: proyek state EXPORTED, 2 dokumen
+  READY_FOR_EXPORT, 2 revisi v1 TEMPLATE, **30 audit event**
+  atas nama user MCP (PROJECT_CREATED … EXPORT_CREATED).
+- Data uji dibersihkan sesudahnya (`/tmp/gde_mcp_live_cleanup.py`,
+  81 baris dihapus; DB dev kembali 0 proyek, 1 user admin;
+  tidak ada proses server tertinggal).
+
+### Status per kriteria
+
+| Kriteria | Status |
+|---|---|
+| MCP server stdio jalan (`python -m app.mcp_server`) | PASS |
+| 24 tools / 4 resources / 2 prompts (minimum terpenuhi + 2 tool alur) | PASS |
+| Adapter tipis di atas service layer (tanpa duplikasi logika) | PASS |
+| Invarian (DRAFT, approval revisi eksak, no self-approval, provider_not_configured, tanpa mock) | PASS |
+| Auth single-user + role enforcement + audit sebagai user MCP | PASS |
+| Tes baru 10/10 + full suite 93/93 | PASS |
+| Verifikasi live stdio end-to-end + verifikasi DB | PASS |
+| Dokumentasi (docs/MCP.md, README, addendum ini) | PASS |
+| HTTP/SSE transport + OAuth multi-user | NOT_VERIFIED (follow-up, bukan bagian tugas ini; extension point: `build_server()`) |
+| Push GitHub branch `strategy/review` | BLOCKED — di luar tugas ini (repo belum dibuat user; `create_repository` 403, lihat MEMORY.md) |
+| BLOCKED lain | Tidak ada |
+
+### Keterbatasan
+
+Single-user stdio saja (tanpa OAuth); ZIP biner diunduh via HTTP
+API; batch/generate sinkron in-process (tanpa worker Redis);
+tanpa provider AI (by design); audit append-only by convention.
+
+### Langkah berikut
+
+1. Adapter provider AI nyata — **SELESAI 29 Nov 2026** (lihat addendum
+   Roadmap di bawah).
+2. Transport streamable-HTTP + auth per-request — **SELESAI 29 Nov 2026**
+   (lihat addendum Roadmap di bawah).
+3. Tool manajemen anggota proyek via MCP (`add_member`) — **SELESAI
+   29 Nov 2026** (lihat addendum Roadmap di bawah).
+4. Push branch `strategy/review` ke GitHub setelah user membuat
+   repo + install App (di luar tugas ini).
+
+---
+
+## Addendum — Review fixes (PR #1) — 28 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum MCP
+> di atas tidak diubah. Semua temuan berasal dari review independen
+> atas PR #1 (branch `strategy/review`, commit dasar `d8d9a7f`).
+> Perbaikan dikerjakan berurutan, satu temuan demi satu, dengan tes
+> regresi untuk setiap perbaikan; tidak ada push ke GitHub dalam
+> tugas ini.
+
+### MAJOR
+
+| Temuan | Status | Perbaikan | Tes |
+|---|---|---|---|
+| M1 — `app_secret_key` default `change-me-in-env` tanpa fail-fast (`app/core/config.py:17`) | FIXED | `Settings` kini punya `model_validator` + `validate_production_secret()`: saat `app_env=production`, kunci efektif (`jwt_key` = `JWT_SECRET_KEY` atau `APP_SECRET_KEY`) yang masih default atau <32 karakter menolak start dengan pesan jelas (cara generate + rotasi). `app/main.py` menambahkan lifespan yang memeriksa ulang kunci yang sama sebelum melayani request. Development tetap jalan dengan default. Rotasi didokumentasikan di README ("Secret-key rotation"). | `test_m1_production_default_secret_refuses_settings`, `test_m1_production_short_secret_refuses_settings`, `test_m1_production_long_secret_ok_and_dev_default_ok`, `test_m1_production_jwt_override_is_the_effective_key` |
+| M2 — `add_member` saat ubah role tidak cek last-OWNER (`app/services/project_service.py:154`) | FIXED | Saat role diubah DARI OWNER ke role lain, hitung OWNER tersisa; bila tinggal satu, kembalikan `ConflictError` (409) — cerminan `remove_member`. | `test_m2_demote_last_owner_returns_409`, `test_m2_demote_owner_ok_when_another_owner_exists` |
+| M3 — isolasi template bocor (`template_service.py:130,137,177-179`, `templates.py:46`) | FIXED | Aturan baca yang sama diterapkan di `get_template`, `list_templates`, `resolve_template` (termasuk pin eksplisit) dan skema (`get_schema`, `list_schemas`, `resolve_schema`), dengan `caller` diteruskan dari semua call site (routes + `generation_service`): GLOBAL boleh dibaca semua; PROJECT hanya member proyek itu; WORKSPACE hanya owner workspace / member proyek di workspace itu. Akses lintas proyek = 404 (eksistensi tidak bocor). Pembuatan template/skema GLOBAL via API dinonaktifkan sementara di MVP: 403 "GLOBAL templates disabled until global-admin role exists". Template GLOBAL lama (seed `general-report` dsb.) tetap bisa dibaca semua user. Seed GLOBAL tetap lewat service (`seed_templates.py`), bukan route. Tes Fase 3/4 yang dulu membuat GLOBAL via API dimigrasikan: seed via service, skema via PROJECT scope, duplikat diuji di PROJECT scope. | `test_m3_other_project_user_cannot_get_project_template`, `test_m3_other_project_user_cannot_list_project_template`, `test_m3_create_global_template_forbidden_but_seeded_global_readable`, `test_m3_explicit_pin_of_other_project_template_fails_generation` |
+
+### MINOR
+
+| Temuan | Status | Perbaikan | Tes |
+|---|---|---|---|
+| m1 — upload dibaca seluruhnya ke RAM dulu baru cek 10 MB (`sources.py:44`); `mcp/server.py:290` `add_source` tanpa batas | FIXED | Upload HTTP kini dibaca chunked 64 KiB dan abort begitu total >10 MB. `add_source` MCP memeriksa `len(data) > settings.max_upload_bytes` sebelum menyimpan (service tetap memeriksa ulang). | `test_m1_upload_over_10mb_rejected`, `test_m1_mcp_add_source_over_10mb_rejected` |
+| m2 — gate ekspor vs gate readiness tidak sepakat (approval untuk SEMUA dokumen vs hanya bila `node.approval_required`; readiness pakai `plans[0]`) | FIXED | **Pilihan yang disamakan (didokumentasikan di kedua service):** approval hanya disyaratkan bila `node.approval_required` — ekspor mengikuti aturan itu (bila node tidak ditemukan, approval tetap disyaratkan sebagai default konservatif) — dan KEDUA gate memakai plan APPROVED terbaru (`_latest_approved_plan`; readiness dokumen memakai node dari plan APPROVED terbaru bila node itu ada di sana, bila tidak memakai plan dokumen sendiri). Dokumen dengan node tanpa approval tetap harus mencapai status READY_FOR_EXPORT (via `mark_ready_for_export`) sebelum diekspor; status revisi DRAFT tetap tidak bisa diekspor. | `test_m2_project_readiness_uses_latest_approved_plan_not_draft`, `test_m2_export_without_approval_when_node_does_not_require_it` |
+| m3 — `decide_review` tidak menolak approver == pembuat revisi (`review_service.py:157`) | FIXED | APPROVE oleh pembuat revisi ditolak 403, KECUALI OWNER proyek; bila OWNER approve karyanya sendiri, override itu dicatat eksplisit (`self_approval_override: true` + catatan) di audit `APPROVAL_GRANTED` dan `REVIEW_DECISION`. Hanya keputusan APPROVE yang dibatasi (REQUEST_CHANGES/COMMENT oleh pembuat revisi tetap boleh). | `test_m3_non_owner_cannot_approve_own_revision`, `test_m3_owner_approving_own_revision_is_allowed_and_audited` |
+| m4 — waiver tidak terikat revisi (`review_service.py:52`) | FIXED | Kolom baru `waivers.target_revision_id` (nullable FK ke `document_revisions`; migrasi Alembic `a1b2c3d4e5f6`, head baru; `alembic check` bersih — model dan migrasi sinkron). `waiver_covers_finding` hanya me-waive temuan yang `target_revision_id`-nya cocok; waiver lama (NULL) tetap berperilaku scope-only. Field baru di API (`WaiverCreateRequest`/`WaiverResponse`) dan MCP `create_waiver`. | `test_m4_waiver_on_v1_does_not_waive_same_finding_on_v2` |
+| m5 — mutasi status DECIDED sebelum cek revisi-basi (`review_service.py:182`) | FIXED | Cek revisi-basi (dan cek dokumen/revisi hilang) untuk keputusan APPROVE dipindah ke SEBELUM mutasi apa pun pada review. | `test_m5_stale_revision_decision_does_not_mutate_review` (409 + review tetap PENDING, decision null) |
+| m6 — password hasil generate di-print ke stdout (`seed_admin.py:46-48`) | FIXED | Password generate ditulis ke file mode 0600 (default `admin-password.txt` di cwd, atau `$GDE_ADMIN_PASSWORD_FILE`); stdout hanya mencetak LOKASI file. Bila user sudah ada, file generate yang tak terpakai dihapus. Di production (`APP_ENV=production`) perintah gagal (exit 1) bila `GDE_ADMIN_PASSWORD` tidak diset. (Catatan: dengan kunci default, import app di production sudah gagal lebih dulu oleh fail-fast M1 — perilaku itu juga benar.) | `test_m6_generated_password_written_to_0600_file_not_stdout` (login dengan password dari file berhasil), `test_m6_production_requires_explicit_admin_password` |
+| m7 — rate limiting `/auth/login` dan `/auth/register` | FIXED | Limiter in-memory per proses (`app/core/rate_limit.py`, thread-safe): login mengunci IP+akun 15 menit setelah 5 gagal beruntun (429 selama lockout, bahkan dengan password benar; sukses mereset hitungan); register dibatasi 20/jam/IP (429). Batas didokumentasikan di README. Keterbatasan: state hilang saat restart; deployment multi-proses butuh store bersama (Redis) — follow-up. `limiter.reset()` dipanggil `tests/conftest.py` antar tes agar tes tidak saling mengunci. | `test_m7_login_lockout_after_repeated_failures`, `test_m7_register_capped_per_ip` |
+| m8 — password DB terlihat di process list lewat URL (`scripts/backup_db.sh:56,87,89`) | FIXED | Skrip kini mem-parse `DATABASE_URL` menjadi field terpisah dan memakai `PGPASSWORD` + argumen `-h/-p/-U/-d` untuk `pg_dump`/`psql`; tidak ada URL ber-password di argv mana pun. `CREATE DATABASE ... OWNER` kini memakai user dari URL (`$DB_USER`, sama dengan `gde_app` di dev) alih-alih hardcode. `bash -n` lolos; `shellcheck` TIDAK TERSEDIA di VM ini sehingga tidak bisa dijalankan. Backup live dijalankan setelah perbaikan: `backups/gde-20261128-152527.sql.gz` (8.253 byte, checksum cocok). | `test_m8_backup_script_uses_pgpassword_not_url` (statis + `bash -n`) |
+| m9 — ekspresi mati `brief_revision_id=context["brief"]["version"] and None` (`generation_service.py:291`) | FIXED | Baris dihapus; `brief_revision_id` tetap diisi dari `context["brief_revision_id"]` seperti sebelumnya. | `test_m9_generated_revision_records_brief_revision_id` |
+
+### CI
+
+`.github/workflows/ci.yml` (baru): trigger `push` + `pull_request`,
+Python 3.12, service PostgreSQL 16 (`postgres:16`, health check
+`pg_isready`), install `requirements.txt`, buat `.env` + database
+`gde_test`, jalankan `pytest tests -q`. YAML divalidasi dengan
+`python -c "yaml.safe_load(...)"` (valid; kunci `on` ter-parse sebagai
+`True` sesuai YAML 1.1 — normal untuk GitHub Actions).
+
+### Tes — hasil akhir
+
+- Baru: `tests/test_pr1_review_fixes.py`, **24 tes — 24/24 lolos**.
+- Full suite: **117/117 lolos** (baseline 93 + 24 baru), tanpa regresi.
+  Rincian run akhir ada di laporan pengiriman (bukan di sini).
+- Verifikasi live via API (server dev, dimatikan sesudahnya): demote
+  OWNER terakhir → 409; get template proyek lain → 404; buat
+  GLOBAL → 403; start production + kunci default → ditolak.
+  Rincian ada di laporan pengiriman.
+
+### Keterbatasan / follow-up
+
+- Rate limit auth in-memory per proses (lihat m7); multi-proses butuh Redis.
+- `shellcheck` tidak tersedia di VM — skrip backup hanya dicek `bash -n` + backup live.
+- Pembuatan GLOBAL template/skema tetap nonaktif sampai ada role global-admin.
+- Pembuatan GLOBAL template/skema tetap nonaktif sampai ada role global-admin.
+- CI belum pernah berjalan di GitHub Actions (repo belum ada di GitHub) — workflow hanya divalidasi YAML-nya secara lokal.
+
+---
+
+## Addendum — Roadmap Items 1–3 — 29 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum
+> sebelumnya tidak diubah. Ketiga item "Langkah berikut" dikerjakan
+> berurutan di branch `strategy/review`, tanpa push ke GitHub.
+> Semua tes baru memakai provider palsu/stub HTTP atau client MCP
+> asli terhadap server lokal — **tidak ada panggilan API berbayar**.
+
+### Item 1 — Adapter provider AI nyata (Gemini) — DONE
+
+| Aspek | Detail |
+|---|---|
+| Adapter | `app/infra/providers/gemini.py` — `GeminiAdapter`, REST `POST {base_url}/v1beta/models/{model}:generateContent`, kunci hanya via header `x-goog-api-key` (tidak pernah di URL/log). Error mapping: timeout → `ProviderTimeoutError` (retry terbatas), 429/5xx → transient, 400/401/403 → non-transient. `usage` dari `usageMetadata`, `finish_reason`, `provider_request_id` dari `responseId`. Konstruktor menerima `client` opsional (stub tes) + `base_url` opsional. |
+| Registrasi | `app/infra/providers/registry.py` — resolusi lazy `gemini` saat `AI_PROVIDER=gemini`; `is_provider_configured()` mengenali gemini. |
+| Konfigurasi | `AI_PROVIDER=gemini`, `AI_MODEL` (default `gemini-3.6-flash` — GA 21 Jul 2026, konteks 1M / output 65K, diverifikasi dari dokumentasi resmi Google AI Studio), `GEMINI_API_KEY` (didahulukan) / `GOOGLE_API_KEY` (fallback), `GEMINI_API_BASE_URL` (default endpoint Google; override HANYA untuk stub smoke test lokal). Field baru di `app/core/config.py`; didokumentasikan di `.env.example`, README, dan addendum ini. Tanpa kunci: perilaku lama persis — `provider_not_configured`, tidak membuat revisi. |
+| Generation | `engine="provider"` sudah terhubung sebelumnya; kini menghasilkan revisi `PROVIDER_DRAFT` lewat adapter nyata (front matter + cek section tetap berlaku; konten gagal cek section ditolak 422 seperti template). |
+| Semantic review | `app/services/validation_service.py` — `_provider_semantic_review`: prompt JSON, `response_mime_type: application/json`; temuan valid → layer E `advisory=True`, status SELALU `NOT_VERIFIED`, rule `E-PROVIDER-*`; tak-terparse/error → raise `ProviderError` SEBELUM run disimpan. |
+| Tes baru | `tests/test_provider_gemini.py`, `tests/test_provider_semantic.py` (stub `httpx.MockTransport`; tanpa kunci asli). |
+| Verifikasi live | Server dev + **stub HTTP lokal** yang meniru `generateContent` (bedakan JSON findings vs Markdown dari `REQUIRED_SECTIONS`): alur brief → plan → approve → generate `engine="provider"` → revisi `PROVIDER_DRAFT` (201) → `run_validation` `semantic_mode="provider"` → 1 temuan `E-PROVIDER-*` advisory `NOT_VERIFIED` dengan `evidence.provider_name=gemini`. **11/11 cek smoke live PASS** (termasuk Item 2+3 di bawah). |
+| Keterbatasan | **Panggilan live ke Gemini ASLI = NOT_VERIFIED** (tidak ada kunci tersedia; tidak ada panggilan berbayar). Verifikasi live memakai stub lokal. Model default dari dokumentasi resmi, bukan dari respons API. |
+
+Dua perbaikan yang ditemukan smoke live (bukan dari review kode):
+
+- **`httpx` + `no_proxy`**: `httpx.Client()` polos crash dengan `InvalidURL`
+  (`no_proxy` VM ini berisi entri IPv6 dalam kurung, mis. `[::1]`, yang
+  parser proxy httpx salah baca sebagai host:port). Adapter kini memakai
+  `trust_env=False` — adapter hanya bicara ke satu endpoint tetap dan
+  tidak pernah butuh proxy env. Tanpa ini, adapter tidak bisa dipakai
+  sama sekali di VM ini. Tes unit tidak menangkapnya karena memakai
+  stub transport (yang melewati parsing proxy env).
+- **`GEMINI_API_BASE_URL`**: ditambahkan agar smoke live bisa
+  mengarahkan adapter ke stub lokal tanpa mengubah perilaku produksi.
+
+### Item 2 — Transport MCP streamable-HTTP + auth per-request — DONE
+
+| Aspek | Detail |
+|---|---|
+| Endpoint | `POST /mcp` (route eksak, tanpa trailing slash — lihat di bawah) pada aplikasi FastAPI; `GET /mcp` membuka stream SSE (tanpa pesan server-initiated); `DELETE /mcp` → 405 (stateless: tanpa `mcp-session-id`). |
+| Implementasi | `app/mcp/http.py` (baru) — `StreamableHTTPSessionManager` stateless + middleware ASGI murni: auth JWT per-request via ContextVar (direset di `finally`), resolve user lewat auth yang sudah ada, role ditegakkan seperti REST API. Manager dibangun sendiri (bukan `FastMCP.streamable_http_app()` — method itu tidak memberi tempat menyisipkan middleware auth); satu manager per event loop (registry keyed by loop; lazy-start bila tanpa lifespan, mis. `httpx.ASGITransport`). Mount + lifespan di `app/main.py`; `build_server()` tetap extension point; **server stdio tidak berubah perilaku**. |
+| Auth | Tanpa token → 401 `missing bearer token`; token invalid → 401; user kedua tidak bisa menyentuh proyek user pertama (404 — eksistensi tidak bocor), sama seperti REST API. |
+| Respons | `json_response=True` — POST dijawab satu objek JSON, bukan SSE (lihat di bawah). Client wajib kirim `Accept: application/json, text/event-stream` (SDK menolak `*/*` dengan 406). |
+| DNS-rebinding | Proteksi AKTIF; allowlist `settings.mcp_allowed_hosts`, env `MCP_ALLOWED_HOSTS` (JSON list). Default: `["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]`. |
+| Tes baru | `tests/test_mcp_http.py` — 10 tes (raw JSON-RPC + client MCP asli via `httpx.ASGITransport`): 401 tanpa/invalid token, list/get proyek sebagai JWT user, isolasi user kedua (404), member tools + role, DELETE 405, client asli initialize + call tool, **regresi Host-dengan-port (lihat di bawah)**. |
+| Verifikasi live | Client MCP asli (`streamablehttp_client`) ke server dev di `127.0.0.1:8123`: tanpa token → 401; initialize + `list_projects`/`get_project` sebagai user A jalan; user B list kosong + get proyek A → `not_found`; member tools via HTTP jalan (lihat Item 3). **Bagian dari 11/11 smoke live.** |
+| Keterbatasan | Single-process (manager per event loop, state in-memory); tanpa Redis; tanpa pesan server-initiated (karenanya JSON diizinkan); GET SSE tidak diuji lewat TestClient (stream tak berujung). |
+
+Dua perbaikan yang ditemukan smoke live / pengujian:
+
+- **Route `/mcp` tanpa redirect**: mount Starlette pada awalnya
+  menjawab `POST /mcp` dengan 307 ke `/mcp/` (redirect_slashes);
+  TestClient mengikuti redirect tapi body SSE rusak, client MCP asli
+  tidak mengikuti redirect. Diperbaiki dengan endpoint eksak
+  `McpExactPathEndpoint` + `app.add_route("/mcp", …)`.
+- **SSE → JSON**: `sse-starlette` menyimpan `asyncio.Event` global
+  yang terikat ke event loop pertama; di bawah TestClient (portal
+  loop baru tiap client) dan `asyncio.run`, respons SSE berikutnya
+  mati dengan `RuntimeError: Event is bound to a different event
+  loop` — flaky. Dijawab JSON (`json_response=True`, diizinkan
+  eksplisit oleh spek MCP; server ini tidak mengirim pesan
+  server-initiated). `tests/test_mcp_http.py` 9/9 stabil 3 run
+  berturut-turut setelah perubahan ini.
+- **421 Host-dengan-port**: proteksi DNS-rebinding SDK membandingkan
+  header Host **persis termasuk port**; allowlist awal hanya berisi
+  host tanpa port, sehingga client asli ke `127.0.0.1:8123` ditolak
+  421 Misdirected Request (TestClient lolos karena mengirim
+  `testserver` tanpa port). Default allowlist kini membawa entri
+  wildcard-port (`"127.0.0.1:*"`, `"localhost:*"`); tes regresi
+  `test_host_with_port_is_allowed` mengunci perilaku ini.
+
+### Item 3 — Tool MCP `add_member` — DONE
+
+| Aspek | Detail |
+|---|---|
+| Tools baru | `add_project_member`, `list_project_members`, `remove_project_member` (`app/mcp/server.py`; total tool 24 → **27**; `EXPECTED_TOOLS` di `tests/test_mcp_server.py` diperbarui). Serialisasi anggota di `app/mcp/serialize.py` (`member_to_dict`); konteks actor di `app/mcp/auth.py` (`current_mcp_user_id`, `mcp_user_context`). |
+| Service | Memakai `project_service` yang sama dengan REST API — termasuk pengecekan role (member management: OWNER/ADMIN) dan **guard last-OWNER (M2)**: demote/remove OWNER terakhir → 409. Semua aksi teraudit sebagai actor MCP. |
+| Tes baru | `tests/test_mcp_members.py` — tiap tool + kasus 409 demote/remove OWNER terakhir; plus `tests/test_mcp_http.py::test_member_tools_over_http_enforce_roles` (role ditegakkan via HTTP: VIEWER tidak bisa menambah anggota). |
+| Verifikasi live | Via client MCP asli atas HTTP (server dev): OWNER menambah B sebagai VIEWER → OK; B lalu bisa membaca proyek; B `add_project_member` → `forbidden`. **Bagian dari 11/11 smoke live.** |
+| Keterbatasan | Tidak ada — perilaku identik dengan REST API (role, guard, audit). |
+
+### Tes — hasil akhir
+
+- Baru: `tests/test_provider_gemini.py`, `tests/test_provider_semantic.py`,
+  `tests/test_mcp_http.py` (10 tes), `tests/test_mcp_members.py` —
+  **47 tes baru** (baseline 117 → **164**).
+- Full suite: **164/164 lolos** (245 detik; 2 warning yang sudah ada
+  sebelumnya: DeprecationWarning `anyio.abc.BlockingPortal` di
+  starlette/testclient + SAWarning siklus FK antar tabel di conftest).
+- Smoke live (server dev port 8123 + stub Gemini port 8124 + stdio
+  subprocess, semua dimatikan + data uji dihapus sesudahnya):
+  **11/11 PASS** — generate provider (201, `PROVIDER_DRAFT`), semantic
+  review provider (1 temuan advisory `NOT_VERIFIED`), MCP HTTP tanpa
+  token 401, client asli sebagai A (list/get), isolasi B (list kosong,
+  get → `not_found`), member tools via HTTP (add OK, B bisa baca,
+  B add → `forbidden`), stdio sebagai A (list proyek). Rincian skrip:
+  stub di `/tmp/smoke_stub.py`, runner di `/tmp/smoke_roadmap.py`
+  (tidak masuk repo — skrip sekali pakai, bukan bagian produk).
+- Invarian terverifikasi ulang oleh full suite: konten generate selalu
+  DRAFT sampai disetujui manusia; approval mengikat revisi eksak;
+  generator tidak pernah approve output sendiri; tanpa provider →
+  `provider_not_configured`; isolasi template (M3); guard last-OWNER
+  (M2); fail-fast secret production (M1).
+
+### Keterbatasan / follow-up
+
+- Panggilan live ke Gemini asli belum terverifikasi (butuh kunci +
+  persetujuan biaya) — adapter teruji lewat stub HTTP + MockTransport.
+- Transport MCP HTTP single-process; multi-proses / Redis belum ada.
+- `stdio_client` MCP hanya mewariskan allowlist env aman
+  (`get_default_environment()`): client stdio HARUS melewatkan
+  `GDE_MCP_USER_EMAIL` lewat `StdioServerParameters(env={...})`
+  — `env=None` membuat server gagal start (fail-fast) karena variabel
+  tidak sampai. Dicatat di sini karena sempat mengecoh smoke test;
+  pola `env` eksplisit sudah benar di contoh Claude Desktop
+  (`docs/MCP.md`).
+- Skrip smoke live tidak masuk repo (sekali pakai, di `/tmp`).
+
+### Item A — Worker Redis untuk batch/generate — DONE
+
+| Aspek | Detail |
+|---|---|
+| Pendekatan | Antrean Redis mentah (LIST) via `redis-py` — **tanpa RQ/Celery** (dinilai terlalu berat: RQ butuh registry + pickling job, Celery butuh broker + backend + worker pool). Redis hanya membawa sinyal bangun berupa JSON `{"job_id": "<uuid>"}` (`LPUSH`/`BLPOP`); baris job di PostgreSQL tetap satu-satunya store checkpoint (item per dokumen, status, flag pause/cancel), jadi payload yang hilang tidak menghilangkan pekerjaan — job `QUEUED` tetap terlihat di API dan bisa di-resume. |
+| Konfigurasi | `REDIS_URL` (default unset), `REDIS_QUEUE_KEY` (default `gde:jobs:queue`) — field baru di `app/core/config.py`, didokumentasikan di `.env.example` + README. |
+| Antrean | `app/services/job_queue.py` (baru): `get_redis_client()` (ping; `None` bila URL unset / koneksi gagal — **tidak pernah raise**), `queue_available()`, `enqueue_job()` (bool), `queue_depth()` (`LLEN` / `None`), `dequeue_job_id()` (`BLPOP`, `None` saat timeout / payload malformed + log). `set_test_client()`/`clear_test_client()` — hook eksplisit untuk tes (`fakeredis`); kode produksi tidak pernah memanggilnya. |
+| `generate_batch` | `app/services/generation_service.py`: pembuatan job diekstrak ke `_create_batch_job()` (validasi plan/node/siklus + baris job `QUEUED`, semua item `PENDING`, audit `GENERATION_STARTED`, proyek → `GENERATING`). Bila antrean tersedia (atau `run_async=True`) → enqueue, kembalikan job `QUEUED` (caller polling `GET /jobs/{id}`); bila tidak tersedia, URL mati, atau enqueue gagal di tengah jalan → `_run_batch_sync()` (perilaku lama persis, checkpoint tiap dokumen). Error validasi tetap raise sebelum job dibuat, di kedua mode. Single-document generate tetap sinkron (satu dokumen, route mengembalikan revisi) — sengaja tidak diubah. |
+| Worker | `app/worker.py` (baru): `REDIS_URL=... python -m app.worker` (`--once`, `--timeout`, SIGINT/SIGTERM berhenti bersih setelah job berjalan selesai). Satu job sekali jalan, satu sesi DB per job; `process_next()` → `generation_service.run_batch_job()` — runner checkpoint yang sama dengan path sinkron, jadi pause/resume/cancel, urutan dependensi, skip dependen gagal, dan retry provider terbatas berperilaku identik. `run_batch_job()` melewatkan job `PAUSED`/`CANCELLED`/terminal/non-batch tanpa menyentuhnya, dan menandai job `FAILED` (`worker_error`) bila plan/proyek/creator-nya sudah tidak ada atau terjadi exception tak terduga (worker tetap hidup). |
+| Resume | `resume_job()`: bila antrean tersedia → reset item `FAILED`/`SKIPPED` → `PENDING`, status `QUEUED`, enqueue ulang; bila tidak → jalan sinkron seperti sebelumnya. **`stop_after` dikonsumsi saat resume** (`parameters["stop_after"]=None`): batas itu milik run awal; tanpa ini run worker hasil resume langsung `PAUSED` lagi (`processed` sudah menghitung item `SUCCEEDED`) dan job tidak pernah selesai — bug ini ditemukan oleh tes baru dan diperbaiki sebelum merge. |
+| Ops | `GET /api/v1/ops/status`: field baru `queue_mode` (`redis`/`in-process`) + `redis_queue_depth` (`LLEN`, `null` tanpa Redis) di `OpsStatusResponse` (`app/schemas/export.py`, `app/api/v1/ops.py`). |
+| Dependensi | `requirements.txt`: `redis==8.2.0` (runtime), `fakeredis==2.41.0` (tes saja). |
+| Tes baru | `tests/test_worker_redis.py` — **7 tes** (baseline 164 → **171**): enqueue → worker → `SUCCEEDED` + 3 revisi `DRAFT` + state proyek pulih; pause job `QUEUED` → worker melewatkan → resume re-enqueue → `SUCCEEDED`; cancel `QUEUED` → worker melewatkan + resume 409; `stop_after=1` di worker → `PAUSED` → resume tidak mengulang sukses pertama; fallback in-process saat `REDIS_URL` unset DAN saat URL menunjuk Redis mati (`127.0.0.1:6399`); job id tak dikenal + payload malformed dilewatkan tanpa crash; `worker --once` menolak start (rc 2) tanpa Redis / dengan Redis mati. Semua memakai `fakeredis` (tanpa Redis live) + DB `gde_test`. |
+| Verifikasi live | **Redis asli 7.0.15 di VM ini** (sebelumnya TIDAK terinstal — ditemukan saat audit awal; diinstal via `sudo apt-get install -y redis-server`, dijalankan manual `redis-server --daemonize yes`, `PONG`; `docker` tetap tidak ada dan tidak dibutuhkan). Round-trip langsung: enqueue → `LLEN` 1 → dequeue UUID sama → `LLEN` 0. **Smoke live 20/20 PASS** (skrip `/tmp/smoke_worker.py` + `/tmp/smoke_setup_db.py`, tidak masuk repo): server dev port 8123 (`DATABASE_URL=gde_test`, `REDIS_URL` set) + worker nyata `python -m app.worker --once` — register → proyek → brief → propose (3 node) → approve → `generate-batch` 201 `QUEUED` + item `PENDING` → ops `queue_mode redis` + `redis_queue_depth 1` → worker rc 0 → job `SUCCEEDED`, 3/3 item `SUCCEEDED` (revisi v1) → `redis_queue_depth 0`; lalu server kedua port 8124 **tanpa** `REDIS_URL` → batch `SUCCEEDED` sinkron + ops `queue_mode in-process`. Server + worker dimatikan, `gde_test` di-truncate, antrean dikosongkan. **Tanpa panggilan API berbayar** (engine template; kunci API tidak ada). |
+| Full suite | **171/171 lolos** (250 dtk; 2 warning yang sudah ada sebelumnya). |
+| Keterbatasan | (1) Worker sekuensial — satu job sekali jalan per proses worker; beberapa worker boleh jalan bersamaan (`BLPOP` memastikan tiap id hanya diproses satu worker), tapi dua batch bersamaan pada proyek yang sama membuat `project.state` tidak presisi (yang selesai lebih dulu mengembalikan state sementara batch lain masih jalan) — kosmetik, status job per dokumen tidak terpengaruh. (2) Tanpa redelivery: worker yang mati setelah `BLPOP` tapi sebelum selesai menghilangkan payload; job tertinggal `QUEUED`/`RUNNING` dan bisa di-resume lewat API (tidak ada dead-letter queue). (3) Worker yang mati di tengah dokumen meninggalkan item `RUNNING`; retry saat requeue dapat menghasilkan revisi `DRAFT` kedua untuk dokumen itu (keduanya belum disetujui; manusia menyetujui satu). (4) Tanpa worker yang jalan, job `QUEUED` menunggu di list sampai worker start — terlihat di `GET /jobs/{id}` + ops status. (5) `alembic upgrade head` ke `gde_test` gagal (`type "project_state" already exists` — enum bertahan setelah teardown fixture pytest sementara tabel di-drop); smoke memakai `create_all` ala conftest, bukan migrasi. Bukan bagian Item A; dicatat karena ditemui saat smoke. |
+| Catatan | Keterbatasan §10 butir 2 laporan ini ("Batch jobs run synchronously in-process ... no Redis worker") kini **terselesaikan oleh Item A**; README (§ Stack, Fase 3, Quick start, Tests) diperbarui. Invarian terverifikasi ulang oleh full suite: konten generate selalu `DRAFT` sampai disetujui manusia; approval mengikat revisi eksak; generator tidak pernah approve output sendiri; tanpa provider → `provider_not_configured`; isolasi template (M3); guard last-OWNER (M2); fail-fast secret production (M1); MCP stdio + HTTP (27 tools) tidak berubah. |
+
+### Item B — Persistensi validasi plan (menutup D16) — DONE
+
+| Aspek | Detail |
+|---|---|
+| Diagnosis (sebelum) | Validasi plan dihitung live setiap kali: `plan_service.validate_plan_rows` (`app/services/plan_service.py:141`) → `rules.validate_plan` atas baris ORM saat itu; `validation_summary` menghitung ulang; `run_validation` (lama) hanya menulis audit event `PLAN_VALIDATED` dengan hitungan (`valid`, `error_count`, `warning_count`). Tidak ada baris run, tidak ada temuan tersimpan. Setelah edit plan atau restart proses, hasil sebelumnya hilang dan harus dihitung ulang; keputusan approval tidak punya bukti validasi tersimpan di belakangnya. Kontras: validasi dokumen SUDAH terpersistensi (`ValidationRun` + `ValidationFinding`, tabel `validation_runs`/`validation_findings`, `validation_service.run_validation`). Per-node: `rules.PlanFinding.target` sudah membawa node ID / path / `"plan"` — granularitasnya ada, hanya tidak disimpan. |
+| Model | `app/models/plan_validation.py` (baru): `PlanValidationRun` (tabel `plan_validation_runs`: `project_id`, `plan_id`, `plan_version`, `ruleset_version` = `plan-ruleset-1.0`, `status` PASS/FAIL, `summary` JSONB berisi hitungan + `valid`/`error_count`/`warning_count`, `evidence` JSONB berisi `checks_run` + `node_count`/`dependency_count`, `created_by_id`) + `PlanValidationFinding` (tabel `plan_validation_findings`: `run_id` FK cascade, `plan_id`, `plan_version`, `target` node ID/path/`"plan"`, `rule_id`, `severity`, `status`, `level` error/warning, `message`, `evidence` JSONB `{"detail": <string>}` — `PlanFinding.evidence` adalah string, dibungkus agar kontrak JSONB sama dengan `ValidationFinding.evidence` — `expected`, `recommended_action`). Enum `validation_status`/`validation_severity` dipakai ulang (sudah ada). Satu run per eksekusi; re-run/approve membuat run BARU — riwayat tidak pernah ditimpa. |
+| Migrasi | `alembic/versions/c4d5e6f7a8b9_item_b_plan_validation_persistence.py` (revisi baru; head baru `c4d5e6f7a8b9`). **Temuan migrasi:** `sa.Enum(..., create_type=False)` generik TIDAK dihormati `Table.create()`/`op.create_table` di SQLAlchemy 2.0.36 — tetap meng-emit `CREATE TYPE` dan gagal `DuplicateObject` pada upgrade inkremental (DB yang tipenya sudah ada). Perbaikan: `postgresql.ENUM(..., create_type=False)` (terverifikasi empiris). `alembic upgrade head` di DB dev `gde` berhasil; `alembic check` bersih (model ↔ migrasi sinkron; sempat menangkap drift indeks — indeks `ix_plan_validation_runs_plan_id` / `ix_plan_validation_findings_run_id` kini dideklarasikan juga di `__table_args__` model). |
+| Service | `app/services/plan_service.py`: `persist_validation_run()` (buat run + temuan, flush tanpa commit — caller pemilik transaksi); `run_validation()` kini persist + commit, audit `PLAN_VALIDATED` membawa `plan_validation_run_id`; `approve_plan()` mem-persist run validasi SEBELUM cek validitas dan men-commit-nya langsung — bukti bertahan bahkan saat approval DITOLAK (422), dan `plan.approved` mencatat `plan_validation_run_id` di change log + audit; `list_validation_runs()` (terbaru dulu, limit 1–100) / `get_validation_run()` / `latest_validation_run()`. `validation_summary()` tetap live (dipakai respons plan + MCP `get_plan`) — tidak diubah perilakunya. |
+| API | `POST /document-plans/{id}/validate` kini mengembalikan `run_id` di `PlanValidationResponse` (`app/schemas/plan.py`); baru `GET /document-plans/{id}/validations` (daftar run, terbaru dulu, counts saja) dan `GET /document-plans/{id}/validations/{run_id}` (run + temuan per-node lengkap) — keduanya `require_plan_read` (non-member → 404, sama seperti route plan lain). |
+| MCP | Tool baru `list_plan_validations(plan_id, limit=10)` (`app/mcp/server.py` + `plan_validation_run_to_dict` di `app/mcp/serialize.py`; total tool 27 → **28**; `EXPECTED_TOOLS` di `tests/test_mcp_server.py` diperbarui). Run terbaru membawa temuan lengkap; run lama counts saja. Perilaku stdio + HTTP yang sudah ada tidak berubah. |
+| Perilaku engine yang ditemukan (bukan diubah) | `rules.validate_plan` hanya meng-emit temuan FAIL dan warning berstatus PASS — plan yang sepenuhnya valid menghasilkan daftar temuan KOSONG (tidak ada temuan PASS per cek yang lolos). Jadi run PASS yang tersimpan memang berisi 0 temuan; ini perilaku engine yang sudah ada, bukan kehilangan data. Tes mendokumentasikan + mengunci perilaku ini. |
+| Tes baru | `tests/test_plan_validation_persistence.py` — **8 tes** (baseline 171 → **179**): validate persist run + temuan (daftar/detail API); re-run membuat run baru + riwayat terjaga + plan rusak menghasilkan run FAIL per-node (target `N001`); **reload dari DB lewat engine/session SQLAlchemy baru** (simulasi restart proses — run + temuan cocok dengan respons API); isolasi proyek (non-member 404); approve mem-persist run + change log mengikat `plan_validation_run_id`; approval gagal (422) tetap meninggalkan run FAIL; MCP `list_plan_validations` (kosong sebelum validate, 1 run setelah approve, temuan per-node FAIL terbaca via MCP); **tes migrasi** (DB scratch `gde_migration_test` → `alembic upgrade head` → kedua tabel ada dengan kolom yang benar → `alembic check` bersih; skip bila user DB tak bisa CREATE DATABASE). |
+| Full suite | **179/179 lolos** (324,42 dtk; 2 warning yang sudah ada sebelumnya). |
+| Verifikasi live | `alembic upgrade head` di DB dev `gde`: `a1b2c3d4e5f6 → c4d5e6f7a8b9` berhasil; tabel `plan_validation_runs` / `plan_validation_findings` ada, 0 baris (tidak ada data uji tertinggal). Smoke live server dev (brief → plan → validate → approve → baca ulang run) TIDAK dilakukan — cakupan Item B dibuktikan lewat tes persistensi + migrasi di atas; verifikasi end-to-end live via server adalah follow-up bila diminta. |
+| Keterbatasan | (1) Tidak ada retensi/housekeeping run lama — setiap validate/approve menambah satu run; proyek yang sering divalidasi menumpuk riwayat (by design, seperti `ValidationRun` dokumen). (2) `validation_summary()` live tetap dipakai di respons plan/`get_plan` (tanpa `run_id`) — disengaja: ringkasan live mencerminkan tree saat ini, run tersimpan mencerminkan eksekusi pada saat itu. (3) Tes migrasi butuh hak CREATE DATABASE atau DB scratch yang sudah dibuat superuser (`gde_migration_test`); bila tidak ada, tes skip dengan alasan eksplisit. (4) Keterbatasan Item A butir (5) tentang `alembic upgrade head` ke `gde_test` tetap berlaku (enum bertahan setelah teardown fixture) — tes migrasi Item B memakai DB scratch terpisah justru karena itu. |
+| Catatan | Keterbatasan §10 butir 4 laporan ini ("Plan validation results are computed live, not persisted (D16)") kini **terselesaikan oleh Item B**; README (§ Plans, MCP 27→28 tools) dan `docs/MCP.md` (tool baru) diperbarui. Tidak ada perubahan pada `app/worker.py` / `app/services/job_queue.py` (Item A) — persistensi validasi tidak menyentuhnya. Invarian terverifikasi ulang oleh full suite: konten generate selalu `DRAFT` sampai disetujui manusia; approval mengikat revisi eksak; generator tidak pernah approve output sendiri; tanpa provider → `provider_not_configured`; isolasi template (M3); guard last-OWNER (M2); fail-fast secret production (M1); MCP stdio + HTTP (28 tools) jalan; worker Redis Item A jalan (fallback in-process). |
+
+### Item C — Verifikasi `npm run dev` + jalur deployment — DONE
+
+> Dikerjakan di worktree khusus `~/workspace/gde-roadmap2/frontend`,
+> branch `roadmap2-c-frontend` (basis `7cd459d`), 29 Nov 2026 dini hari.
+> Tidak ada perubahan perilaku backend/API/MCP; `package.json` tidak
+> diubah; `pytest` tidak dijalankan (DB tes dipakai agen lain).
+
+| Aspek | Detail |
+|---|---|
+| Lingkungan | Node v24.22.1, npm 10.9.4, Next.js 15.1.0, React 19.0.0. RAM VM total 7.934 MB; sebelum dev server jalan: tersedia 1.329–1.559 MB (`free` ~143–549 MB). `frontend/node_modules` adalah symlink ke worktree utama (bukan instalasi mandiri — bila worktree utama dihapus, frontend ini kehilangan dependensi). Tidak ada file `.env` frontend yang ter-commit; API default `http://127.0.0.1:8000` (`frontend/src/lib/api.ts`, override via `NEXT_PUBLIC_API_URL`). |
+| Dev server | `NODE_OPTIONS=--max-old-space-size=256 npm run dev` (sesuai anjuran `frontend/README.md` Fase 2) di `frontend/`. **Ready dalam 3,1 dtk**; kompilasi pertama `/` 6,8 dtk (566 modul). |
+| Backend pendamping | Dijalankan DARI worktree ini (`.venv` worktree utama dipakai hanya sebagai runtime, tanpa mengubah file di sana). DB scratch Postgres baru `gde_itemc` (role + DB dibuat khusus, **bukan** `gde`/`gde_test` — DB tes tidak disentuh); `alembic upgrade head` → head `a1b2c3d4e5f6`, 27 tabel; `STORAGE_DIR=/tmp/gde-itemc/storage`; `APP_SECRET_KEY` ephemeral. `/health` 200 `{"status":"ok","database":"ok"}`. Setelah selesai: kedua server dimatikan, DB + role scratch di-drop, kredensial scratch dihapus. |
+| Halaman (dev, curl) | **6/6 HTTP 200** — `/` (29.138 B, judul `Generative Document Engine`, teks `Sign in`), `/projects` (29.435 B, `Projects`, `Create project`, `No projects yet`), `/projects/<id>` (31.871 B, `Project`, `Brief`, `Document plan`), plus `/projects/<id>/validation`, `/reviews`, `/exports` (masing-masing 200; kompilasi 0,5–1,6 dtk per route). Proyek uji dibuat via API: `Item C Smoke Project` (id `bf4c6479-f808-4b7d-a120-81756187786c`, state `SETUP`); register 201 + login 200 + `GET /api/v1/projects/<id>` 200 — endpoint yang dipakai halaman detail terbukti mengembalikan data proyek. |
+| RAM saat jalan | Dev: `next dev` 93 MB RSS + `next-server` 412 MB (naik ke **515 MB peak** setelah 6 route terkompilasi, lalu 481–492 MB). Backend uvicorn 116–119 MB RSS. RAM tersedia turun 1.559 → **1.124 MB** saat dev + backend jalan. **Tidak ada OOM / proses mati** — RAM cukup untuk dev + backend bersamaan di VM ini, dengan margin ~1,1 GB. |
+| Build | `NODE_OPTIONS=--max-old-space-size=256 npm run build`: **sukses, ~51 dtk, 0 error**. 7 route (`/`, `/_not-found`, `/projects`, `/projects/[id]`, `/projects/[id]/{exports,reviews,validation}`); First Load JS 106–110 kB. `.next/` 59 MB, ter-ignore git, **dibiarkan di worktree sebagai bukti** (bukan di-commit). |
+| Production | `npm start`: **Ready dalam 1,1 dtk**; 3 halaman utama **200** dalam 0,01–0,06 dtk (`/` 5.819 B, `/projects` 6.055 B, detail 8.272 B — lebih kecil dari dev karena tanpa skrip dev); `next-server` hanya **106–123 MB RSS**. |
+
+Cara deployment minimal (tanpa deploy nyata ke server mana pun):
+
+```bash
+# Prasyarat: Node 24 + PostgreSQL 16 (keduanya sudah ada di VM ini)
+cd frontend
+npm install --prefer-offline --no-audit --no-fund   # sekali; node_modules saat ini symlink, bukan instalasi mandiri
+# Backend: DATABASE_URL=postgresql+psycopg://<user>:<pass>@127.0.0.1:5432/<db>
+#          APP_SECRET_KEY=<min 32 karakter> ; alembic upgrade head
+# Frontend: NEXT_PUBLIC_API_URL=http://127.0.0.1:8000  (opsional; default itu)
+NODE_OPTIONS=--max-old-space-size=256 npm run build
+NODE_OPTIONS=--max-old-space-size=256 npm start       # http://localhost:3000
+```
+
+Docker: **tidak terinstal di VM ini** (`docker: command not found`) dan
+**tidak ada Dockerfile di repo** — jalur Docker belum bisa dibuktikan;
+deployment yang terverifikasi adalah `build` + `npm start` di atas.
+
+Temuan selama verifikasi (bukan perubahan produk):
+
+- **Migrasi Alembic tidak jalan di SQLite** (`sqlite3.OperationalError:
+  near "(": syntax error` pada migrasi pertama): DDL migrasi memakai
+  sintaks khusus Postgres. Backend ini butuh Postgres; SQLite bukan
+  jalur yang didukung untuk menjalankan server dev — dicatat di sini
+  karena percobaan pertama memakai SQLite dan gagal sebelum pindah
+  ke Postgres.
+- `frontend/README.md` sudah kedaluwarsa (menulis "No UI built yet"
+  dan "`npm run dev` has not been run") — diperbarui di commit Item C
+  ini dengan hasil verifikasi ini.
+
+Keterbatasan:
+
+- Halaman-halaman ini adalah **client component**: `curl` membuktikan
+  shell SSR + judul/teks kunci + endpoint API yang dipakai halaman,
+  **bukan** render berbasis data di browser. Alur login di browser
+  (isi token → daftar proyek terisi nama proyek uji) =
+  **NOT_VERIFIED** — subagen ini tidak punya browser live.
+- Tanpa kunci AI: alur generate provider tidak diuji di sini (di luar
+  cakupan Item C; sudah dicakup Item 1 lewat stub).
+- Bukti mentah (log dev/build/start, HTML hasil curl) ada di
+  `/tmp/gde-itemc/` — tidak masuk repo, seperti skrip smoke Item 1–3.
