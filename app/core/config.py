@@ -60,6 +60,18 @@ class Settings(BaseSettings):
     # Bounded retry for transient provider errors only (spec 7/14).
     generation_max_attempts: int = 3
 
+    # --- Batch worker queue (Item A roadmap) ---
+    # Redis URL for the background batch worker. When unset (the
+    # default) — or when Redis is unreachable — batch generation runs
+    # synchronously in-process exactly as before (fallback, no
+    # behaviour change). When set and reachable, a new batch job is
+    # created QUEUED and its id is pushed onto ``redis_queue_key``;
+    # ``python -m app.worker`` pops it and runs the job. Single-document
+    # generation always stays synchronous (one document, the route
+    # returns the created revision).
+    redis_url: str | None = None
+    redis_queue_key: str = "gde:jobs:queue"
+
     # --- Seed admin (Fase 1) ---
     # Read by `python -m app.scripts.seed_admin`. Never hard-code here.
     gde_admin_email: str | None = None

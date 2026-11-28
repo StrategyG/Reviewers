@@ -6,10 +6,11 @@ per-document state (node_id, status, revision_id, error, attempts),
 so a paused/cancelled batch can resume without repeating completed
 documents, and a failed document can be rerun on its own. ``context_log``
 records exactly which context was assembled and which dependencies
-were excluded (spec 7). Jobs run in-process for the MVP with a
-checkpoint commit after every document (Redis worker deferred — see
-IMPLEMENTATION_PLAN.md D2); the job contract (states, checkpoints,
-bounded retry) is the same either way.
+were excluded (spec 7). Jobs run synchronously in-process when no
+Redis queue is configured; with ``REDIS_URL`` set, batch jobs are
+created QUEUED and processed by ``python -m app.worker``
+(``app/services/job_queue.py``) — the job contract (states,
+checkpoints, bounded retry) is the same either way.
 """
 
 from __future__ import annotations

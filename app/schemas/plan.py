@@ -164,6 +164,47 @@ class PlanValidationResponse(BaseModel):
     findings: list[PlanFindingResponse]
     error_count: int
     warning_count: int
+    # ID of the persisted validation run, when this summary came from
+    # a stored run (POST /validate, approval). None for a purely
+    # live-computed summary (plan responses, MCP get_plan).
+    run_id: uuid.UUID | None = None
+
+
+class PlanValidationFindingResponse(BaseModel):
+    id: uuid.UUID
+    run_id: uuid.UUID
+    project_id: uuid.UUID
+    plan_id: uuid.UUID
+    plan_version: int
+    target: str | None
+    rule_id: str
+    severity: str
+    status: str
+    level: str
+    message: str
+    evidence: dict
+    expected: str
+    recommended_action: str
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
+class PlanValidationRunResponse(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    plan_id: uuid.UUID
+    plan_version: int
+    ruleset_version: str
+    status: str
+    summary: dict
+    evidence: dict
+    created_by_id: uuid.UUID
+    created_at: datetime
+    finding_count: int = 0
+    findings: list[PlanValidationFindingResponse] | None = None
+
+    model_config = {"from_attributes": True}
 
 
 class PlanSummary(BaseModel):

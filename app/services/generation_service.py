@@ -65,7 +65,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, local_draft, template_service
+from app.services import audit_service, job_queue, local_draft, template_service
 from app.services.context_service import assemble_context
 
 _MAX_ATTEMPTS_DEFAULT = 3
@@ -545,18 +545,18 @@ def generate_single(
 # Batch generation (dependency-ordered, checkpointed)
 # ---------------------------------------------------------------------------
 
-def generate_batch(
+def _create_batch_job(
     db: Session, *, project: Project, plan: DocumentPlan, actor: User,
     node_ids: list[str] | None = None, engine: GenerationEngine = GenerationEngine.TEMPLATE,
     provider_name: str | None = None, instruction: str | None = None,
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     stop_after: int | None = None, allow_unapproved_plan: bool = False,
-) -> GenerationJob:
-    """Create and run a batch job synchronously in-process, checkpointing
-    after every document. ``stop_after`` processes at most that many
-    documents then PAUSES the job (resumable via ``resume_job``) — the
-    honest, testable form of pause for a synchronous MVP run. Returns
-    the job (status SUCCEEDED / FAILED / PAUSED)."""
+) -> tuple[GenerationJob, ProjectState]:
+    """Validate the batch and persist the job row in status QUEUED
+    (all items PENDING). Returns (job, previous project state). The
+    caller decides whether the job runs now (synchronous in-process)
+    or is handed to the Redis worker; the project is marked
+    GENERATING from creation until the run finishes either way."""
     if plan.status != PlanStatus.APPROVED and not allow_unapproved_plan:
         raise ConflictError(
             f"document plan v{plan.version} is {plan.status.value}, not APPROVED; "
@@ -574,7 +574,7 @@ def generate_batch(
     previous_state = project.state
     job = GenerationJob(
         project_id=project.id, kind=GenerationJobKind.BATCH, mode=GenerationMode.CREATE,
-        status=GenerationJobStatus.RUNNING, engine=engine, provider_name=provider_name,
+        status=GenerationJobStatus.QUEUED, engine=engine, provider_name=provider_name,
         plan_id=plan.id, node_ids=ordered,
         items=[{"node_id": nid, "document_id": nodes_by_id[nid].document_id,
                 "status": "PENDING", "revision_id": None, "revision_version": None,
@@ -595,6 +595,19 @@ def generate_batch(
     if project.state != ProjectState.ARCHIVED:
         project.state = ProjectState.GENERATING
     db.commit()
+    return job, previous_state
+
+
+def _run_batch_sync(
+    db: Session, *, job: GenerationJob, project: Project, plan: DocumentPlan,
+    actor: User, engine: GenerationEngine, provider_name: str | None,
+    instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
+    stop_after: int | None, allow_unapproved_plan: bool,
+    previous_state: ProjectState,
+) -> GenerationJob:
+    """Run a batch job synchronously in the current process."""
+    job.status = GenerationJobStatus.RUNNING
+    db.commit()
     _run_batch_items(db, job=job, project=project, plan=plan, actor=actor,
                      engine=engine, provider_name=provider_name, instruction=instruction,
                      template_id=template_id, template_version=template_version,
@@ -602,6 +615,95 @@ def generate_batch(
                      previous_state=previous_state)
     db.refresh(job)
     return job
+
+
+def generate_batch(
+    db: Session, *, project: Project, plan: DocumentPlan, actor: User,
+    node_ids: list[str] | None = None, engine: GenerationEngine = GenerationEngine.TEMPLATE,
+    provider_name: str | None = None, instruction: str | None = None,
+    template_id: uuid.UUID | None = None, template_version: int | None = None,
+    stop_after: int | None = None, allow_unapproved_plan: bool = False,
+    run_async: bool | None = None,
+) -> GenerationJob:
+    """Create a batch job and run it. When a Redis queue is available
+    (``REDIS_URL`` set and reachable, or ``run_async=True``) the job
+    is left QUEUED and its id is enqueued for ``python -m app.worker``;
+    the caller polls ``GET /jobs/{id}`` for progress. Otherwise — no
+    Redis, Redis unreachable, or ``run_async=False`` — the job runs
+    synchronously in-process with a checkpoint commit after every
+    document, exactly as before. An enqueue that fails after the
+    availability check also falls back to the synchronous run, so a
+    batch request never fails because Redis died mid-request.
+    Returns the job (QUEUED in worker mode; SUCCEEDED / FAILED /
+    PAUSED in synchronous mode). Validation errors (unapproved plan,
+    unknown node, dependency cycle) still raise before any job row
+    is created, in both modes."""
+    async_mode = run_async if run_async is not None else job_queue.queue_available()
+    job, previous_state = _create_batch_job(
+        db, project=project, plan=plan, actor=actor, node_ids=node_ids,
+        engine=engine, provider_name=provider_name, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
+    )
+    if async_mode and job_queue.enqueue_job(job.id):
+        db.refresh(job)
+        return job
+    return _run_batch_sync(
+        db, job=job, project=project, plan=plan, actor=actor,
+        engine=engine, provider_name=provider_name, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
+        previous_state=previous_state,
+    )
+
+
+def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
+    """Worker entry point: run one queued batch job to completion
+    (or to PAUSED/FAILED) in this process. Returns the job, or None
+    when no such job row exists. Jobs that were paused or cancelled
+    while queued, jobs that already reached a terminal state, and
+    non-batch jobs are left untouched — pause/cancel stay effective
+    even if the worker dequeues the id afterwards. A job whose plan,
+    project, or creator is gone is marked FAILED (``worker_error``)
+    rather than crashing the worker. Crash note: an item left RUNNING
+    by a worker that died mid-document is retried on requeue and may
+    produce a second DRAFT revision for that document (both DRAFT and
+    unapproved; a human approves one) — the checkpoint only covers
+    completed documents."""
+    job = db.get(GenerationJob, job_id)
+    if job is None:
+        return None
+    if job.kind != GenerationJobKind.BATCH:
+        return job
+    if job.status in (GenerationJobStatus.PAUSED, GenerationJobStatus.CANCELLED) \
+            or job.cancel_requested:
+        return job
+    if job.status not in (GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING,
+                          GenerationJobStatus.RETRY_QUEUED):
+        return job
+    plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
+    project = db.get(Project, job.project_id)
+    actor = db.get(User, job.created_by_id)
+    if plan is None or project is None or actor is None:
+        job.status = GenerationJobStatus.FAILED
+        job.error_code = "worker_error"
+        job.error_message = "batch job's plan, project, or creator no longer exists"
+        job.finished_at = _utcnow()
+        db.commit()
+        db.refresh(job)
+        return job
+    params = job.parameters or {}
+    previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
+                      else ProjectState.PLAN_DRAFT)
+    return _run_batch_sync(
+        db, job=job, project=project, plan=plan, actor=actor,
+        engine=job.engine, provider_name=job.provider_name, instruction=job.instruction,
+        template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
+        template_version=params.get("template_version"),
+        stop_after=params.get("stop_after"),
+        allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
+        previous_state=previous_state,
+    )
 
 
 def _run_batch_items(
@@ -768,7 +870,10 @@ def cancel_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
 def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob:
     """Resume a PAUSED batch job (or rerun its FAILED/SKIPPED items):
     SUCCEEDED items are never regenerated. Only BATCH jobs can be
-    resumed; a FAILED single job must be re-requested."""
+    resumed; a FAILED single job must be re-requested. When a Redis
+    queue is available the resumed job is re-enqueued (QUEUED) for the
+    worker; otherwise it runs synchronously in-process as before, and
+    an enqueue failure also falls back to the synchronous run."""
     if job.kind != GenerationJobKind.BATCH:
         raise ConflictError("only a batch job can be resumed; re-request a failed single generation")
     if job.status not in (GenerationJobStatus.PAUSED, GenerationJobStatus.FAILED):
@@ -777,7 +882,6 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     if plan is None:
         raise NotFoundError("the batch job's plan no longer exists")
     project = db.get(Project, job.project_id)
-    job.status = GenerationJobStatus.RUNNING
     job.finished_at = None
     job.error_code = None
     job.error_message = None
@@ -787,11 +891,25 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
         {**it, "status": "PENDING", "error": None} if it.get("status") in ("FAILED", "SKIPPED") else it
         for it in (job.items or [])
     ]
+    # A resume is a fresh run to completion: the original run's
+    # stop_after limit is consumed (otherwise a worker re-run would
+    # pause again immediately — processed already counts the
+    # SUCCEEDED items — and the job could never finish).
+    params = dict(job.parameters or {})
+    params["stop_after"] = None
+    job.parameters = params
     _audit(db, event_type=AuditEventType.JOB_RESUMED, actor=actor, project_id=job.project_id,
            entity_type="generation_job", entity_id=job.id, detail={})
-    db.commit()
+    if job_queue.queue_available():
+        job.status = GenerationJobStatus.QUEUED
+        db.commit()
+        if job_queue.enqueue_job(job.id):
+            db.refresh(job)
+            return job
+        # Enqueue failed after the availability check: fall through
+        # to the synchronous run below.
     params = job.parameters or {}
-    _run_batch_items(
+    return _run_batch_sync(
         db, job=job, project=project, plan=plan, actor=actor,
         engine=job.engine, provider_name=job.provider_name, instruction=job.instruction,
         template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
@@ -799,5 +917,3 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
         stop_after=None, allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
         previous_state=ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED else ProjectState.PLAN_DRAFT,
     )
-    db.refresh(job)
-    return job

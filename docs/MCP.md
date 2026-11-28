@@ -137,7 +137,8 @@ form `[code] message`, using the same codes as the REST API
 | `add_source` | OWNER/ADMIN/EDITOR | Add a source: inline `content` (file source) or `reference_url`; `authority` is mandatory (PRIMARY / REFERENCE / EXAMPLE_ONLY / CONSTRAINT / UNTRUSTED); inline content is capped at 10 MB, same as the HTTP upload |
 | `propose_plan` | OWNER/ADMIN/EDITOR | Deterministic plan proposal from the active brief (not an AI call) |
 | `get_plan` | any member | Plan with nodes, dependencies, summary, validation |
-| `approve_plan` | OWNER/ADMIN | Approve a DRAFT plan (frozen; later changes are a new revision) |
+| `approve_plan` | OWNER/ADMIN | Approve a DRAFT plan (frozen; later changes are a new revision). The validation run that justifies the decision is persisted and referenced in the audit/change log |
+| `list_plan_validations` | any member | Stored plan-validation runs, newest first; the newest run carries its full per-node findings (empty before the first `POST /validate` or approval attempt) |
 | `create_document` | OWNER/ADMIN/EDITOR | Create (or return) the document for a plan node |
 | `list_documents` | any member | Project documents with current revisions |
 | `get_document` | any member | One document with its current revision |

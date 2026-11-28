@@ -3,7 +3,10 @@
 GET /api/v1/ops/status — minimal health + load snapshot for an
 operator: database connectivity, job counts by status (queue depth
 = QUEUED + RUNNING + RETRY_QUEUED + PAUSED), project/document/export
-counts, local storage usage, and the application version.
+counts, local storage usage, and the application version. Also
+reports the batch worker mode (``queue_mode``: ``redis`` when a
+Redis queue is reachable, ``in-process`` otherwise) and the Redis
+list depth (``redis_queue_depth``, None without Redis).
 
 No document content, source text, or secrets are ever included in
 this response or logged by it.
@@ -26,6 +29,7 @@ from app.models.export import ExportPackage
 from app.models.job import GenerationJob
 from app.models.project import Project
 from app.schemas.export import OpsStatusResponse
+from app.services import job_queue
 
 router = APIRouter(tags=["ops"])
 
@@ -63,6 +67,7 @@ def ops_status(db: Session = Depends(get_db), _user=Depends(get_current_user)):
     jobs = {status.value: int(job_counts.get(status, 0))
             for status in GenerationJob.__table__.c.status.type.enum_class}
     queue_depth = sum(jobs.get(s, 0) for s in _QUEUE_STATUSES)
+    redis_depth = job_queue.queue_depth()
     return OpsStatusResponse(
         app_version=settings.app_version,
         database="ok" if check_db_connection() else "error",
@@ -71,5 +76,7 @@ def ops_status(db: Session = Depends(get_db), _user=Depends(get_current_user)):
         exports=int(db.execute(select(func.count()).select_from(ExportPackage)).scalar() or 0),
         jobs=jobs,
         queue_depth=queue_depth,
+        queue_mode="redis" if redis_depth is not None else "in-process",
+        redis_queue_depth=redis_depth,
         storage=_storage_usage(),
     )

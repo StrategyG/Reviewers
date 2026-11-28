@@ -26,7 +26,7 @@ downstream human or generative workflows.
 | Auth | JWT Bearer (PyJWT, HS256) + bcrypt | Fase 1 decision D9; server-side role checks on every project-scoped route |
 | Storage | Local filesystem adapter (`storage/`, gitignored) | Spec §4 dev adapter (D3); S3-compatible interface later |
 | Frontend | React / Next.js + TypeScript | Spec §4; install attempted in Fase 2 (see below) |
-| Jobs (later) | Persistent DB-backed worker first | Spec §4 allows a simpler persistent worker for local MVP instead of Redis |
+| Jobs | Redis LIST queue (`redis-py`, no RQ/Celery) + `python -m app.worker`; in-process fallback when Redis is unset/unreachable | PostgreSQL job row is the checkpoint store; Redis only carries the wake-up signal (Item A roadmap) |
 
 ## Fase 2 — Document architecture (complete)
 
@@ -36,7 +36,7 @@ impact report. See `IMPLEMENTATION_PLAN.md` §11.
 
 | Group | Endpoints |
 |---|---|
-| Plans | `POST /projects/{id}/document-plans/propose` (deterministic, from active brief revision), `GET /projects/{id}/document-plans`, `GET/PATCH /document-plans/{id}`, `POST/DELETE /document-plans/{id}/nodes`, `PATCH /document-plans/{id}/nodes/{node_id}`, `POST /document-plans/{id}/nodes/{node_id}/move`, `POST/DELETE /document-plans/{id}/dependencies`, `POST /document-plans/{id}/validate`, `POST /document-plans/{id}/approve` (OWNER/ADMIN only), `POST /document-plans/{id}/revise` (new DRAFT v+1), `GET /document-plans/{id}/impact`, `GET /document-plans/{id}/history` |
+| Plans | `POST /projects/{id}/document-plans/propose` (deterministic, from active brief revision), `GET /projects/{id}/document-plans`, `GET/PATCH /document-plans/{id}`, `POST/DELETE /document-plans/{id}/nodes`, `PATCH /document-plans/{id}/nodes/{node_id}`, `POST /document-plans/{id}/nodes/{node_id}/move`, `POST/DELETE /document-plans/{id}/dependencies`, `POST /document-plans/{id}/validate` (persists a new validation run every time; returns `run_id`), `GET /document-plans/{id}/validations` (stored runs, newest first), `GET /document-plans/{id}/validations/{run_id}` (run + full per-node findings), `POST /document-plans/{id}/approve` (OWNER/ADMIN only; persists the justifying validation run as approval evidence), `POST /document-plans/{id}/revise` (new DRAFT v+1), `GET /document-plans/{id}/impact`, `GET /document-plans/{id}/history` |
 
 Plan rules (`app/domain/rules.py`, ruleset `plan-ruleset-1.0`):
 unique node/document IDs and paths; purpose, reader, format, required
@@ -108,8 +108,11 @@ Rules that matter:
   after every document, supports pause/resume/cancel between documents
   (`stop_after` pauses after N documents), skips dependents of a failed
   document, and resumes/reruns only failed items without repeating
-  successes. Jobs run synchronously in-process for the MVP with DB
-  checkpoints (Redis worker deferred — D2).
+  successes. With `REDIS_URL` set and reachable, a new batch job is
+  created `QUEUED` and processed by a separate worker process (see
+  "Batch worker (Redis)" below); without Redis — unset URL or
+  unreachable server — the job runs synchronously in-process exactly
+  as before (fallback, no behaviour change).
 - **Templates/schemas are versioned** (project override > workspace >
   global, D20 generic fallback to `general-report`); updating a
   template never rewrites an existing document — documents pin the
@@ -307,6 +310,55 @@ curl http://127.0.0.1:8000/health   # {"status":"ok","database":"ok"}
 # OpenAPI docs: http://127.0.0.1:8000/docs
 ```
 
+## Batch worker (Redis)
+
+Batch generation is asynchronous when Redis is available, synchronous
+otherwise — the same code path (`_run_batch_items`) runs the job in
+both modes, so pause/resume/cancel, checkpoints, and skip-on-failure
+behave identically.
+
+```bash
+# 1. Redis (local dev): sudo apt-get install -y redis-server, then start it:
+redis-server --daemonize yes --port 6379 --save '' --appendonly no
+redis-cli ping   # PONG
+
+# 2. Point the app at Redis (same .env for the API server AND the worker):
+#    REDIS_URL=redis://127.0.0.1:6379/0
+#    REDIS_QUEUE_KEY=gde:jobs:queue        # optional, this is the default
+
+# 3. Run the worker as a separate process (same DATABASE_URL as the API):
+REDIS_URL=redis://127.0.0.1:6379/0 .venv/bin/python -m app.worker
+#    --once     process a single queued job, then exit (smoke tests)
+#    --timeout  BLPOP poll timeout in seconds (default 5)
+#    SIGINT/SIGTERM stop cleanly after the current job finishes.
+```
+
+Behaviour notes:
+
+- `POST /document-plans/{id}/generate-batch` returns **201** with the
+  job `QUEUED` (worker mode) — poll `GET /jobs/{id}` for progress —
+  or `SUCCEEDED`/`FAILED`/`PAUSED` (in-process mode, as before).
+  Validation errors (unapproved plan, unknown node, dependency cycle)
+  still fail the request immediately in both modes.
+- `POST /jobs/{id}/resume` re-enqueues a `PAUSED`/`FAILED` batch job
+  in worker mode (status `QUEUED`); the original run's `stop_after`
+  limit is consumed on resume, so a resumed job runs to completion.
+- Pause/cancel keep working while a job is queued: a worker that
+  dequeues a `PAUSED`/`CANCELLED` job leaves it untouched.
+- `GET /api/v1/ops/status` reports `queue_mode` (`redis` /
+  `in-process`) and `redis_queue_depth` (Redis `LLEN`, `null`
+  without Redis).
+- If Redis dies between the availability check and the enqueue, the
+  batch falls back to the synchronous run — a request never fails
+  because Redis is down. Without a worker running, `QUEUED` jobs wait
+  on the list (visible via `GET /jobs/{id}` and ops status) until a
+  worker starts, or resume them to run synchronously by stopping
+  Redis / unsetting `REDIS_URL` first.
+- Crash note: an item left `RUNNING` by a worker that died
+  mid-document is retried on requeue and may produce a second `DRAFT`
+  revision for that document (both unapproved; a human approves one).
+  Completed documents are checkpointed and never repeated.
+
 ## Auth (Fase 1)
 
 ```bash
@@ -373,9 +425,10 @@ roles, policy, or configuration (tested, §16 scenario 3).
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 164 passed (117 baseline Fase 1–5 + MCP + PR #1, + 47 roadmap tests:
+# 171 passed (117 baseline Fase 1–5 + MCP + PR #1, + 47 roadmap tests:
 # Gemini provider adapter + provider semantic review, MCP streamable-HTTP
-# transport, MCP member tools; spec §16 scenarios 1–23 all covered;
+# transport, MCP member tools, + 7 Item A Redis worker tests;
+# spec §16 scenarios 1–23 all covered;
 # the provider mock adapter lives ONLY in
 # tests/test_phase3_generation.py as MockProviderAdapterTestOnly).
 # Defect seeding in Fase 4/5 tests inserts crafted revisions through
@@ -389,7 +442,7 @@ roles, policy, or configuration (tested, §16 scenario 3).
 ## MCP server (stdio + streamable-HTTP)
 
 The full workflow is also exposed over the Model Context Protocol
-as a stdio server (official Python MCP SDK, FastMCP). 27 tools,
+as a stdio server (official Python MCP SDK, FastMCP). 28 tools,
 4 resource templates, 2 prompts — thin adapters over the same
 service layer, same roles, same invariants (DRAFT until human
 approval; approvals bind to exact revisions; `provider_not_configured`

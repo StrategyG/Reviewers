@@ -43,7 +43,7 @@ EXPECTED_TOOLS = {
     "add_project_member", "list_project_members", "remove_project_member",
     "get_brief", "update_brief",
     "list_sources", "add_source",
-    "propose_plan", "get_plan", "approve_plan",
+    "propose_plan", "get_plan", "approve_plan", "list_plan_validations",
     "create_document", "list_documents", "get_document",
     "generate_document", "revise_document",
     "run_validation", "list_findings", "mark_ready_for_export",

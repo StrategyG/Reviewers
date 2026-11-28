@@ -10,6 +10,7 @@ from app.models.document import Document, DocumentRevision  # noqa: F401
 from app.models.export import ExportPackage  # noqa: F401
 from app.models.job import GenerationJob  # noqa: F401
 from app.models.plan import Dependency, DocumentNode, DocumentPlan, PlanChangeLog  # noqa: F401
+from app.models.plan_validation import PlanValidationFinding, PlanValidationRun  # noqa: F401
 from app.models.project import Project, ProjectMember  # noqa: F401
 from app.models.review import Approval, Review, Waiver  # noqa: F401
 from app.models.source import Source, SourceChunk  # noqa: F401
@@ -31,6 +32,8 @@ __all__ = [
     "ExportPackage",
     "GenerationJob",
     "PlanChangeLog",
+    "PlanValidationFinding",
+    "PlanValidationRun",
     "Project",
     "ProjectMember",
     "Review",

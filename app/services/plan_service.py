@@ -30,11 +30,14 @@ from app.domain.enums import (
     PlanStatus,
     ProjectState,
     Role,
+    ValidationSeverity,
+    ValidationStatus,
 )
 from app.domain.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from app.domain.rules import DependencyInput, NodeInput, PlanFinding
 from app.models.brief import Brief
 from app.models.plan import Dependency, DocumentNode, DocumentPlan, PlanChangeLog
+from app.models.plan_validation import PlanValidationFinding, PlanValidationRun
 from app.models.project import Project
 from app.models.source import Source
 from app.models.user import User
@@ -147,8 +150,8 @@ def validate_plan_rows(plan: DocumentPlan) -> tuple[list[PlanFinding], bool]:
     return findings, rules.plan_is_valid(findings)
 
 
-def validation_summary(plan: DocumentPlan) -> dict:
-    findings, valid = validate_plan_rows(plan)
+def _summary_dict(plan: DocumentPlan, findings: list[PlanFinding], valid: bool,
+                  run_id: uuid.UUID | None = None) -> dict:
     return {
         "plan_id": plan.id,
         "version": plan.version,
@@ -157,16 +160,93 @@ def validation_summary(plan: DocumentPlan) -> dict:
         "findings": [f.to_dict() for f in findings],
         "error_count": sum(1 for f in findings if f.status == "FAIL"),
         "warning_count": sum(1 for f in findings if f.level == "warning"),
+        "run_id": run_id,
     }
 
 
+def validation_summary(plan: DocumentPlan) -> dict:
+    """Live-computed summary (no persistence). Used by plan responses
+    and MCP ``get_plan`` where the caller only needs the current
+    state of the tree, not a stored run."""
+    findings, valid = validate_plan_rows(plan)
+    return _summary_dict(plan, findings, valid)
+
+
+def persist_validation_run(
+    db: Session, *, plan: DocumentPlan, actor: User,
+    findings: list[PlanFinding], valid: bool,
+) -> PlanValidationRun:
+    """Persist one validation execution (run + per-node findings) so
+    it can be read back without recomputation. A re-run creates a NEW
+    run; runs are never updated. Flushes but does not commit — the
+    caller owns the transaction (``run_validation`` / ``approve_plan``
+    commit; a failed approval still commits the run first, so the
+    evidence survives the refusal)."""
+    counts: dict[str, int] = {}
+    for f in findings:
+        counts[f.status] = counts.get(f.status, 0) + 1
+    run = PlanValidationRun(
+        project_id=plan.project_id, plan_id=plan.id, plan_version=plan.version,
+        ruleset_version=rules.PLAN_RULESET_VERSION,
+        status=ValidationStatus.PASS if valid else ValidationStatus.FAIL,
+        summary={**counts, "valid": valid,
+                 "error_count": sum(1 for f in findings if f.status == "FAIL"),
+                 "warning_count": sum(1 for f in findings if f.level == "warning")},
+        evidence={
+            "checks_run": sorted({f.rule_id for f in findings}),
+            "node_count": len(list(plan.nodes)),
+            "dependency_count": len(list(plan.dependencies)),
+        },
+        created_by_id=actor.id,
+    )
+    db.add(run)
+    db.flush()
+    for f in findings:
+        db.add(PlanValidationFinding(
+            run_id=run.id, project_id=plan.project_id, plan_id=plan.id,
+            plan_version=plan.version, target=f.target, rule_id=f.rule_id,
+            severity=ValidationSeverity(f.severity), status=ValidationStatus(f.status),
+            level=f.level, message=f.message, evidence={"detail": f.evidence or ""},
+            expected=f.expected, recommended_action=f.recommended_action,
+        ))
+    db.flush()
+    return run
+
+
 def run_validation(db: Session, *, plan: DocumentPlan, actor: User) -> dict:
-    summary = validation_summary(plan)
+    findings, valid = validate_plan_rows(plan)
+    run = persist_validation_run(db, plan=plan, actor=actor, findings=findings, valid=valid)
+    summary = _summary_dict(plan, findings, valid, run_id=run.id)
     _audit(db, event_type=AuditEventType.PLAN_VALIDATED, actor=actor, plan=plan,
            detail={"version": plan.version, "valid": summary["valid"],
-                   "error_count": summary["error_count"], "warning_count": summary["warning_count"]})
+                   "error_count": summary["error_count"], "warning_count": summary["warning_count"],
+                   "plan_validation_run_id": str(run.id)})
     db.commit()
     return summary
+
+
+def list_validation_runs(db: Session, *, plan: DocumentPlan, limit: int = 20) -> list[PlanValidationRun]:
+    """Stored validation runs for this plan, newest first."""
+    return list(
+        db.execute(
+            select(PlanValidationRun)
+            .where(PlanValidationRun.plan_id == plan.id)
+            .order_by(PlanValidationRun.created_at.desc(), PlanValidationRun.id.desc())
+            .limit(max(1, min(limit, 100)))
+        ).scalars().all()
+    )
+
+
+def get_validation_run(db: Session, *, plan: DocumentPlan, run_id: uuid.UUID) -> PlanValidationRun:
+    run = db.get(PlanValidationRun, run_id)
+    if run is None or run.plan_id != plan.id:
+        raise NotFoundError(f"plan validation run '{run_id}' not found for this plan")
+    return run
+
+
+def latest_validation_run(db: Session, *, plan: DocumentPlan) -> PlanValidationRun | None:
+    runs = list_validation_runs(db, plan=plan, limit=1)
+    return runs[0] if runs else None
 
 
 # ---------------------------------------------------------------------------
@@ -480,12 +560,18 @@ def approve_plan(db: Session, *, plan: DocumentPlan, actor: User, role: Role) ->
     _require_approver(role)
     if plan.status != PlanStatus.DRAFT:
         raise ConflictError(f"only a DRAFT plan can be approved; plan v{plan.version} is {plan.status.value}")
+    # The validation that justifies (or refuses) this approval is
+    # persisted as a run first — and committed immediately — so the
+    # evidence survives even when the approval itself is refused.
     findings, valid = validate_plan_rows(plan)
+    run = persist_validation_run(db, plan=plan, actor=actor, findings=findings, valid=valid)
+    db.commit()
     if not valid:
         errors = [f for f in findings if f.status == "FAIL"]
         raise ValidationError(
             "plan cannot be approved: validation failed with "
             f"{len(errors)} error(s) — " + "; ".join(f"{e.rule_id} ({e.target}): {e.message}" for e in errors[:5])
+            + f" (stored validation run {run.id})"
         )
     plan.status = PlanStatus.APPROVED
     plan.approved_by_id = actor.id
@@ -499,9 +585,11 @@ def approve_plan(db: Session, *, plan: DocumentPlan, actor: User, role: Role) ->
     if project is not None and project.state != ProjectState.ARCHIVED:
         project.state = ProjectState.PLAN_APPROVED
     _log_change(db, plan=plan, actor=actor, action="plan.approved",
-                detail={"version": plan.version, "approved_by": str(actor.id)})
+                detail={"version": plan.version, "approved_by": str(actor.id),
+                        "plan_validation_run_id": str(run.id)})
     _audit(db, event_type=AuditEventType.PLAN_APPROVED, actor=actor, plan=plan,
-           detail={"version": plan.version, "approved_by": str(actor.id)})
+           detail={"version": plan.version, "approved_by": str(actor.id),
+                   "plan_validation_run_id": str(run.id)})
     db.commit()
     db.refresh(plan)
     return plan

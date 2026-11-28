@@ -39,7 +39,9 @@ from app.schemas.plan import (
     PlanResponse,
     PlanSummary,
     PlanUpdate,
+    PlanValidationFindingResponse,
     PlanValidationResponse,
+    PlanValidationRunResponse,
     ProposePlanRequest,
 )
 from app.services import plan_service
@@ -228,9 +230,55 @@ def validate_plan(
     access: PlanAccess = Depends(require_plan_read),
 ):
     """Run the deterministic plan validation and return structured
-    findings (spec 6). Any member may run it; it never mutates the plan."""
+    findings (spec 6). Any member may run it; it never mutates the plan.
+    The result is persisted as a new validation run (history is never
+    overwritten) and its ID is returned as ``run_id``."""
     summary = plan_service.run_validation(db, plan=access.plan, actor=access.user)
     return PlanValidationResponse(**summary)
+
+
+def _run_response(run, *, include_findings: bool = False) -> PlanValidationRunResponse:
+    resp = PlanValidationRunResponse.model_validate(run)
+    resp.finding_count = len(run.findings)
+    # model_validate eagerly fills ``findings`` from the relationship;
+    # the list endpoint returns counts only, the detail endpoint the
+    # full per-node findings.
+    resp.findings = (
+        [PlanValidationFindingResponse.model_validate(f) for f in run.findings]
+        if include_findings
+        else None
+    )
+    return resp
+
+
+@router.get("/document-plans/{plan_id}/validations", response_model=list[PlanValidationRunResponse])
+def list_plan_validations(
+    limit: int = 20,
+    db: Session = Depends(get_db),
+    access: PlanAccess = Depends(require_plan_read),
+):
+    """Stored validation runs for this plan, newest first (Item B).
+    Read back without recomputing — the runs survive plan edits and
+    process restarts. Each run carries its plan version, status and
+    finding counts; use the detail endpoint for the per-node findings."""
+    return [
+        _run_response(run)
+        for run in plan_service.list_validation_runs(db, plan=access.plan, limit=limit)
+    ]
+
+
+@router.get(
+    "/document-plans/{plan_id}/validations/{run_id}",
+    response_model=PlanValidationRunResponse,
+)
+def get_plan_validation(
+    run_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    access: PlanAccess = Depends(require_plan_read),
+):
+    """One stored validation run with its full per-node findings."""
+    run = plan_service.get_validation_run(db, plan=access.plan, run_id=run_id)
+    return _run_response(run, include_findings=True)
 
 
 # --- Approval / revision / impact ---

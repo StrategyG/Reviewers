@@ -25,7 +25,9 @@ from app.schemas.export import ExportResponse
 from app.schemas.plan import (
     PlanResponse,
     PlanSummary,
+    PlanValidationFindingResponse,
     PlanValidationResponse,
+    PlanValidationRunResponse,
 )
 from app.schemas.project import MemberResponse, ProjectResponse
 from app.schemas.review import ApprovalResponse, ReviewResponse, WaiverResponse
@@ -150,6 +152,20 @@ def run_to_dict(run, findings: list | None = None) -> dict:
     payload = ValidationRunResponse.model_validate(run).model_dump(mode="json")
     if findings is not None:
         payload["findings"] = [finding_to_dict(f) for f in findings]
+    return payload
+
+
+def plan_validation_run_to_dict(run, *, include_findings: bool = False) -> dict:
+    """Stored plan-validation run (Item B). ``findings`` is embedded
+    only when requested — the list endpoint returns counts."""
+    payload = PlanValidationRunResponse.model_validate(run).model_dump(mode="json")
+    payload["finding_count"] = len(run.findings)
+    payload["findings"] = (
+        [PlanValidationFindingResponse.model_validate(f).model_dump(mode="json")
+         for f in run.findings]
+        if include_findings
+        else None
+    )
     return payload
 
 

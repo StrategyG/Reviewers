@@ -62,6 +62,7 @@ from app.mcp.serialize import (
     job_to_dict,
     member_to_dict,
     plan_to_dict,
+    plan_validation_run_to_dict,
     project_to_dict,
     review_to_dict,
     revision_to_dict,
@@ -487,6 +488,26 @@ def approve_plan(
         member = require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
         plan = plan_service.approve_plan(db, plan=plan, actor=user, role=member.role)
         return {"plan": plan_to_dict(plan, include_validation=True)}
+
+
+@mcp.tool()
+def list_plan_validations(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    limit: Annotated[int, Field(description="Maximum runs to return (1-100, default 10).")] = 10,
+) -> dict:
+    """List stored plan-validation runs for a plan, newest first (any
+    member). Each run was persisted by POST /validate or by an
+    approval attempt, so it can be read back without recomputing —
+    including after a restart. The newest run carries its full
+    per-node findings; older runs carry counts only."""
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        runs = plan_service.list_validation_runs(db, plan=plan, limit=limit)
+        return {"plan_id": str(plan.id), "validations": [
+            plan_validation_run_to_dict(run, include_findings=(i == 0))
+            for i, run in enumerate(runs)
+        ]}
 
 
 # ---------------------------------------------------------------------------
