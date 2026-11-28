@@ -2,21 +2,14 @@
 
 - Repository: StrategyG/Reviewers
 - Working branch: spec-v2-universal-document-mcp
-- Specification baseline: committed
-- Initial MCP MVP code: committed (project persistence, plan proposal, validation and draft storage/readback)
-- Automated tests: added; execution result NOT VERIFIED in this environment
-- CI workflow: added; run result NOT VERIFIED
-- Dynamic model-based planning: NOT IMPLEMENTED
-- Source/requirement registry: NOT IMPLEMENTED
-- Provider integration: NOT IMPLEMENTED
-- Revision/approval/release pipeline: NOT IMPLEMENTED
-- Authentication and multi-tenant security: NOT IMPLEMENTED
-- Production readiness: NOT VERIFIED
-
-## MVP implemented
-
-Python MCP server using the MCP SDK FastMCP entry point, SQLite persistence, starter plan proposal, plan validation (duplicate codes, missing codes, dangling dependency, cycle), and document draft write/read tools.
-
-## Verification gates
-
-Do not claim protocol interoperability, tests, CI, security or production readiness until evidence is available.
+- Specification baseline: initial documentation committed; complete V2 archive is not yet expanded into this repository.
+- MCP MVP implementation: 0.2 domain slice committed (project, source metadata, requirements, dynamic starter plan, host-assisted generation handoff, revision persistence, baseline validation and approval).
+- Local automated tests: PASS — 9 tests executed against the implementation source; see latest work report for command/evidence.
+- Python compilation: PASS for domain/server source syntax check.
+- MCP runtime interoperability: NOT VERIFIED.
+- Server-side model provider: NOT IMPLEMENTED.
+- Full semantic planner: NOT IMPLEMENTED.
+- Full blueprint-driven validation: NOT IMPLEMENTED.
+- Multi-tenant authentication/authorization: NOT IMPLEMENTED.
+- Release/ZIP export engine: NOT IMPLEMENTED.
+- Production readiness: NOT VERIFIED.
