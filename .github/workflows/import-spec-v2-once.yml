@@ -1,0 +1,78 @@
+name: Import Specification V2 source documents
+
+on:
+  push:
+    branches:
+      - spec-v2-universal-document-mcp
+    paths:
+      - ".import/udg_spec_part_*.b64"
+      - ".github/workflows/import-spec-v2-once.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  import-specification:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out working branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Reconstruct and validate source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          count="$(find .import -maxdepth 1 -type f -name 'udg_spec_part_*.b64' | wc -l)"
+          test "$count" -eq 8
+
+          mkdir -p docs/specification_v2
+          cat .import/udg_spec_part_*.b64 | tr -d '\n' | base64 --decode | tar -xz -C docs/specification_v2 --strip-components=1
+
+          python - <<'PY'
+          from pathlib import Path
+          import json
+
+          root = Path("docs/specification_v2")
+          files = sorted(p for p in root.rglob("*") if p.is_file())
+          markdown = [p for p in files if p.suffix.lower() == ".md"]
+          json_files = [p for p in files if p.suffix.lower() == ".json"]
+          if len(files) != 41:
+              raise SystemExit(f"Expected 41 source files; found {len(files)}")
+          if len(markdown) != 34:
+              raise SystemExit(f"Expected 34 Markdown files; found {len(markdown)}")
+          if len(json_files) != 7:
+              raise SystemExit(f"Expected 7 JSON files; found {len(json_files)}")
+          for path in json_files:
+              json.loads(path.read_text(encoding="utf-8"))
+          total_bytes = sum(path.stat().st_size for path in files)
+          if total_bytes != 139944:
+              raise SystemExit(f"Expected 139944 source bytes; found {total_bytes}")
+          print(f"Validated {len(files)} files: {len(markdown)} Markdown, {len(json_files)} JSON, {total_bytes} bytes.")
+          PY
+
+          cat > docs/specification_v2/INTEGRATION_MANIFEST.md <<'EOF'
+          # V2 Specification Source Import
+
+          - Source archive: `UNIVERSAL_DOCUMENT_GENERATION_MCP_SPEC_V2.zip`
+          - Source archive SHA-256: `5ae04de8bdbe1b5356641a503ecbd12ceaa0f4edec01476df6ba2fe2fed60271`
+          - Imported source: 41 files (34 Markdown, 7 JSON), 139,944 bytes before this manifest.
+          - Validation: all 7 JSON files parse successfully; file count and byte count are checked by the import workflow.
+          - Integrity note: source files are imported as a reference copy. This does not assert that every specification requirement is implemented by the current MCP server.
+          EOF
+
+      - name: Remove temporary import payload and one-time workflow
+        run: |
+          rm -rf .import
+          rm -f .github/workflows/import-spec-v2-once.yml
+
+      - name: Commit extracted specification
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Import complete V2 universal document MCP specification"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
