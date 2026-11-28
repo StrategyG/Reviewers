@@ -1,0 +1,57 @@
+# CI — Generative Document Engine (PR #1 review fix).
+#
+# Push + pull request: Python 3.12, PostgreSQL 16 service, install
+# requirements, run the full pytest suite. Tests read DATABASE_URL
+# from .env (see tests/conftest.py) and run against the separate
+# `gde_test` database, never `gde`.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gde
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --upgrade pip
+          .venv/bin/pip install -r requirements.txt
+      - name: Create test .env
+        run: |
+          cat > .env <<EOF
+          DATABASE_URL=postgresql+psycopg://postgres:postgres@localhost:5432/gde
+          APP_ENV=development
+          APP_SECRET_KEY=$(openssl rand -hex 32)
+          EOF
+      - name: Create gde_test database
+        run: |
+          .venv/bin/python -c "
+          from sqlalchemy import create_engine, text
+          e = create_engine('postgresql+psycopg://postgres:postgres@localhost:5432/postgres', isolation_level='AUTOCOMMIT')
+          with e.connect() as c:
+              c.execute(text('CREATE DATABASE gde_test'))
+          "
+      - name: Run tests
+        run: .venv/bin/python -m pytest tests -q
