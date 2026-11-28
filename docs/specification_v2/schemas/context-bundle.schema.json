@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/udg/schemas/context-bundle.schema.json",
+  "title": "Immutable Generation Context Bundle",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["context_bundle_id", "project_id", "target_document_code", "brief_revision_id", "plan_version_id", "source_segments", "upstream_revisions", "template_version_id", "schema_version_id", "exclusions", "created_at"],
+  "properties": {
+    "context_bundle_id": {"type": "string"},
+    "project_id": {"type": "string"},
+    "target_document_code": {"type": "string"},
+    "brief_revision_id": {"type": "string"},
+    "plan_version_id": {"type": "string"},
+    "requirement_ids": {"type": "array", "items": {"type": "string"}},
+    "source_segments": {"type": "array", "items": {"type": "object", "required": ["source_id", "authority", "locator"], "properties": {"source_id": {"type": "string"}, "authority": {"type": "string"}, "locator": {"type": "string"}, "segment_hash": {"type": ["string", "null"]}}, "additionalProperties": false}},
+    "canonical_fact_refs": {"type": "array", "items": {"type": "string"}},
+    "upstream_revisions": {"type": "array", "items": {"type": "string"}},
+    "template_version_id": {"type": ["string", "null"]},
+    "schema_version_id": {"type": ["string", "null"]},
+    "instructions_version": {"type": "string"},
+    "exclusions": {"type": "array", "items": {"type": "string"}},
+    "truncation_notes": {"type": "array", "items": {"type": "string"}},
+    "created_at": {"type": "string", "format": "date-time"},
+    "context_hash": {"type": ["string", "null"]}
+  }
+}

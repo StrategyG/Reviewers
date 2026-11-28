@@ -1,0 +1,32 @@
+# Status — MVP 0.5.1
+
+- Repository: StrategyG/Reviewers
+- Working branch: spec-v2-universal-document-mcp
+- Product: universal, domain-neutral, text-document generation MCP server.
+- Implemented: project persistence; text source registry; requirements; deterministic and host-assisted dynamic plan intake; MUST requirement coverage gate; plan validation and approval; source-selected immutable context bundles; host-assisted generation submission; immutable revisions; baseline format/blueprint validation; exact-revision approval; release candidate; ZIP export with source/dependency registers, manifest, per-file SHA-256 and archive SHA-256.
+- Release/export integration tests: added.
+- MCP SDK compatibility: dependency constrained to mcp>=1.0.0,<2.0.0 because this branch uses the FastMCP v1 API.
+- GitHub Actions now checks MCP server import before running tests; latest result must be read from Actions.
+- Server-side model provider gateway: NOT IMPLEMENTED.
+- Full semantic planning/validation: NOT IMPLEMENTED.
+- Authentication/role authorization and multi-tenant isolation: NOT IMPLEMENTED.
+- Remote HTTP transport and production hardening: NOT IMPLEMENTED.
+- MCP resources: overview, exact plan version, context bundle, and documents.
+- MCP prompts: brief analysis, context-bound drafting, and exact-revision review.
+- Production readiness: NOT VERIFIED.
+
+
+## V2 execution audit update (2026-11-28)
+- Added initial group-level evidence traceability audit: `docs/specification_v2/IMPLEMENTATION_TRACEABILITY_AUDIT.md`.
+- Added execution batch plan: `docs/EXECUTION_PLAN.md`.
+- Audit found a plan MCP resource defect: `get_document_plan` was referenced by the resource handler but not imported into the MCP server module. The import was corrected and a regression test added for reading the exact plan snapshot.
+- Regression CI run 46166435104 completed successfully: MCP import check and pytest suite passed. This is evidence for the plan-resource regression fix only, not for the full V2 system.
+- Full V2 implementation and production readiness remain **NOT VERIFIED**.
+
+
+## Continued execution — Batch 2
+- Added operational traceability matrix `docs/specification_v2/GRANULAR_TRACEABILITY_BATCH2.md` (26 grouped requirements; this is not yet one-to-one traceability for every detailed spec requirement).
+- Expanded `docs/EXECUTION_PLAN.md` with implementation batches covering security, lifecycle, validation, revision impact, providers, reliability and evaluation.
+- Added preliminary `docs/SECURITY_BASELINE.md` threat model and proposed role-permission matrix.
+- Security baseline is design-only. Authentication/RBAC, isolation, and other listed controls are not asserted as implemented.
+- Production readiness remains **NOT VERIFIED**.

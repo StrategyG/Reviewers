@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/udg/schemas/validation-finding.schema.json",
+  "title": "Validation Finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["finding_id", "rule_id", "layer", "severity", "status", "target_id", "expected_condition", "observed_condition", "explanation"],
+  "properties": {
+    "finding_id": {"type": "string"},
+    "rule_id": {"type": "string"},
+    "ruleset_version": {"type": "string"},
+    "layer": {"enum": ["FILE", "SCHEMA", "STRUCTURE", "REQUIREMENT", "REFERENCE", "CANONICAL", "SEMANTIC", "RELEASE"]},
+    "severity": {"enum": ["CRITICAL", "MAJOR", "MODERATE", "MINOR", "INFO"]},
+    "status": {"enum": ["PASS", "FAIL", "BLOCKED", "NOT_VERIFIED"]},
+    "target_id": {"type": "string"},
+    "revision_id": {"type": ["string", "null"]},
+    "locator": {"type": ["string", "null"]},
+    "evidence": {"type": "array", "items": {"type": "string"}},
+    "expected_condition": {"type": "string"},
+    "observed_condition": {"type": "string"},
+    "explanation": {"type": "string"},
+    "recommended_action": {"type": ["string", "null"]},
+    "method": {"enum": ["DETERMINISTIC", "MODEL_ASSISTED_ADVISORY", "HUMAN_REVIEW"]}
+  }
+}
