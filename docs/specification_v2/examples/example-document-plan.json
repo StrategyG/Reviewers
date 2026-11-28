@@ -1,0 +1,75 @@
+{
+  "plan_title": "Example Project Document Plan",
+  "plan_version": "DRAFT",
+  "planning_basis": {
+    "brief_revision_id": "brv_example_001",
+    "project_language": "en",
+    "source_ids_used": ["src_example_primary"],
+    "assumptions": [],
+    "unknowns": ["Final publication format requires owner confirmation"]
+  },
+  "document_nodes": [
+    {
+      "node_id": "node_001",
+      "document_code": "PROJECT_OVERVIEW",
+      "path": "01_CORE_DOCUMENTS/PROJECT_OVERVIEW.md",
+      "title": "Project Overview",
+      "document_type": "overview",
+      "purpose": "Define the project's approved intent, scope, constraints and acceptance criteria.",
+      "intended_reader": "Project contributors",
+      "classification": "REQUIRED",
+      "format": "md",
+      "sections": [
+        {"section_code": "PURPOSE", "heading": "Purpose", "purpose": "State the approved objective.", "required": true, "content_type": "PROSE"},
+        {"section_code": "SCOPE", "heading": "Scope", "purpose": "Define in-scope and out-of-scope work.", "required": true, "content_type": "MIXED"},
+        {"section_code": "ACCEPTANCE", "heading": "Acceptance Criteria", "purpose": "List testable project completion conditions.", "required": true, "content_type": "LIST"}
+      ],
+      "source_requirements": ["src_example_primary"],
+      "dependencies": [],
+      "approval_required": true,
+      "acceptance_criteria": ["All approved objectives and constraints are represented.", "No unsupported factual claims are presented as confirmed."]
+    },
+    {
+      "node_id": "node_002",
+      "document_code": "REQUIREMENTS_REGISTER",
+      "path": "03_STRUCTURED_DATA/REQUIREMENTS.csv",
+      "title": "Requirements Register",
+      "document_type": "requirements_register",
+      "purpose": "Provide atomic, traceable, verifiable project requirements.",
+      "intended_reader": "Project owner and reviewers",
+      "classification": "REQUIRED",
+      "format": "csv",
+      "sections": [],
+      "source_requirements": ["src_example_primary"],
+      "dependencies": [{"target_document_code": "PROJECT_OVERVIEW", "dependency_type": "DERIVED_FROM", "mandatory": true, "reason": "Requirements must map to approved project scope.", "version_policy": "PINNED_REVISION"}],
+      "approval_required": true,
+      "acceptance_criteria": ["Every mandatory requirement has an ID, origin, priority and verification method.", "Every requirement has a source locator or explicit inferred origin."]
+    },
+    {
+      "node_id": "node_003",
+      "document_code": "IMPLEMENTATION_SPEC",
+      "path": "02_SUPPORTING_DOCUMENTS/IMPLEMENTATION_SPEC.md",
+      "title": "Implementation Specification",
+      "document_type": "technical_specification",
+      "purpose": "Describe an actionable implementation design that satisfies the approved requirements.",
+      "intended_reader": "Implementers",
+      "classification": "REQUIRED",
+      "format": "md",
+      "sections": [
+        {"section_code": "DESIGN", "heading": "Design", "purpose": "Specify the design and its boundaries.", "required": true, "content_type": "MIXED"},
+        {"section_code": "INTERFACES", "heading": "Interfaces", "purpose": "Define inputs, outputs and contracts.", "required": true, "content_type": "MIXED"},
+        {"section_code": "TESTS", "heading": "Acceptance Tests", "purpose": "Make implementation success verifiable.", "required": true, "content_type": "LIST"}
+      ],
+      "source_requirements": [],
+      "dependencies": [
+        {"target_document_code": "PROJECT_OVERVIEW", "dependency_type": "REQUIRES", "mandatory": true, "reason": "Design must respect approved scope.", "version_policy": "PINNED_REVISION"},
+        {"target_document_code": "REQUIREMENTS_REGISTER", "dependency_type": "REQUIRES", "mandatory": true, "reason": "Design must cover requirements.", "version_policy": "PINNED_REVISION"}
+      ],
+      "approval_required": true,
+      "acceptance_criteria": ["Every MUST requirement maps to a design section and test.", "All assumptions and unresolved design decisions are identified."]
+    }
+  ],
+  "generation_order": ["PROJECT_OVERVIEW", "REQUIREMENTS_REGISTER", "IMPLEMENTATION_SPEC"],
+  "exclusions": ["No downstream execution or media generation is included."],
+  "approval_state": "DRAFT"
+}

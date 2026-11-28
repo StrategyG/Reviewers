@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/udg/schemas/generation-request.schema.json",
+  "title": "Document Generation Request",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["project_id", "plan_version_id", "document_code", "mode", "output_format", "idempotency_key"],
+  "properties": {
+    "project_id": {"type": "string", "minLength": 1},
+    "plan_version_id": {"type": "string", "minLength": 1},
+    "document_code": {"type": "string", "minLength": 1},
+    "base_revision_id": {"type": ["string", "null"]},
+    "mode": {"enum": ["SERVER_MODEL", "HOST_ASSISTED", "DETERMINISTIC_ONLY"]},
+    "generation_operation": {"enum": ["CREATE", "REVISE", "EXPAND", "SUMMARIZE", "TRANSFORM", "REGENERATE_SECTION"]},
+    "target_section_codes": {"type": "array", "items": {"type": "string"}},
+    "output_format": {"enum": ["md", "txt", "json", "csv"]},
+    "provider_profile_id": {"type": ["string", "null"]},
+    "instructions": {"type": "string"},
+    "idempotency_key": {"type": "string", "minLength": 8},
+    "expected_current_revision": {"type": ["string", "null"]}
+  }
+}

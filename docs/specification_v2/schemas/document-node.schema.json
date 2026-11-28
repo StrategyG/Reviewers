@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/udg/schemas/document-node.schema.json",
+  "title": "Universal Document Plan Node",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["node_id", "document_code", "path", "title", "document_type", "purpose", "intended_reader", "classification", "format", "sections", "source_requirements", "dependencies", "approval_required", "acceptance_criteria"],
+  "properties": {
+    "node_id": {"type": "string", "minLength": 1},
+    "document_code": {"type": "string", "minLength": 1},
+    "path": {"type": "string", "minLength": 1},
+    "title": {"type": "string", "minLength": 1},
+    "document_type": {"type": "string", "minLength": 1},
+    "purpose": {"type": "string", "minLength": 10},
+    "intended_reader": {"type": "string", "minLength": 1},
+    "classification": {"enum": ["REQUIRED", "OPTIONAL", "CONDITIONAL", "INFERRED_OPTIONAL"]},
+    "format": {"enum": ["md", "txt", "json", "csv"]},
+    "sections": {"type": "array", "items": {"$ref": "#/$defs/section"}},
+    "source_requirements": {"type": "array", "items": {"type": "string"}},
+    "dependencies": {"type": "array", "items": {"$ref": "#/$defs/dependency"}},
+    "approval_required": {"type": "boolean"},
+    "acceptance_criteria": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+    "template_version_id": {"type": ["string", "null"]},
+    "schema_version_id": {"type": ["string", "null"]}
+  },
+  "$defs": {
+    "section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["section_code", "heading", "purpose", "required", "content_type"],
+      "properties": {
+        "section_code": {"type": "string", "minLength": 1},
+        "heading": {"type": "string", "minLength": 1},
+        "purpose": {"type": "string", "minLength": 1},
+        "required": {"type": "boolean"},
+        "content_type": {"enum": ["PROSE", "TABLE", "LIST", "CODE", "JSON_BLOCK", "MIXED"]},
+        "source_policy": {"type": "string"},
+        "acceptance_checks": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_document_code", "dependency_type", "mandatory", "reason", "version_policy"],
+      "properties": {
+        "target_document_code": {"type": "string"},
+        "dependency_type": {"enum": ["REQUIRES", "REFERENCES", "DERIVED_FROM", "VALIDATES", "OPTIONAL_CONTEXT"]},
+        "mandatory": {"type": "boolean"},
+        "reason": {"type": "string"},
+        "version_policy": {"enum": ["PINNED_REVISION", "APPROVED_CURRENT"]}
+      }
+    }
+  }
+}

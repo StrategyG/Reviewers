@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/udg/schemas/document-plan.schema.json",
+  "title": "Universal Document Plan Version",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["plan_id", "project_id", "version", "status", "brief_revision_id", "document_nodes", "generation_order", "requirement_coverage"],
+  "properties": {
+    "plan_id": {"type": "string"},
+    "project_id": {"type": "string"},
+    "version": {"type": "string"},
+    "status": {"enum": ["DRAFT", "IN_REVIEW", "APPROVED", "SUPERSEDED", "BLOCKED"]},
+    "brief_revision_id": {"type": "string"},
+    "document_nodes": {"type": "array", "items": {"$ref": "document-node.schema.json"}},
+    "generation_order": {"type": "array", "items": {"type": "string"}},
+    "requirement_coverage": {"type": "array", "items": {"type": "object", "required": ["requirement_id", "document_codes", "verification_method"], "properties": {"requirement_id": {"type": "string"}, "document_codes": {"type": "array", "items": {"type": "string"}}, "verification_method": {"type": "string"}, "status": {"enum": ["MAPPED", "UNMAPPED", "NOT_VERIFIED"]}}, "additionalProperties": false}},
+    "assumptions": {"type": "array", "items": {"type": "string"}},
+    "unknowns": {"type": "array", "items": {"type": "string"}},
+    "exclusions": {"type": "array", "items": {"type": "string"}}
+  }
+}
