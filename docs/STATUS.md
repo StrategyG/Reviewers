@@ -20,5 +20,5 @@
 - Added initial group-level evidence traceability audit: `docs/specification_v2/IMPLEMENTATION_TRACEABILITY_AUDIT.md`.
 - Added execution batch plan: `docs/EXECUTION_PLAN.md`.
 - Audit found a plan MCP resource defect: `get_document_plan` was referenced by the resource handler but not imported into the MCP server module. The import was corrected and a regression test added for reading the exact plan snapshot.
-- CI result for the latest regression test commit is pending at time of status update. Do not mark this fix PASS until the run completes successfully.
+- Regression CI run 46166435104 completed successfully: MCP import check and pytest suite passed. This is evidence for the plan-resource regression fix only, not for the full V2 system.
 - Full V2 implementation and production readiness remain **NOT VERIFIED**.
