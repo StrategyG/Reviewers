@@ -1,31 +1,37 @@
-# Implementation Roadmap
+# Implementation Roadmap — Evidence Status
 
 ## Phase 0 — Audit and architecture baseline
-Audit repository, specs, requirements, risks, data boundaries and traceability. Gate G0: source audit and architecture decisions reviewed.
+**Status: PARTIAL.** Repository and prior branch files inspected. Architecture and scope documented. Full requirement-to-code traceability and risk register remain to be completed.
 
 ## Phase 1 — MCP/domain foundation
-Implement project/workspace, authorization, persistent IDs, brief revisions, MCP transport and protocol tests. Gate G1: compatible client can connect and project state persists across reconnect; unauthorized access denied.
+**Status: PARTIAL.** FastMCP stdio adapter, project CRUD, SQLite persistence and explicit project IDs implemented. MCP runtime/client interoperability, authentication, workspace roles and reconnect acceptance remain NOT VERIFIED/not implemented.
 
 ## Phase 2 — Sources and requirements
-Source registry, extraction, authority/provenance, requirement normalization, ambiguity/assumption tracking and traceability. Gate G2: inputs and requirement origins are traceable.
+**Status: PARTIAL.** Text source registry with authority labels, locator and SHA-256; requirement registration with origin/priority; inferred requirements remain PROPOSED. Binary extraction, full requirement traceability and human resolution workflow remain outstanding.
 
 ## Phase 3 — Dynamic document architecture
-Document metamodel, dynamic plan, dependency graph, cycle/coverage checks, plan versions and approval. Gate G3: schema-valid approved plan without dangling mandatory dependencies or cycles.
+**Status: PARTIAL.** Requirement-sensitive starter document plan; duplicate code/path, unsafe path, dangling dependency and cycle checks; plan approval state. A model-backed semantic planner, editable plan nodes, complete document metamodel and full requirement coverage are not implemented.
 
 ## Phase 4 — Generation engine
-Templates/schemas, context assembly, provider gateway, all three modes, durable runs, checkpoint/retry and draft revisions. Gate G4: interdependent documents generated with provenance; missing provider configuration fails explicitly.
+**Status: PARTIAL.** Host-assisted task preparation, explicit source selection, immutable context bundles with hashes, and draft submission as immutable revisions. SERVER_MODEL provider gateway, deterministic renderer mode, asynchronous durable jobs and batch generation are not implemented.
 
 ## Phase 5 — Validation and revision
-Deterministic checks, cross-document validation, advisory semantic review, diffs, targeted revisions, impact analysis and approval. Gate G5: seeded defects detected and targeted revisions preserve unaffected revisions.
+**Status: PARTIAL.** Baseline checks for required Markdown headings, JSON parsing, CSV header/row widths, non-empty body and unresolved NEEDS_INPUT markers. Validation is bound to exact revisions; approval requires PASS. Cross-document semantic validation, citation entailment, change-impact analysis and complete revision-diff UI are outstanding.
 
 ## Phase 6 — Release/export
-Release freeze, renderers, index/registers, manifest, checksums, ZIP safety and export history. Gate G6: portable and integrity-verifiable package.
+**Status: NOT STARTED.** Release freeze, package renderer, requirement/source/dependency registers, manifest, hashes and ZIP verification remain outstanding.
 
 ## Phase 7 — Hardening
-Security, multi-client/transport compatibility, job recovery, observability, backup/restore, load and failure testing. Gate G7: critical production gates pass and limitations are recorded.
+**Status: NOT STARTED.** Authentication, tenant isolation, remote transport, multi-client compatibility, backup/restore, load/security testing and production operations remain outstanding.
 
-## MVP
-Phases 0–6. Phase 7 is required before production deployment to untrusted or multi-user environments.
+## Current verification evidence
+- Local test command: PYTHONPATH=src pytest -q — 12 passed.
+- Syntax command: python -m py_compile src/reviewers/*.py — passed.
+- MCP runtime/client integration: NOT VERIFIED.
+- GitHub Actions result: check branch workflow after latest commit; do not infer from workflow file existence.
+
+## MVP target
+Complete Phases 0–6 with evidence. Production deployment additionally requires Phase 7.
 
 ## Priority rule
-Do not add dashboard, vector DB, agent frameworks or downstream adapters ahead of domain integrity, planning, immutable revisions, validation and export.
+Do not prioritize dashboards, vector databases, agent frameworks, or domain-specific templates before data integrity, dynamic planning, generation traceability, validation, immutable revisions and export correctness.
