@@ -1,2 +1,2 @@
-"""Universal Document Generation MCP MVP."""
-__version__ = "0.1.0"
+"""Universal Document Generation MCP server."""
+__version__ = "0.2.0"
