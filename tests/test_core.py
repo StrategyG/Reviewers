@@ -109,3 +109,13 @@ def test_starter_plan_maps_must_requirements():
     plan=plan_engine.propose_plan(p["project_id"])
     assert plan["approval_eligible"] is True
     assert plan_engine.approve_plan(p["project_id"],plan["plan_id"],"owner")["status"]=="APPROVED"
+
+
+def test_plan_resource_reads_exact_plan_snapshot():
+    from reviewers.server import document_plan_resource
+    p=core.create_project("Resource test","Read exact plan through MCP resource.")
+    plan=plan_engine.propose_plan(p["project_id"])
+    payload=json.loads(document_plan_resource(p["project_id"],plan["plan_id"]))
+    assert payload["project_id"]==p["project_id"]
+    assert payload["id"]==plan["plan_id"]
+    assert payload["plan"]["nodes"][0]["code"]=="PROJECT_OVERVIEW"
