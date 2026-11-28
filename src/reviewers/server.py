@@ -4,7 +4,7 @@ from mcp.server.fastmcp import FastMCP
 from .core import (create_project, list_projects, get_project, register_source, list_sources, add_requirement,
                    list_requirements, validate_plan, prepare_generation_task, get_context_bundle,
                    submit_generated_document, get_documents, validate_document, approve_document_revision)
-from .plan_engine import propose_plan, submit_document_plan, approve_plan
+from .plan_engine import propose_plan, submit_document_plan, approve_plan, get_document_plan
 from .release_engine import create_release_candidate, export_release
 
 mcp = FastMCP("Universal Document Generation MCP")
