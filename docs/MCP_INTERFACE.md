@@ -31,3 +31,19 @@ Use the official Model Context Protocol specification and the chosen SDK. Valida
 - summarize_release
 
 All operations use explicit IDs; resources enforce authorization. Optional capabilities are negotiated, not assumed. The protocol reference is https://modelcontextprotocol.io/specification.
+
+
+## Implemented read-only resources
+- `udg://projects/{project_id}/overview`
+- `udg://projects/{project_id}/plans/{plan_id}`
+- `udg://projects/{project_id}/contexts/{context_bundle_id}`
+- `udg://projects/{project_id}/documents`
+
+Each resource reads persistent state using explicit IDs and returns a bounded JSON snapshot. Reads do not mutate project state.
+
+## Implemented reusable prompts
+- `analyze_project_brief_prompt`
+- `draft_document_from_context_prompt`
+- `review_document_revision_prompt`
+
+Prompts supply reusable task framing to a compatible MCP host. They do not bypass tool authorization, server-side validation, or approval gates.

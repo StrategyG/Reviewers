@@ -99,3 +99,17 @@ def approve_plan(project_id: str, plan_id: str, actor: str) -> dict:
             if item.get("priority")=="MUST" and not item.get("mapped"):
                 raise ValueError("plan does not map all MUST requirements")
     return core.approve_plan(project_id,plan_id,actor)
+
+
+def get_document_plan(project_id: str, plan_id: str) -> dict:
+    """Read one exact persisted plan version for an MCP resource."""
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT id, project_id, version, status, plan_json, created_at FROM plans WHERE id=? AND project_id=?",
+            (plan_id, project_id),
+        ).fetchone()
+    if not row:
+        raise ValueError("plan not found")
+    result = dict(row)
+    result["plan"] = json.loads(result.pop("plan_json"))
+    return result

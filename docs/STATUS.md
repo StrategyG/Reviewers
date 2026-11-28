@@ -11,4 +11,6 @@
 - Full semantic planning/validation: NOT IMPLEMENTED.
 - Authentication/role authorization and multi-tenant isolation: NOT IMPLEMENTED.
 - Remote HTTP transport and production hardening: NOT IMPLEMENTED.
+- MCP resources: overview, exact plan version, context bundle, and documents.
+- MCP prompts: brief analysis, context-bound drafting, and exact-revision review.
 - Production readiness: NOT VERIFIED.

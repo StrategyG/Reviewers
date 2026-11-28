@@ -21,6 +21,8 @@
 ## Phase 6 — Release/export
 **PARTIAL.** Release candidate freezes exact approved and validated mandatory revisions. ZIP export includes document index, package readme, source register, dependency register, manifest, file hashes and archive hash; ZIP integrity and safe-path checks are performed.
 
+## MCP protocol surface — PARTIAL. Read-only project resources and reusable analysis/drafting/review prompts are now registered with FastMCP. Resource authorization still depends on future identity/role enforcement.
+
 ## Phase 7 — Hardening
 **NOT STARTED.** Authentication, tenant isolation, remote HTTP transport, multi-client compatibility, backups, security/load testing and production operations remain outstanding.
 
