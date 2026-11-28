@@ -33,6 +33,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.domain.enums import (
     EXPORT_ROLES,
+    MEMBER_MANAGE_ROLES,
     READ_ROLES,
     REVIEW_SUBMIT_ROLES,
     WAIVER_CREATE_ROLES,
@@ -40,12 +41,18 @@ from app.domain.enums import (
     GenerationEngine,
     GenerationMode,
     ReviewDecision,
+    Role,
     SourceAuthority,
     WaiverScopeType,
 )
 from app.domain.errors import DomainError, NotFoundError
 from app.infra.db.session import SessionLocal
-from app.mcp.auth import McpConfigError, require_membership, resolve_mcp_user
+from app.mcp.auth import (
+    McpConfigError,
+    current_mcp_user_id,
+    require_membership,
+    resolve_mcp_user,
+)
 from app.mcp.serialize import (
     approval_to_dict,
     brief_to_dict,
@@ -53,6 +60,7 @@ from app.mcp.serialize import (
     export_to_dict,
     finding_to_dict,
     job_to_dict,
+    member_to_dict,
     plan_to_dict,
     project_to_dict,
     review_to_dict,
@@ -64,8 +72,9 @@ from app.mcp.serialize import (
 from app.models.document import Document, DocumentRevision
 from app.models.export import ExportPackage
 from app.models.plan import DocumentNode, DocumentPlan
-from app.models.project import Project
+from app.models.project import Project, ProjectMember
 from app.models.review import Review
+from app.models.user import User
 from app.models.validation import ValidationFinding, ValidationRun
 from app.schemas.brief import BriefContent
 from app.schemas.plan import ProposePlanRequest
@@ -98,7 +107,7 @@ def _session():
     """
     db = SessionLocal()
     try:
-        user = resolve_mcp_user(db)
+        user = _resolve_actor(db)
         yield db, user
         db.commit()
     except DomainError as exc:
@@ -115,6 +124,26 @@ def _session():
         raise
     finally:
         db.close()
+
+
+def _resolve_actor(db: Session):
+    """Resolve the user every tool in this call acts as.
+
+    Streamable-HTTP path: the auth middleware bound the request's JWT
+    user id to ``current_mcp_user_id`` — that user is the actor, and
+    ``require_membership`` enforces their roles exactly like the REST
+    API. Stdio path: the var is empty, so the configured single user
+    (``resolve_mcp_user``) applies, exactly as before.
+    """
+    http_user_id = current_mcp_user_id.get()
+    if http_user_id is not None:
+        user = db.get(User, http_user_id)
+        if user is None:
+            raise McpConfigError(
+                "MCP HTTP user no longer exists in the database"
+            )
+        return user
+    return resolve_mcp_user(db)
 
 
 def _uuid(value: str, name: str) -> uuid.UUID:
@@ -211,6 +240,75 @@ def create_project(
             db, owner=user, payload=ProjectCreate(name=name, description=description)
         )
         return {"project": project_to_dict(project)}
+
+
+@mcp.tool()
+def add_project_member(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    role: Annotated[str, Field(description="Role to grant: OWNER, ADMIN, EDITOR, REVIEWER, VIEWER, or EXPORTER.")],
+    user_email: Annotated[str | None, Field(description="Email of the user to add (case-insensitive). Exactly one of 'user_email' or 'user_id' is required.")] = None,
+    user_id: Annotated[str | None, Field(description="UUID of the user to add. Exactly one of 'user_email' or 'user_id' is required.")] = None,
+) -> dict:
+    """Add a project member or change an existing member's role
+    (OWNER/ADMIN only). Same behaviour as POST/PATCH
+    /api/v1/projects/{id}/members: unknown target user is 404, adding
+    a member with the role they already have is 409, and demoting the
+    last OWNER is 409 (guard M2, in the service layer).
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
+        if (user_email is None) == (user_id is None):
+            raise ToolError(
+                "[validation_error] exactly one of 'user_email' or 'user_id' must be given"
+            )
+        role_enum = _enum(role, Role, "role")
+        target = None
+        if user_id is not None:
+            target = db.get(User, _uuid(user_id, "user_id"))
+        else:
+            target = db.execute(
+                select(User).where(User.email == user_email.strip().lower())
+            ).scalar_one_or_none()
+        if target is None:
+            raise NotFoundError("user not found")
+        member = project_service.add_member(
+            db, project=project, actor=user, target=target, role=role_enum
+        )
+        return {"member": member_to_dict(member, email=target.email)}
+
+
+@mcp.tool()
+def list_project_members(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """List a project's members with their roles and emails
+    (any project member may read)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        members = project_service.list_members(db, project_id=project.id)
+        out = []
+        for m in members:
+            member_user = db.get(User, m.user_id)
+            out.append(member_to_dict(
+                m, email=member_user.email if member_user else None))
+        return {"members": out}
+
+
+@mcp.tool()
+def remove_project_member(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    member_id: Annotated[str, Field(description="Membership UUID (the 'id' from list_project_members, not the user id).")],
+) -> dict:
+    """Remove a project member (OWNER/ADMIN only). Unknown membership
+    (or one from another project) is 404; removing the last OWNER is
+    409 (guard M2, in the service layer)."""
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
+        member = db.get(ProjectMember, _uuid(member_id, "member_id"))
+        if member is None or member.project_id != project.id:
+            raise NotFoundError("member not found")
+        project_service.remove_member(db, project=project, actor=user, member=member)
+        return {"removed_member_id": str(member.id)}
 
 
 # ---------------------------------------------------------------------------

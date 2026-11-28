@@ -72,6 +72,17 @@ MVP, and none is faked):
   revision. Adapters expose identity, capabilities, limits, usage,
   request ID, and normalized errors; transient errors are retried
   (bounded, max 3 attempts), deterministic/config errors are not.
+  The first real adapter is **Gemini** (`app/infra/providers/gemini.py`,
+  REST `generateContent`, default model `gemini-3.6-flash`):
+  `AI_PROVIDER=gemini`, `AI_MODEL`, `GEMINI_API_KEY` (preferred) or
+  `GOOGLE_API_KEY` — key sent only as the `x-goog-api-key` header,
+  never in a URL or log. `GEMINI_API_BASE_URL` overrides the endpoint
+  only for local stub smoke tests. Provider-backed semantic review
+  (`semantic_mode="provider"`) returns advisory layer-E findings
+  (`E-PROVIDER-*`, always `NOT_VERIFIED`). Live calls to real Gemini
+  are NOT yet verified (no key available); the adapter is tested
+  against a local stub + `httpx.MockTransport`. See
+  `IMPLEMENTATION_REPORT.md` (Roadmap addendum, 29 Nov 2026).
 
 | Group | Endpoints |
 |---|---|
@@ -362,8 +373,9 @@ roles, policy, or configuration (tested, §16 scenario 3).
 
 ```bash
 .venv/bin/python -m pytest tests/ -q
-# 117 passed (93 Fase 1–5 + MCP, + 24 PR #1 review-fix tests in
-# tests/test_pr1_review_fixes.py; spec §16 scenarios 1–23 all covered;
+# 164 passed (117 baseline Fase 1–5 + MCP + PR #1, + 47 roadmap tests:
+# Gemini provider adapter + provider semantic review, MCP streamable-HTTP
+# transport, MCP member tools; spec §16 scenarios 1–23 all covered;
 # the provider mock adapter lives ONLY in
 # tests/test_phase3_generation.py as MockProviderAdapterTestOnly).
 # Defect seeding in Fase 4/5 tests inserts crafted revisions through
@@ -374,10 +386,10 @@ roles, policy, or configuration (tested, §16 scenario 3).
 # service, pytest).
 ```
 
-## MCP server (stdio)
+## MCP server (stdio + streamable-HTTP)
 
 The full workflow is also exposed over the Model Context Protocol
-as a stdio server (official Python MCP SDK, FastMCP). 24 tools,
+as a stdio server (official Python MCP SDK, FastMCP). 27 tools,
 4 resource templates, 2 prompts — thin adapters over the same
 service layer, same roles, same invariants (DRAFT until human
 approval; approvals bind to exact revisions; `provider_not_configured`
@@ -389,9 +401,17 @@ GDE_MCP_USER_EMAIL=you@example.com .venv/bin/python -m app.mcp_server
 
 The server acts as one configured user (`GDE_MCP_USER_EMAIL`, must
 exist in the DB) and enforces that user's project roles on every
-call. See `docs/MCP.md` for the full tool/resource/prompt list,
-client config JSON (Claude Desktop), auth model, and limitations
-(HTTP/SSE + OAuth is a follow-up, not included).
+call. **Streamable-HTTP transport** is also available: the same
+server is mounted at `POST /mcp` on the FastAPI app, with
+**per-request auth** — each request carries its own Bearer JWT and
+is resolved against the same auth/roles as the REST API (no token →
+401; a non-member gets 404). The transport is stateless (POSTs are
+answered as plain JSON; `DELETE /mcp` → 405) with DNS-rebinding
+protection (allowlist `MCP_ALLOWED_HOSTS`, JSON list; default
+loopback + `testserver`). See `docs/MCP.md` for the full
+tool/resource/prompt list, client config JSON (Claude Desktop),
+auth model, and limitations (single-process, no Redis; live Gemini
+calls not yet verified).
 
 ## Frontend
 

@@ -405,12 +405,12 @@ tanpa provider AI (by design); audit append-only by convention.
 
 ### Langkah berikut
 
-1. Adapter provider AI nyata (membuka `engine="provider"` +
-   semantic review berbasis provider, juga untuk MCP).
-2. Transport streamable-HTTP + auth per-request (pakai
-   `build_server()` sebagai extension point).
-3. Tool manajemen anggota proyek via MCP (`add_member`) — saat ini
-   penambahan reviewer harus lewat REST API.
+1. Adapter provider AI nyata — **SELESAI 29 Nov 2026** (lihat addendum
+   Roadmap di bawah).
+2. Transport streamable-HTTP + auth per-request — **SELESAI 29 Nov 2026**
+   (lihat addendum Roadmap di bawah).
+3. Tool manajemen anggota proyek via MCP (`add_member`) — **SELESAI
+   29 Nov 2026** (lihat addendum Roadmap di bawah).
 4. Push branch `strategy/review` ke GitHub setelah user membuat
    repo + install App (di luar tugas ini).
 
@@ -471,4 +471,123 @@ Python 3.12, service PostgreSQL 16 (`postgres:16`, health check
 - Rate limit auth in-memory per proses (lihat m7); multi-proses butuh Redis.
 - `shellcheck` tidak tersedia di VM — skrip backup hanya dicek `bash -n` + backup live.
 - Pembuatan GLOBAL template/skema tetap nonaktif sampai ada role global-admin.
+- Pembuatan GLOBAL template/skema tetap nonaktif sampai ada role global-admin.
 - CI belum pernah berjalan di GitHub Actions (repo belum ada di GitHub) — workflow hanya divalidasi YAML-nya secara lokal.
+
+---
+
+## Addendum — Roadmap Items 1–3 — 29 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum
+> sebelumnya tidak diubah. Ketiga item "Langkah berikut" dikerjakan
+> berurutan di branch `strategy/review`, tanpa push ke GitHub.
+> Semua tes baru memakai provider palsu/stub HTTP atau client MCP
+> asli terhadap server lokal — **tidak ada panggilan API berbayar**.
+
+### Item 1 — Adapter provider AI nyata (Gemini) — DONE
+
+| Aspek | Detail |
+|---|---|
+| Adapter | `app/infra/providers/gemini.py` — `GeminiAdapter`, REST `POST {base_url}/v1beta/models/{model}:generateContent`, kunci hanya via header `x-goog-api-key` (tidak pernah di URL/log). Error mapping: timeout → `ProviderTimeoutError` (retry terbatas), 429/5xx → transient, 400/401/403 → non-transient. `usage` dari `usageMetadata`, `finish_reason`, `provider_request_id` dari `responseId`. Konstruktor menerima `client` opsional (stub tes) + `base_url` opsional. |
+| Registrasi | `app/infra/providers/registry.py` — resolusi lazy `gemini` saat `AI_PROVIDER=gemini`; `is_provider_configured()` mengenali gemini. |
+| Konfigurasi | `AI_PROVIDER=gemini`, `AI_MODEL` (default `gemini-3.6-flash` — GA 21 Jul 2026, konteks 1M / output 65K, diverifikasi dari dokumentasi resmi Google AI Studio), `GEMINI_API_KEY` (didahulukan) / `GOOGLE_API_KEY` (fallback), `GEMINI_API_BASE_URL` (default endpoint Google; override HANYA untuk stub smoke test lokal). Field baru di `app/core/config.py`; didokumentasikan di `.env.example`, README, dan addendum ini. Tanpa kunci: perilaku lama persis — `provider_not_configured`, tidak membuat revisi. |
+| Generation | `engine="provider"` sudah terhubung sebelumnya; kini menghasilkan revisi `PROVIDER_DRAFT` lewat adapter nyata (front matter + cek section tetap berlaku; konten gagal cek section ditolak 422 seperti template). |
+| Semantic review | `app/services/validation_service.py` — `_provider_semantic_review`: prompt JSON, `response_mime_type: application/json`; temuan valid → layer E `advisory=True`, status SELALU `NOT_VERIFIED`, rule `E-PROVIDER-*`; tak-terparse/error → raise `ProviderError` SEBELUM run disimpan. |
+| Tes baru | `tests/test_provider_gemini.py`, `tests/test_provider_semantic.py` (stub `httpx.MockTransport`; tanpa kunci asli). |
+| Verifikasi live | Server dev + **stub HTTP lokal** yang meniru `generateContent` (bedakan JSON findings vs Markdown dari `REQUIRED_SECTIONS`): alur brief → plan → approve → generate `engine="provider"` → revisi `PROVIDER_DRAFT` (201) → `run_validation` `semantic_mode="provider"` → 1 temuan `E-PROVIDER-*` advisory `NOT_VERIFIED` dengan `evidence.provider_name=gemini`. **11/11 cek smoke live PASS** (termasuk Item 2+3 di bawah). |
+| Keterbatasan | **Panggilan live ke Gemini ASLI = NOT_VERIFIED** (tidak ada kunci tersedia; tidak ada panggilan berbayar). Verifikasi live memakai stub lokal. Model default dari dokumentasi resmi, bukan dari respons API. |
+
+Dua perbaikan yang ditemukan smoke live (bukan dari review kode):
+
+- **`httpx` + `no_proxy`**: `httpx.Client()` polos crash dengan `InvalidURL`
+  (`no_proxy` VM ini berisi entri IPv6 dalam kurung, mis. `[::1]`, yang
+  parser proxy httpx salah baca sebagai host:port). Adapter kini memakai
+  `trust_env=False` — adapter hanya bicara ke satu endpoint tetap dan
+  tidak pernah butuh proxy env. Tanpa ini, adapter tidak bisa dipakai
+  sama sekali di VM ini. Tes unit tidak menangkapnya karena memakai
+  stub transport (yang melewati parsing proxy env).
+- **`GEMINI_API_BASE_URL`**: ditambahkan agar smoke live bisa
+  mengarahkan adapter ke stub lokal tanpa mengubah perilaku produksi.
+
+### Item 2 — Transport MCP streamable-HTTP + auth per-request — DONE
+
+| Aspek | Detail |
+|---|---|
+| Endpoint | `POST /mcp` (route eksak, tanpa trailing slash — lihat di bawah) pada aplikasi FastAPI; `GET /mcp` membuka stream SSE (tanpa pesan server-initiated); `DELETE /mcp` → 405 (stateless: tanpa `mcp-session-id`). |
+| Implementasi | `app/mcp/http.py` (baru) — `StreamableHTTPSessionManager` stateless + middleware ASGI murni: auth JWT per-request via ContextVar (direset di `finally`), resolve user lewat auth yang sudah ada, role ditegakkan seperti REST API. Manager dibangun sendiri (bukan `FastMCP.streamable_http_app()` — method itu tidak memberi tempat menyisipkan middleware auth); satu manager per event loop (registry keyed by loop; lazy-start bila tanpa lifespan, mis. `httpx.ASGITransport`). Mount + lifespan di `app/main.py`; `build_server()` tetap extension point; **server stdio tidak berubah perilaku**. |
+| Auth | Tanpa token → 401 `missing bearer token`; token invalid → 401; user kedua tidak bisa menyentuh proyek user pertama (404 — eksistensi tidak bocor), sama seperti REST API. |
+| Respons | `json_response=True` — POST dijawab satu objek JSON, bukan SSE (lihat di bawah). Client wajib kirim `Accept: application/json, text/event-stream` (SDK menolak `*/*` dengan 406). |
+| DNS-rebinding | Proteksi AKTIF; allowlist `settings.mcp_allowed_hosts`, env `MCP_ALLOWED_HOSTS` (JSON list). Default: `["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]`. |
+| Tes baru | `tests/test_mcp_http.py` — 10 tes (raw JSON-RPC + client MCP asli via `httpx.ASGITransport`): 401 tanpa/invalid token, list/get proyek sebagai JWT user, isolasi user kedua (404), member tools + role, DELETE 405, client asli initialize + call tool, **regresi Host-dengan-port (lihat di bawah)**. |
+| Verifikasi live | Client MCP asli (`streamablehttp_client`) ke server dev di `127.0.0.1:8123`: tanpa token → 401; initialize + `list_projects`/`get_project` sebagai user A jalan; user B list kosong + get proyek A → `not_found`; member tools via HTTP jalan (lihat Item 3). **Bagian dari 11/11 smoke live.** |
+| Keterbatasan | Single-process (manager per event loop, state in-memory); tanpa Redis; tanpa pesan server-initiated (karenanya JSON diizinkan); GET SSE tidak diuji lewat TestClient (stream tak berujung). |
+
+Dua perbaikan yang ditemukan smoke live / pengujian:
+
+- **Route `/mcp` tanpa redirect**: mount Starlette pada awalnya
+  menjawab `POST /mcp` dengan 307 ke `/mcp/` (redirect_slashes);
+  TestClient mengikuti redirect tapi body SSE rusak, client MCP asli
+  tidak mengikuti redirect. Diperbaiki dengan endpoint eksak
+  `McpExactPathEndpoint` + `app.add_route("/mcp", …)`.
+- **SSE → JSON**: `sse-starlette` menyimpan `asyncio.Event` global
+  yang terikat ke event loop pertama; di bawah TestClient (portal
+  loop baru tiap client) dan `asyncio.run`, respons SSE berikutnya
+  mati dengan `RuntimeError: Event is bound to a different event
+  loop` — flaky. Dijawab JSON (`json_response=True`, diizinkan
+  eksplisit oleh spek MCP; server ini tidak mengirim pesan
+  server-initiated). `tests/test_mcp_http.py` 9/9 stabil 3 run
+  berturut-turut setelah perubahan ini.
+- **421 Host-dengan-port**: proteksi DNS-rebinding SDK membandingkan
+  header Host **persis termasuk port**; allowlist awal hanya berisi
+  host tanpa port, sehingga client asli ke `127.0.0.1:8123` ditolak
+  421 Misdirected Request (TestClient lolos karena mengirim
+  `testserver` tanpa port). Default allowlist kini membawa entri
+  wildcard-port (`"127.0.0.1:*"`, `"localhost:*"`); tes regresi
+  `test_host_with_port_is_allowed` mengunci perilaku ini.
+
+### Item 3 — Tool MCP `add_member` — DONE
+
+| Aspek | Detail |
+|---|---|
+| Tools baru | `add_project_member`, `list_project_members`, `remove_project_member` (`app/mcp/server.py`; total tool 24 → **27**; `EXPECTED_TOOLS` di `tests/test_mcp_server.py` diperbarui). Serialisasi anggota di `app/mcp/serialize.py` (`member_to_dict`); konteks actor di `app/mcp/auth.py` (`current_mcp_user_id`, `mcp_user_context`). |
+| Service | Memakai `project_service` yang sama dengan REST API — termasuk pengecekan role (member management: OWNER/ADMIN) dan **guard last-OWNER (M2)**: demote/remove OWNER terakhir → 409. Semua aksi teraudit sebagai actor MCP. |
+| Tes baru | `tests/test_mcp_members.py` — tiap tool + kasus 409 demote/remove OWNER terakhir; plus `tests/test_mcp_http.py::test_member_tools_over_http_enforce_roles` (role ditegakkan via HTTP: VIEWER tidak bisa menambah anggota). |
+| Verifikasi live | Via client MCP asli atas HTTP (server dev): OWNER menambah B sebagai VIEWER → OK; B lalu bisa membaca proyek; B `add_project_member` → `forbidden`. **Bagian dari 11/11 smoke live.** |
+| Keterbatasan | Tidak ada — perilaku identik dengan REST API (role, guard, audit). |
+
+### Tes — hasil akhir
+
+- Baru: `tests/test_provider_gemini.py`, `tests/test_provider_semantic.py`,
+  `tests/test_mcp_http.py` (10 tes), `tests/test_mcp_members.py` —
+  **47 tes baru** (baseline 117 → **164**).
+- Full suite: **164/164 lolos** (245 detik; 2 warning yang sudah ada
+  sebelumnya: DeprecationWarning `anyio.abc.BlockingPortal` di
+  starlette/testclient + SAWarning siklus FK antar tabel di conftest).
+- Smoke live (server dev port 8123 + stub Gemini port 8124 + stdio
+  subprocess, semua dimatikan + data uji dihapus sesudahnya):
+  **11/11 PASS** — generate provider (201, `PROVIDER_DRAFT`), semantic
+  review provider (1 temuan advisory `NOT_VERIFIED`), MCP HTTP tanpa
+  token 401, client asli sebagai A (list/get), isolasi B (list kosong,
+  get → `not_found`), member tools via HTTP (add OK, B bisa baca,
+  B add → `forbidden`), stdio sebagai A (list proyek). Rincian skrip:
+  stub di `/tmp/smoke_stub.py`, runner di `/tmp/smoke_roadmap.py`
+  (tidak masuk repo — skrip sekali pakai, bukan bagian produk).
+- Invarian terverifikasi ulang oleh full suite: konten generate selalu
+  DRAFT sampai disetujui manusia; approval mengikat revisi eksak;
+  generator tidak pernah approve output sendiri; tanpa provider →
+  `provider_not_configured`; isolasi template (M3); guard last-OWNER
+  (M2); fail-fast secret production (M1).
+
+### Keterbatasan / follow-up
+
+- Panggilan live ke Gemini asli belum terverifikasi (butuh kunci +
+  persetujuan biaya) — adapter teruji lewat stub HTTP + MockTransport.
+- Transport MCP HTTP single-process; multi-proses / Redis belum ada.
+- `stdio_client` MCP hanya mewariskan allowlist env aman
+  (`get_default_environment()`): client stdio HARUS melewatkan
+  `GDE_MCP_USER_EMAIL` lewat `StdioServerParameters(env={...})`
+  — `env=None` membuat server gagal start (fail-fast) karena variabel
+  tidak sampai. Dicatat di sini karena sempat mengecoh smoke test;
+  pola `env` eksplisit sudah benar di contoh Claude Desktop
+  (`docs/MCP.md`).
+- Skrip smoke live tidak masuk repo (sekali pakai, di `/tmp`).

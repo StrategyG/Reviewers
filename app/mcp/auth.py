@@ -11,13 +11,16 @@ roles are enforced exactly like the REST API (``app/api/v1/deps.py``):
 Every MCP action is recorded in the audit log as this user because
 all tools call the same service layer with ``actor=<mcp user>``.
 
-HTTP/SSE + OAuth multi-user auth is an explicit follow-up, not part
-of this module — see ``docs/MCP.md``.
+The streamable-HTTP transport (``app/mcp/http.py``) does NOT use this
+single user: it authenticates every request with a REST JWT and binds
+that request's user via ``current_mcp_user_id`` above.
 """
 
 from __future__ import annotations
 
+import contextvars
 import uuid
+from contextlib import contextmanager
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -31,6 +34,37 @@ from app.models.user import User
 
 class McpConfigError(RuntimeError):
     """The MCP server is misconfigured (missing/unknown user)."""
+
+
+# ---------------------------------------------------------------------------
+# Per-request actor (streamable-HTTP transport)
+# ---------------------------------------------------------------------------
+# The stdio transport acts as ONE configured user (``GDE_MCP_USER_EMAIL``,
+# resolved by ``resolve_mcp_user`` below). The streamable-HTTP transport
+# instead authenticates EVERY request with a REST JWT
+# (``app/mcp/http.py``): the auth middleware resolves the token's user
+# and binds that user's id here for the duration of the request, so
+# every tool in the request runs as THAT user. The var is empty on the
+# stdio path, where ``resolve_mcp_user`` still applies.
+#
+# Only the user id is stored (never the ORM row): the tool's own
+# session loads the row, so no detached instance can leak across the
+# middleware/tool session boundary. The middleware resets the var in a
+# ``finally``; each request's server task gets a copy of the context at
+# spawn time, so one request's actor can never bleed into the next.
+current_mcp_user_id: contextvars.ContextVar[uuid.UUID | None] = (
+    contextvars.ContextVar("gde_mcp_user_id", default=None)
+)
+
+
+@contextmanager
+def mcp_user_context(user_id: uuid.UUID):
+    """Bind ``user_id`` as the MCP actor for the enclosed request."""
+    token = current_mcp_user_id.set(user_id)
+    try:
+        yield
+    finally:
+        current_mcp_user_id.reset(token)
 
 
 def get_mcp_user_email() -> str:

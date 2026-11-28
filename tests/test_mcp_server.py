@@ -40,6 +40,7 @@ PASSWORD = "Password123!"
 
 EXPECTED_TOOLS = {
     "list_projects", "get_project", "create_project",
+    "add_project_member", "list_project_members", "remove_project_member",
     "get_brief", "update_brief",
     "list_sources", "add_source",
     "propose_plan", "get_plan", "approve_plan",

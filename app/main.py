@@ -27,6 +27,7 @@ from app.api.v1 import (
 from app.core.config import settings, validate_production_secret
 from app.core.errors import register_error_handlers
 from app.infra.db.session import check_db_connection
+from app.mcp.http import McpExactPathEndpoint, mcp_http_app, mcp_http_lifespan
 
 
 @asynccontextmanager
@@ -37,7 +38,11 @@ async def lifespan(_app: FastAPI):
     # (or weakened) after import is still caught before serving.
     if settings.app_env.strip().lower() == "production":
         validate_production_secret(settings.jwt_key)
-    yield
+    # Own the MCP streamable-HTTP session manager for this lifespan
+    # (builds a fresh one per entry: run() may only be entered once
+    # per instance, and TestClient cycles lifespan on every `with`).
+    async with mcp_http_lifespan():
+        yield
 
 
 app = FastAPI(
@@ -63,6 +68,20 @@ app.include_router(validation.router, prefix="/api/v1")
 app.include_router(reviews.router, prefix="/api/v1")
 app.include_router(exports.router, prefix="/api/v1")
 app.include_router(ops.router, prefix="/api/v1")
+
+# MCP streamable-HTTP transport (same FastMCP server as the stdio
+# entrypoint, app/mcp/server.py). Per-request JWT auth is enforced
+# by the middleware inside app/mcp/http.py — no token, no MCP.
+app.mount("/mcp", mcp_http_app)
+# Bare "/mcp" (no trailing slash) never reaches the mount above —
+# Starlette answers 307 to "/mcp/" instead, which breaks clients
+# that do not follow redirects and corrupts SSE bodies for those
+# that do. This exact-path route sends bare "/mcp" straight to the
+# same ASGI app; "/mcp/" keeps working through the mount.
+app.add_route(
+    "/mcp", McpExactPathEndpoint,
+    methods=["GET", "POST", "DELETE"], include_in_schema=False,
+)
 
 
 @app.get("/health")

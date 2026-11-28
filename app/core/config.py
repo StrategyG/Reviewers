@@ -4,7 +4,7 @@ Reads settings from environment variables / .env (see .env.example).
 Secrets are never hard-coded and never logged.
 """
 
-from pydantic import Field, model_validator
+from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 DEFAULT_SECRET_KEY = "change-me-in-env"
@@ -42,6 +42,21 @@ class Settings(BaseSettings):
     # (engine='template') works without any provider.
     ai_provider: str | None = None
     ai_model: str | None = None
+    # Gemini API key (Item 1 roadmap: real Gemini provider adapter).
+    # Read from GEMINI_API_KEY first, falling back to GOOGLE_API_KEY
+    # (the same key Google AI Studio issues). Never logged, never sent
+    # as a URL query parameter — the adapter sends it only as the
+    # ``x-goog-api-key`` header. Unset means the gemini provider is
+    # not configured (generation/validation via provider fail with
+    # provider_not_configured, never with mock content).
+    gemini_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    )
+    # Base URL for the Gemini API. Default is the real Google endpoint;
+    # override ONLY to point the adapter at a local stub server for
+    # live smoke tests (GEMINI_API_BASE_URL). Never set in production.
+    gemini_api_base_url: str = "https://generativelanguage.googleapis.com"
     # Bounded retry for transient provider errors only (spec 7/14).
     generation_max_attempts: int = 3
 
@@ -58,6 +73,22 @@ class Settings(BaseSettings):
     # NOTE: the env var is GDE_MCP_USER_EMAIL (validation_alias) —
     # pydantic-settings would otherwise look for MCP_USER_EMAIL.
     mcp_user_email: str | None = Field(default=None, validation_alias="GDE_MCP_USER_EMAIL")
+
+    # --- MCP streamable-HTTP transport (app/mcp/http.py) ---
+    # Hosts the DNS-rebinding protection of the MCP streamable-HTTP
+    # transport accepts (Host header allowlist). The SDK compares the
+    # Host header EXACTLY (including port), so each loopback host is
+    # listed both bare and with a wildcard port ("host:*" matches any
+    # port on that host — without it a real client on 127.0.0.1:8123
+    # gets 421 Misdirected Request; found by the live smoke test,
+    # 29 Nov 2026). "testserver" is the host Starlette's TestClient
+    # sends; no production deployment answers as "testserver", so
+    # listing it does not weaken the protection for real hosts.
+    # Override with MCP_ALLOWED_HOSTS (JSON list) when serving under
+    # a public hostname.
+    mcp_allowed_hosts: list[str] = [
+        "localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver",
+    ]
 
     @property
     def jwt_key(self) -> str:

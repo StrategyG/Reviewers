@@ -27,7 +27,7 @@ from app.schemas.plan import (
     PlanSummary,
     PlanValidationResponse,
 )
-from app.schemas.project import ProjectResponse
+from app.schemas.project import MemberResponse, ProjectResponse
 from app.schemas.review import ApprovalResponse, ReviewResponse, WaiverResponse
 from app.schemas.source import SourceResponse
 from app.schemas.validation import ValidationFindingResponse, ValidationRunResponse
@@ -36,6 +36,23 @@ from app.services import plan_service
 
 def project_to_dict(project) -> dict:
     return ProjectResponse.model_validate(project).model_dump(mode="json")
+
+
+def member_to_dict(member, *, email: str | None = None) -> dict:
+    """Mirror ``_member_response`` in ``app/api/v1/projects.py``.
+
+    ``MemberResponse.email`` is not a column of ``ProjectMember``,
+    so it cannot come from ``model_validate`` — the caller supplies
+    the member user's email (or None when the user row is gone).
+    """
+    return MemberResponse(
+        id=member.id,
+        project_id=member.project_id,
+        user_id=member.user_id,
+        email=email,
+        role=member.role,
+        created_at=member.created_at,
+    ).model_dump(mode="json")
 
 
 def brief_to_dict(db: Session, brief) -> dict:

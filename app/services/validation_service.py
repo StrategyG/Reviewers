@@ -52,8 +52,8 @@ from app.domain.enums import (
     ValidationSeverity,
     ValidationStatus,
 )
-from app.domain.errors import ConflictError, NotFoundError, ProviderNotConfiguredError, ValidationError
-from app.infra.providers.registry import is_provider_configured
+from app.domain.errors import ConflictError, NotFoundError, ProviderError, ProviderNotConfiguredError, ValidationError
+from app.infra.providers.registry import is_provider_configured, resolve_adapter
 from app.models.document import Document, DocumentRevision
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
@@ -335,8 +335,20 @@ def run_validation(
              content=content, body=body, source_by_id=source_by_id)
 
     # --- Layer E: semantic advisory (heuristic, labelled) ------------------
+    # Provider-backed review (D22): a real provider call. On any
+    # provider failure or unparseable response this raises BEFORE the
+    # run is persisted (no run, no fake findings) — see
+    # _provider_semantic_review.
+    provider_info: dict | None = None
     if semantic_mode == "advisory":
         _layer_e(c, body=body, sections=sections)
+    else:  # semantic_mode == "provider" (configured check passed above)
+        adapter = resolve_adapter()
+        provider_info = {
+            "provider_name": adapter.provider_name,
+            "model_name": adapter.model_name,
+        }
+        _provider_semantic_review(c, adapter=adapter, document=document, content=content)
 
     # --- Persist ------------------------------------------------------------
     counts: dict[str, int] = {}
@@ -357,11 +369,14 @@ def run_validation(
         f"ruleset {SEMANTIC_ADVISORY_RULESET_VERSION}; they are not a "
         "language-model review and never produce a deterministic PASS.",
     ]
-    if semantic_mode == "provider":
+    if semantic_mode == "provider" and provider_info is not None:
         limitations.append(
-            "Provider-backed semantic review was requested; the provider "
-            "path records its model and limitations on the run when a "
-            "provider is configured."
+            "Semantic review (layer E) was performed by provider "
+            f"{provider_info['provider_name']}/{provider_info['model_name']}; "
+            "its findings are advisory only (ruleset "
+            f"{SEMANTIC_ADVISORY_RULESET_VERSION}), always NOT_VERIFIED, "
+            "and never a deterministic PASS. The provider's judgement was "
+            "not independently verified."
         )
     else:
         limitations.append("No AI provider is configured; no model-assisted review was performed.")
@@ -375,6 +390,8 @@ def run_validation(
             "layers": ["A", "B", "C", "D", "E"],
             "target_format": fmt,
             "blocking_fail": has_blocking_fail,
+            **({"provider_name": provider_info["provider_name"],
+                "model_name": provider_info["model_name"]} if provider_info else {}),
         },
         limitations=limitations,
         created_by_id=actor.id,
@@ -929,6 +946,165 @@ def _layer_e(c, *, body, sections):
               expected="Actionable detail names the who, what, and when.",
               explanation="Vague wording leaves the reader guessing what to do.",
               action="Replace vague phrases with concrete detail where it matters.")
+
+
+# ---------------------------------------------------------------------------
+# Provider-backed semantic review (layer E, semantic_mode="provider")
+# ---------------------------------------------------------------------------
+
+# Bound on the excerpt sent to the provider, so a very long document
+# cannot blow up the review call's token budget.
+_PROVIDER_REVIEW_MAX_CHARS = 30_000
+# Cap on findings accepted from one provider response.
+_PROVIDER_FINDING_LIMIT = 50
+_PROVIDER_SEVERITIES = {
+    "CRITICAL": ValidationSeverity.CRITICAL,
+    "MAJOR": ValidationSeverity.MAJOR,
+    "MODERATE": ValidationSeverity.MODERATE,
+    "MINOR": ValidationSeverity.MINOR,
+    "INFO": ValidationSeverity.INFO,
+}
+
+
+def _provider_semantic_prompt(*, document, content: str) -> str:
+    """Structured prompt asking the provider for a JSON finding list.
+    The model is told to comment only on the given text and to return
+    an empty list rather than invent findings."""
+    excerpt = content or ""
+    truncated = len(excerpt) > _PROVIDER_REVIEW_MAX_CHARS
+    if truncated:
+        excerpt = excerpt[:_PROVIDER_REVIEW_MAX_CHARS]
+    return (
+        "You are reviewing a document draft for a human editor. Check "
+        "clarity, completeness, internal consistency, and correctness of "
+        "what is written. Do NOT invent facts about the document's "
+        "subject; only comment on the text you were given. Flag concrete "
+        "problems (unclear sentences, information the document promises "
+        "but never gives, contradictions between sections, unsupported "
+        "claims, undefined terms).\n\n"
+        "Return ONLY a JSON object, no other text, with this exact shape:\n"
+        '{"findings": [{"rule_id": "E-PROVIDER-<short-name>", '
+        '"severity": "MINOR|MODERATE|MAJOR|CRITICAL|INFO", '
+        '"message": "<one-sentence problem description>", '
+        '"section": "<section title, if any>", '
+        '"evidence": "<short quote from the document, if any>"}]}\n'
+        'Use rule_id values starting with "E-PROVIDER-". Return an empty '
+        "findings list when nothing concrete is wrong; never invent findings.\n\n"
+        f"Document: {document.title} ({document.document_id})\n"
+        + ("(Excerpt truncated to 30000 characters for review.)\n" if truncated else "")
+        + "---\n" + excerpt + "\n---\n"
+    )
+
+
+def _extract_json(text: str):
+    """Parse provider text as JSON: raw JSON, a fenced ```json block,
+    or the outermost {...} / [...] span embedded in prose. Returns the
+    parsed value, or None when nothing parses."""
+    candidate = (text or "").strip()
+    if candidate.startswith("```"):
+        lines = candidate.splitlines()
+        if lines and lines[0].lstrip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        candidate = "\n".join(lines).strip()
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        pass
+    for open_ch, close_ch in (("{", "}"), ("[", "]")):
+        start = candidate.find(open_ch)
+        end = candidate.rfind(close_ch)
+        if start != -1 and end > start:
+            try:
+                return json.loads(candidate[start:end + 1])
+            except json.JSONDecodeError:
+                continue
+    return None
+
+
+def _provider_semantic_review(c, *, adapter, document, content: str) -> None:
+    """Call the provider for a semantic review and add its VALID
+    findings to the collector as layer-E advisory findings (always
+    NOT_VERIFIED, ruleset ``semantic-advisory-1.0`` — never a
+    deterministic PASS).
+
+    Raises ``ProviderError`` when the provider call fails, the
+    response cannot be parsed as the requested JSON, or none of the
+    returned findings is usable. The caller must not persist a run in
+    that case, and no fake findings are ever created.
+    """
+    try:
+        response = adapter.generate(
+            _provider_semantic_prompt(document=document, content=content),
+            parameters={"response_mime_type": "application/json"},
+        )
+    except ProviderError:
+        raise
+    except Exception as exc:  # defensive: adapters must raise ProviderError
+        raise ProviderError(
+            f"provider semantic review failed: {exc}", transient=False
+        ) from exc
+    parsed = _extract_json(response.content)
+    if parsed is None:
+        raise ProviderError(
+            "provider semantic review returned a response that could not be "
+            "parsed as JSON; no advisory findings were recorded",
+            transient=False,
+        )
+    raw_findings = parsed.get("findings") if isinstance(parsed, dict) else parsed
+    if not isinstance(raw_findings, list):
+        raise ProviderError(
+            "provider semantic review returned JSON without a 'findings' "
+            "list; no advisory findings were recorded",
+            transient=False,
+        )
+    limitation = (
+        "Provider advisory finding: a language model reviewed the text; "
+        "its judgement was not independently verified. Treat the finding "
+        "as a prompt for human review, not as a verdict."
+    )
+    added = 0
+    for raw in raw_findings[:_PROVIDER_FINDING_LIMIT]:
+        if not isinstance(raw, dict):
+            continue
+        message = raw.get("message")
+        if not isinstance(message, str) or not message.strip():
+            continue  # invalid finding: dropped, never fabricated
+        rule_id = raw.get("rule_id")
+        if not isinstance(rule_id, str) or not rule_id.strip():
+            rule_id = "E-PROVIDER-UNSPECIFIED"
+        else:
+            rule_id = rule_id.strip().upper()
+            if not rule_id.startswith("E-PROVIDER-"):
+                rule_id = f"E-PROVIDER-{rule_id}"
+        severity = _PROVIDER_SEVERITIES.get(
+            str(raw.get("severity") or "").strip().upper(), ValidationSeverity.MINOR
+        )
+        section = raw.get("section") if isinstance(raw.get("section"), str) else None
+        evidence_text = raw.get("evidence") if isinstance(raw.get("evidence"), str) else None
+        c.add(
+            layer="E", rule_id=rule_id, severity=severity,
+            status=ValidationStatus.NOT_VERIFIED,
+            message=message.strip(),
+            section=section or None,
+            evidence={"advisory": True, "limitation": limitation,
+                      **({"provider_evidence": evidence_text} if evidence_text else {})},
+            expected="The flagged passage is clear, complete, consistent, and supported.",
+            explanation="A provider model flagged this passage during semantic review; "
+                        "a human should judge whether it is a real problem.",
+            action="Review the flagged passage and fix it, or dismiss the finding with a reason.",
+            advisory=True,
+            ruleset=SEMANTIC_ADVISORY_RULESET_VERSION,
+        )
+        added += 1
+    if added == 0 and raw_findings:
+        # The provider answered, but none of its findings was usable.
+        raise ProviderError(
+            "provider semantic review returned findings without usable "
+            "rule_id/message fields; no advisory findings were recorded",
+            transient=False,
+        )
 
 
 # ---------------------------------------------------------------------------
