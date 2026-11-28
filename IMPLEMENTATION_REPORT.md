@@ -1,0 +1,415 @@
+# Final Implementation Report — Generative Document Engine
+## Format §17 of the Master Build Prompt
+
+**Date:** 28 Nov 2026 (UTC+7). **Repo:** `~/workspace/generative-document-engine/`
+**App version:** 0.5.0. **Status: MVP USABLE** — all 6 phases complete, 83/83 tests pass,
+independent coordinator end-to-end verification passed (see §7–§9).
+
+---
+
+## 1. Repository / runtime summary
+
+| Item | Value |
+|---|---|
+| Repository | `~/workspace/generative-document-engine/` — git, 5 commits (`8c4a2f8` → `de467fc`), working tree clean |
+| Backend | Python 3.12.3, FastAPI 0.115.6, SQLAlchemy 2.0.36, Alembic 1.14.0, psycopg 3.2.3, Pydantic v2, PyJWT 2.10.1, bcrypt 4.3.0 |
+| Frontend | Next.js 15.1 + React 19 + TypeScript 5.7.2 (node_modules installed; `next build` passes, 7 routes) |
+| Database | PostgreSQL 16.15, cluster `main`, port 5432 — databases `gde` (dev) and `gde_test` (tests); 27 tables |
+| Runtime | Linux VM, 1.5 CPU, ~8 GB RAM (only ~125–930 MB free during the build — one server at a time); 143 GB disk free; no Docker |
+| Start | `.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000` (or 8001); `GET /health` → `{"status":"ok","database":"ok"}` |
+
+**Environment note (verified twice):** the PostgreSQL cluster was once fresh/reset mid-build
+(Fase 3: roles + `gde`/`gde_test` lost). Everything was rebuilt from `.env` + migrations + seeds.
+The database is therefore **not guaranteed persistent across VM resets** — it is rebuildable
+from migrations + seeds, and `scripts/backup_db.sh` exists for that reason.
+
+## 2. Implemented modules (exact paths)
+
+```
+app/main.py                      FastAPI app, /health, /docs, router mounting, version 0.5.0
+app/core/config.py               .env settings (DB, JWT, storage, admin, app_version)
+app/core/security.py             JWT HS256 (24 h), bcrypt hashing, role helpers
+app/core/errors.py               Error envelope {"error":{"code","message"}}
+app/domain/enums.py              Roles, project/document/job/validation states, severity, authority
+app/domain/errors.py             Domain exceptions
+app/domain/rules.py              Deterministic plan proposal + plan-ruleset-1.0 validation
+app/models/{user,workspace,project,brief,source,audit,plan,template,schema,
+  document,job,validation,review,export}.py
+app/services/{auth,project,brief,source,audit,plan,template_service,
+  context_service,local_draft,generation,validation_service,
+  review_service,revision_service,export_service}.py
+app/infra/db/session.py          Engine/session/Base/check_db_connection
+app/infra/storage.py             Local storage adapter (production: S3-compatible)
+app/infra/providers/{base,registry,null_provider}.py
+app/api/v1/{deps,auth,workspaces,projects,briefs,sources,plans,templates,
+  documents,jobs,validation,reviews,exports,ops}.py
+app/scripts/{seed_admin,seed_templates}.py
+scripts/backup_db.sh             pg_dump + checksum + --test-restore
+frontend/src/app/                page.tsx, projects/page.tsx,
+  projects/[id]/page.tsx, projects/[id]/{validation,reviews,exports}/page.tsx
+frontend/src/lib/api.ts          Typed API client
+tests/test_health.py, test_phase{1..5}_*.py
+IMPLEMENTATION_PLAN.md, REQUIREMENTS_TRACEABILITY.md, README.md
+examples/sample-generated-user-guide-v1.md
+```
+
+## 3. Database migrations and entities
+
+Alembic head: `7de0ce8906cd` (diff-check autogenerate: 0 ops — models in sync).
+
+| Migration | Content |
+|---|---|
+| `9cbc65b8a3ab` | Phase 0 empty baseline |
+| `144e478fe334` | users, workspaces, projects, project_members, briefs, brief_revisions, sources, source_chunks, audit_events |
+| `4a1d73271c45` | `fk_briefs_current_revision` (autogenerate gap, fixed) |
+| `9c8abf52dcf7` | document_plans, document_nodes, dependencies, plan_change_log |
+| `8b4937776eef` | templates, template_revisions, schemas, schema_revisions, documents, document_revisions, generation_jobs |
+| `9fb6eba96bdc` | deferred foreign keys (Phase 3b) |
+| `bf749e18157c` | validation_runs, validation_findings, reviews, approvals, waivers |
+| `7de0ce8906cd` | export_packages |
+
+Entities (§5): Workspace, Project, ProjectMember/RoleAssignment, Brief + BriefRevision,
+Source + SourceChunk, DocumentPlan + DocumentNode, Template + TemplateRevision,
+Schema + SchemaRevision, Document + DocumentRevision, Dependency, GenerationJob,
+ValidationRun + ValidationFinding, Review, Approval, Waiver, ExportPackage, AuditEvent.
+State enums implemented exactly as specified (12 project states, 9 document states,
+7 job states incl. PAUSED, validation PASS/FAIL/BLOCKED/NOT_VERIFIED, 5 severities).
+
+## 4. API routes (67 paths, prefix `/api/v1/`)
+
+Auth: `POST /auth/register`, `POST /auth/login`, `GET /auth/me`.
+Workspaces: `GET /workspaces`. Projects: `POST/GET /projects`, `GET/PATCH /projects/{id}`,
+`POST /{id}/archive|restore`, members CRUD, `GET /{id}/audit`, `GET /{id}/readiness`.
+Briefs: `POST/GET /projects/{id}/brief`, `GET .../brief/revisions[/{version}]`,
+`POST .../brief/complete`. Sources: `POST .../sources/upload` (multipart, max 10 MB),
+`POST/GET/PATCH/DELETE .../sources[/{id}]`, `GET .../sources/{id}/chunks`.
+Plans: `POST /projects/{id}/document-plans/propose`, `GET /projects/{id}/document-plans`,
+`GET/PATCH /document-plans/{id}`, node CRUD + `/move`, dependency CRUD,
+`POST .../validate|approve|revise`, `GET .../impact|history`.
+Templates/schemas: `POST/GET /templates[/{id}/revisions[/{version}]]` (same for `/schemas`).
+Documents: `POST /document-plans/{id}/nodes/{node_id}/documents`,
+`GET /projects/{id}/documents`, `GET /documents/{id}[/revisions[/{version}]]`,
+`POST /documents/{id}/generate|revise|validate|submit-review|ready-for-export`,
+`GET /documents/{id}/validations[/{run_id}]`,
+`GET /documents/{id}/revisions/{v1}/diff/{v2}`, `GET /documents/{id}/impact|reviews`.
+Jobs: `POST /document-plans/{id}/generate-batch`, `GET /jobs/{id}`,
+`POST /jobs/{id}/pause|resume|cancel`, `GET /projects/{id}/jobs`.
+Reviews: `POST /reviews/{id}/decision`, `GET /reviews/{id}`,
+`GET /projects/{id}/{reviews,approvals,waivers}`, `POST /projects/{id}/waivers`.
+Exports: `POST/GET /projects/{id}/exports`, `GET /exports/{id}`,
+`GET /exports/{id}/download` (header `X-Package-SHA256`), `DELETE /exports/{id}`.
+Ops: `GET /api/v1/ops/status`. Health: `GET /health`.
+
+## 5. UI routes / screens
+
+`/` (login/entry), `/projects` (list), `/projects/[id]` (dashboard: brief, plan tree,
+documents, generate, job status), `/projects/[id]/validation` (findings + filters),
+`/projects/[id]/reviews` (review queue, decisions, approvals/waivers),
+`/projects/[id]/exports` (release candidate, blockers/waivers, tree preview,
+create/download/delete package). All screens call the real API; no mock UI.
+`next build` passes (7 routes); `tsc --noEmit` clean. `npm run dev` NOT_VERIFIED
+(never run — RAM).
+
+## 6. Provider adapter status
+
+- Interface `BaseProviderAdapter` + registry implemented (`app/infra/providers/`).
+- **No AI provider is configured in this MVP — by design.** Default adapter
+  `NoProviderConfiguredAdapter`: any `engine=PROVIDER` request fails with
+  `503 provider_not_configured` and zero content, zero revisions (verified live).
+- Generation for the MVP uses the deterministic, template-based `LocalDraftGenerator`
+  (`generation_mode: TEMPLATE_DRAFT`, labelled in front matter, content, and job records).
+  It never fabricates facts/citations/dates; missing information is marked
+  `NEEDS_INPUT` / `NOT_VERIFIED` / `ASSUMPTION`, and claims are typed
+  `SOURCE_FACT` / `USER_REQUIREMENT` / `INFERENCE` / `RECOMMENDATION` / `GENERATED_PROPOSAL`.
+- No mock provider exists in production code. Test-only mock adapter lives only in test files.
+
+## 7. Tests run — exact results
+
+**Full suite, run independently by the coordinator:**
+`.venv/bin/python -m pytest tests/ -q` → **83 passed, 0 failed, 0 skipped in 134.65 s**
+(2 warnings: 1 SQLAlchemy `SAWarning` about unresolvable FK cycles between
+`document_revisions, generation_jobs, validation_findings, waivers`; 1 anyio
+`DeprecationWarning` from starlette TestClient — both non-failing).
+
+Coverage of the 23 required scenarios (§16):
+
+| # | Scenario | Result |
+|---|---|---|
+| 1 | Create project + incomplete brief as DRAFT | PASS |
+| 2 | Upload source, preserve authority/metadata/checksum | PASS |
+| 3 | Prompt-like source content cannot override policy | PASS |
+| 4 | Propose document plan from brief | PASS |
+| 5 | Duplicate document paths and IDs detected | PASS |
+| 6 | Missing dependencies and dependency cycles detected | PASS |
+| 7 | Approve plan; silent mutation of approved revision prevented | PASS |
+| 8 | Generate one document with provenance + missing-input markers | PASS |
+| 9 | Three interdependent documents in dependency order | PASS |
+| 10 | Provider timeout + retry without duplicate revisions (mock adapter, tests only) | PASS |
+| 11 | Failed jobs do not overwrite approved content | PASS |
+| 12 | Validate Markdown, JSON, CSV, sections, references, schema | PASS |
+| 13 | Seeded cross-document terminology/date/ID conflicts detected | PASS |
+| 14 | Revision diff stored; prior revision preserved | PASS |
+| 15 | Review/approval restricted by role | PASS |
+| 16 | Approval bound to exact revision; later revision unapproved | PASS |
+| 17 | Dynamic package tree generation | PASS |
+| 18 | Actual SHA-256 hashes computed and verified | PASS |
+| 19 | Path traversal / ZIP Slip filenames rejected | PASS |
+| 20 | ZIP integrity and manifest completeness verified | PASS |
+| 21 | `READY_FOR_EXPORT` cannot be set while mandatory blockers remain | PASS |
+| 22 | No AI generation job can assign itself an approval | PASS |
+| 23 | Exported package readable outside the live application | PASS |
+
+**Coordinator independent E2E (live server, port 8001, fresh user/project — not the test suite):**
+register 201 → login 200 → project 201 (`SETUP`) → brief 201 (DRAFT v1) →
+brief/complete correctly 422 without `required_deliverables`, then 200 COMPLETE with it →
+source upload 201 (`PRIMARY`/`EXTRACTED`) → plan propose 201 (4 nodes) → plan validate
+200 (0 errors) → plan approve 200 → `engine=PROVIDER` generate → **503**
+→ batch generate → **SUCCEEDED N001→N004** → validate each doc (9 PASS + 1 FAIL
+placeholder each) → 4 placeholder findings waived (authorized, with reason) →
+review approve + ready-for-export per document → export 201 → download 200.
+Test data was removed afterwards (dev DB back to 0 projects, 1 admin user; server stopped).
+
+## 8. Security checks performed
+
+- Server-side authorization on every project-scoped operation (non-member → 404,
+  insufficient role → 403) — verified by tests + live checks (VIEWER edit → 403,
+  non-member GET → 404, editor review decision → 403, VIEWER export → 403).
+- JWT HS256 (24 h), bcrypt password hashing, password >72 bytes rejected.
+- Secrets only in `.env` (mode 0600, gitignored); grep found no secret in the repo.
+- Upload validation: type/size (max 10 MB), SHA-256 + MIME recorded; no virus scan (see §10).
+- Path traversal / ZIP Slip rejected with 422 on entry names, document paths, and ZIP contents
+  (tested with `../../evil.md`, `../escape`, absolute paths, drive letters, NUL).
+- Source content treated as data, never as instructions (scenario 3 tested).
+- No provider secrets exposed (no provider configured; adapter errors are generic).
+- Audit events append-only for material actions (project, brief, source, plan, generation,
+  validation, review, approval, waiver, export).
+
+## 9. Export / ZIP test result
+
+- Live export: `E2E_VERIFICATION_PROJECT_package_v1.zip`, **77,972 bytes**,
+  SHA-256 `af73df2a59db5ee24fb26babf8e15fd3a5224a8e41f83a9e2974641531ec603f`,
+  integrity `VERIFIED`, 11 files (4 documents + 7 control files incl.
+  `PACKAGE_MANIFEST.json`, `SOURCE_REGISTER.csv`, `DEPENDENCY_REGISTER.csv`,
+  `REVISION_HISTORY.md`, `VALIDATION_REPORT.md`, `PACKAGE_README.md`, `DOCUMENT_INDEX.md`).
+- Verified offline with stdlib only (no API/DB): ZIP extracted, **manifest SHA-256 4/4 match**.
+- Re-export after a new revision creates version+1; the old package stays intact.
+  Idempotency key returns the original package (200). Delete removes file + row but keeps
+  the audit record.
+- Backup/restore tested for real: `bash scripts/backup_db.sh` → backup 8,228 bytes, checksum
+  OK → `--test-restore` → scratch DB `gde_restore_test`: 27 tables, alembic head
+  `7de0ce8906cd`, users=1, projects/documents/exports=0 → scratch DB deleted (confirmed 0).
+  Two fixes were needed during that test (pg_dump URL scheme; restore via superuser).
+
+## 10. Known limitations
+
+1. No AI provider configured (503 by design); generation is template-based drafts only.
+2. Batch jobs run synchronously in-process with DB checkpoints; no Redis worker; pause/cancel
+   only between documents.
+3. Semantic review is heuristic/advisory only (labelled, never PASS); provider-backed semantic
+   review returns 503 without a provider.
+4. Plan validation results are computed live, not persisted (D16); only document validation
+   runs are persisted.
+5. Global template/schema creation is open to all authenticated users (no global-admin role).
+6. No upload virus scan (R6); no PDF/DOCX export (R7, out of MVP scope); package format ZIP only.
+7. No Docker; audit append-only by convention (no DB-level trigger/REVOKE hardening).
+8. `npm run dev` never run (RAM); UI verified via `next build` + `tsc` only.
+9. Restore test needs `sudo -u postgres`; DB not guaranteed persistent across VM resets
+   (rebuildable from migrations + seeds).
+10. Plan validator does not warn on duplicate document titles across different folders
+    (observed in coordinator E2E: two "Project Overview" nodes, distinct paths/IDs —
+    handled correctly in export, but no warning is raised). Candidate warning rule.
+11. Circular foreign keys between revisions/jobs/findings/waivers (SQLAlchemy `SAWarning`)
+    make manual row-level cleanup awkward; no application impact observed.
+
+## 11. Status per major acceptance group (§17)
+
+| Group | Status |
+|---|---|
+| Fase 0 — Repository audit + implementation plan | PASS |
+| Fase 1 — Foundation (workspace/project, auth+roles+isolation, brief, sources, audit) | PASS |
+| Fase 2 — Document architecture (proposal, tree editor, validation, approval/freeze) | PASS |
+| Fase 3 — Generation (templates/schemas, provider adapter, context, single+batch, revisions) | PASS |
+| Fase 4 — Validation, revision, approval (deterministic + advisory, diff, review, waiver, gate) | PASS |
+| Fase 5 — Export + operations (ZIP, manifest+SHA-256, integrity, roles, backup/restore, ops) | PASS |
+| §16 test scenarios 1–23 | PASS (23/23) |
+| Security checks (§14) | PASS (except virus scan — NOT_VERIFIED, no scanner available) |
+| MVP usable (§17, 9 items below) | PASS |
+| Deployment / external provider configuration / production readiness | NOT_VERIFIED (not claimed; local dev only) |
+| `npm run dev` live frontend serving | NOT_VERIFIED (RAM; build+types verified instead) |
+| BLOCKED items | None outstanding |
+
+## 12. MVP usable — §17 checklist (9 items)
+
+1. Create a project and enter a non-trivial brief — PASS (live E2E).
+2. Add and classify source material — PASS (PRIMARY upload, SHA-256, EXTRACTED).
+3. Approve a proposed document plan — PASS (deterministic proposal, approve, freeze 409).
+4. Generate at least three interdependent Markdown documents — PASS (batch SUCCEEDED, dependency order).
+5. Validate them and detect seeded defects — PASS (placeholder/term/date/ref/schema defects detected).
+6. Revise one document without overwriting approved history — PASS (immutable revisions, diff, approval invalidated on new revision).
+7. Obtain human approval of exact revisions — PASS (review assignment + approval bound to exact revision).
+8. Export an immutable ZIP with manifest, checksums, source/dependency registers, validation report — PASS (77,972 bytes, hashes verified offline).
+9. Reopen the package independently of the application — PASS (stdlib-only extraction + hash verification).
+
+## 13. Next highest-priority implementation tasks
+
+1. Configure a real AI provider adapter (or document the provider onboarding flow) and wire
+   `engine=PROVIDER` + provider-backed semantic review behind it.
+2. Redis-backed background worker for batch generation (replace in-process synchronous jobs).
+3. Plan-validation persistence (close D16) + duplicate-title warning rule for the plan validator.
+4. Global-admin role for template/schema administration; DB-level audit append-only hardening
+   (trigger/REVOKE); upload virus scanning (ClamAV).
+5. Run `npm run dev` on a machine with more RAM and do a manual UI walkthrough; add PDF/DOCX
+   export if required; Docker packaging + deployment guide.
+6. Resolve the circular-FK `SAWarning` (deferred FKs / association cleanup) to silence the
+   test warning and simplify maintenance.
+
+---
+*Evidence: full test suite 83/83 (134.65 s, run by the coordinator); coordinator live E2E
+script `/tmp/gde_e2e.py` (all steps passed except two script-ordering artefacts, both
+proven to be correct app behaviour on re-check); exported ZIP
+`/tmp/gde_e2e_package.zip` (SHA-256 above); git log `8c4a2f8 → de467fc`.*
+
+---
+
+## Addendum — MCP server (stdio) — 28 Nov 2026 (branch `strategy/review`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 di atas tidak diubah.
+
+### Yang dibangun
+
+MCP server (Model Context Protocol, transport stdio) di atas aplikasi
+yang sudah ada — adapter tipis di atas service layer, tanpa duplikasi
+business logic dan tanpa penulisan ulang aturan domain. Entry point:
+`python -m app.mcp_server`.
+
+| File | Isi |
+|---|---|
+| `app/mcp_server.py` | Entry point stdio; fail-fast bila `GDE_MCP_USER_EMAIL` tidak diset / user tidak ada (exit 2) |
+| `app/mcp/__init__.py` | Ekspor `build_server`, `mcp` |
+| `app/mcp/auth.py` | Model auth single-user: resolve user dari `GDE_MCP_USER_EMAIL`, membership + role check persis seperti `app/api/v1/deps.py` (non-member → 404 `not_found`, role kurang → 403 `forbidden`) |
+| `app/mcp/serialize.py` | Serialisasi via response schema Pydantic yang sama dengan REST API |
+| `app/mcp/server.py` | FastMCP app: 24 tools, 4 resource template, 2 prompt |
+| `app/core/config.py` | Tambah `mcp_user_email` (alias env `GDE_MCP_USER_EMAIL`) |
+| `requirements.txt` | `mcp==1.21.0` + pin pendamping (di bawah) |
+| `docs/MCP.md` | Dokumentasi lengkap: install, client config JSON, daftar tools/resources/prompts, auth, keterbatasan |
+| `tests/test_mcp_server.py` | 10 tes MCP (in-memory FastMCP client vs `gde_test`) |
+
+**Tools (24):** `list_projects`, `get_project`, `create_project`,
+`get_brief`, `update_brief` (merge, revisi baru tiap save),
+`list_sources`, `add_source` (authority wajib; `content` inline atau
+`reference_url`), `propose_plan`, `get_plan`, `approve_plan`
+(OWNER/ADMIN), `create_document`, `list_documents`, `get_document`,
+`generate_document`, `revise_document`, `run_validation`,
+`list_findings`, `mark_ready_for_export`, `submit_review`,
+`decide_review`, `create_waiver`, `create_export`, `get_export`,
+`get_job`. Dua tool tambahan di luar daftar minimum (diperlukan alur
+lengkap): `create_document` (dokumen dari node plan) dan
+`mark_ready_for_export` (gerbang release threshold).
+
+**Resources (4):** `gde://projects/{id}`,
+`gde://documents/{id}`, `gde://documents/{id}/revisions/{version}`,
+`gde://exports/{id}` (manifest JSON; ZIP biner tetap via HTTP API).
+
+**Prompts (2):** `plan-from-brief`, `review-document`.
+
+**Invarian dipertahankan:** konten generate selalu DRAFT sampai
+disetujui manusia; approval mengikat revisi eksak (revisi baru =
+belum approved); generator tidak pernah approve output sendiri;
+tanpa provider, `engine="provider"` / `semantic_mode="provider"`
+gagal dengan `[provider_not_configured]` dan TIDAK membuat revisi;
+template engine berlabel `TEMPLATE_DRAFT`; tidak ada fakta/ID/
+timestamp/hash yang diinventarisasi.
+
+### Keputusan dependensi (terverifikasi dari kegagalan nyata)
+
+- `mcp==1.21.0` (bukan 2.x): `mcp` 2.3.0 mengganti nama FastMCP
+  → `MCPServer`, butuh pydantic ≥2.12 + starlette ≥0.49, dan
+  menaikkan starlette ke 1.10.0 yang konflik dengan fastapi 0.115.6
+  (`starlette<0.42`). Dipin ke 1.21.0 (FastMCP asli).
+- `pydantic 2.10.4 → 2.11.9`: mcp 1.21 butuh pydantic ≥2.11, dan
+  pydantic 2.14 menghapus `eval_type_backport` yang dipakai
+  FastMCP 1.21. Paket yatim `mcp-types 2.3.0` (sisa instalasi mcp
+  2.x) di-uninstall.
+- `starlette==0.41.3`, `sse-starlette==2.3.6`: sse-starlette 3.x
+  butuh starlette ≥0.49.1 (konflik fastapi); 2.3.6 kompatibel.
+  `pip check` bersih setelahnya.
+- **Bug ditemukan saat verifikasi live:** `GDE_MCP_USER_EMAIL`
+  tidak dibaca Settings karena pydantic-settings memetakan field
+  `mcp_user_email` ke env `MCP_USER_EMAIL`. Diperbaiki dengan
+  `Field(validation_alias="GDE_MCP_USER_EMAIL")` di
+  `app/core/config.py` (tes entry-point fail-fast ikut membuktikan
+  perbaikan ini).
+
+### Tes
+
+- **Baru: 10/10 lolos** (`tests/test_mcp_server.py`, 13,77 dtk):
+  inventaris tools/resources/prompts; happy path E2E lengkap
+  (brief → plan → approve → generate → validasi → waiver →
+  review → approve → ready → export, + baca resource/prompt);
+  `provider_not_configured` tanpa revisi; penolakan peran
+  (EDITOR tidak bisa approve plan, VIEWER tidak bisa edit,
+  non-member → `not_found`); approval mengikat revisi eksak;
+  draft template berlabel bukan mock; validasi authority sumber;
+  merge brief + versioning; `semantic_mode="provider"` gagal tanpa
+  provider; entry point fail-fast (exit 2) tanpa env var.
+- **Full suite: 93/93 lolos** (83 lama + 10 baru, 150,25 dtk,
+  2 warning non-fatal yang sudah ada sebelumnya). Tanpa regresi.
+
+### Verifikasi live (server stdio ASLI + client MCP ASLI)
+
+Skrip `/tmp/gde_mcp_live.py`: spawn `python -m app.mcp_server`
+sebagai subprocess, hubungkan `ClientSession` + `stdio_client`,
+jalankan alur penuh terhadap DB dev (`gde`), lalu verifikasi
+langsung di DB. Hasil: **LIVE_E2E_PASS**.
+
+- 24 tools / 4 resource template / 2 prompt terdaftar.
+- Proyek `MCP Live Verification` (`a9c3322a-7a70-4717-9f1b-d8c2e9818001`)
+  → brief → sumber PRIMARY → plan N001+N002 → approve.
+- `generate_document(engine="provider")` → `[provider_not_configured]`,
+  tanpa revisi (2 job FAILED/PROVIDER di DB).
+- Kedua dokumen generate template (`TEMPLATE_DRAFT`, engine
+  TEMPLATE, 2 job SUCCEEDED) → validasi (11 findings, 1 waiver
+  FINDING) → submit review → decide APPROVE (2 approval v1) →
+  ready-for-export → export v1, SHA-256
+  `48261269b88565765285e3d0e6941a960b1c8f34f83a614c851a9c5e21f8b21d`,
+  2 dokumen, ZIP 35.876 byte di disk.
+- 4 resource + 2 prompt dibaca dan berisi konten yang benar.
+- Verifikasi DB: proyek state EXPORTED, 2 dokumen
+  READY_FOR_EXPORT, 2 revisi v1 TEMPLATE, **30 audit event**
+  atas nama user MCP (PROJECT_CREATED … EXPORT_CREATED).
+- Data uji dibersihkan sesudahnya (`/tmp/gde_mcp_live_cleanup.py`,
+  81 baris dihapus; DB dev kembali 0 proyek, 1 user admin;
+  tidak ada proses server tertinggal).
+
+### Status per kriteria
+
+| Kriteria | Status |
+|---|---|
+| MCP server stdio jalan (`python -m app.mcp_server`) | PASS |
+| 24 tools / 4 resources / 2 prompts (minimum terpenuhi + 2 tool alur) | PASS |
+| Adapter tipis di atas service layer (tanpa duplikasi logika) | PASS |
+| Invarian (DRAFT, approval revisi eksak, no self-approval, provider_not_configured, tanpa mock) | PASS |
+| Auth single-user + role enforcement + audit sebagai user MCP | PASS |
+| Tes baru 10/10 + full suite 93/93 | PASS |
+| Verifikasi live stdio end-to-end + verifikasi DB | PASS |
+| Dokumentasi (docs/MCP.md, README, addendum ini) | PASS |
+| HTTP/SSE transport + OAuth multi-user | NOT_VERIFIED (follow-up, bukan bagian tugas ini; extension point: `build_server()`) |
+| Push GitHub branch `strategy/review` | BLOCKED — di luar tugas ini (repo belum dibuat user; `create_repository` 403, lihat MEMORY.md) |
+| BLOCKED lain | Tidak ada |
+
+### Keterbatasan
+
+Single-user stdio saja (tanpa OAuth); ZIP biner diunduh via HTTP
+API; batch/generate sinkron in-process (tanpa worker Redis);
+tanpa provider AI (by design); audit append-only by convention.
+
+### Langkah berikut
+
+1. Adapter provider AI nyata (membuka `engine="provider"` +
+   semantic review berbasis provider, juga untuk MCP).
+2. Transport streamable-HTTP + auth per-request (pakai
+   `build_server()` sebagai extension point).
+3. Tool manajemen anggota proyek via MCP (`add_member`) — saat ini
+   penambahan reviewer harus lewat REST API.
+4. Push branch `strategy/review` ke GitHub setelah user membuat
+   repo + install App (di luar tugas ini).

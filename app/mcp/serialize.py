@@ -1,0 +1,158 @@
+"""Serializers for the MCP layer.
+
+ORM objects are converted to JSON-safe dicts by reusing the exact
+Pydantic response models the REST API already returns — the MCP
+surface and the HTTP surface therefore agree field-for-field. The
+``*_to_response`` helpers here mirror the ones in ``app/api/v1/*``
+(briefs / documents / plans routers) instead of duplicating their
+logic in each tool.
+"""
+
+from __future__ import annotations
+
+from sqlalchemy.orm import Session
+
+from app.models.brief import BriefRevision
+from app.models.document import Document, DocumentRevision
+from app.models.plan import DocumentPlan
+from app.schemas.brief import BriefResponse, BriefRevisionResponse
+from app.schemas.document import (
+    DocumentResponse,
+    DocumentRevisionResponse,
+    GenerationJobResponse,
+)
+from app.schemas.export import ExportResponse
+from app.schemas.plan import (
+    PlanResponse,
+    PlanSummary,
+    PlanValidationResponse,
+)
+from app.schemas.project import ProjectResponse
+from app.schemas.review import ApprovalResponse, ReviewResponse, WaiverResponse
+from app.schemas.source import SourceResponse
+from app.schemas.validation import ValidationFindingResponse, ValidationRunResponse
+from app.services import plan_service
+
+
+def project_to_dict(project) -> dict:
+    return ProjectResponse.model_validate(project).model_dump(mode="json")
+
+
+def brief_to_dict(db: Session, brief) -> dict:
+    current = None
+    if brief.current_revision_id is not None:
+        revision = db.get(BriefRevision, brief.current_revision_id)
+        if revision is not None:
+            current = BriefRevisionResponse.model_validate(revision)
+    return BriefResponse(
+        id=brief.id,
+        project_id=brief.project_id,
+        status=brief.status,
+        current_revision_id=brief.current_revision_id,
+        current_revision=current,
+        created_at=brief.created_at,
+        updated_at=brief.updated_at,
+    ).model_dump(mode="json")
+
+
+def source_to_dict(source) -> dict:
+    return SourceResponse.model_validate(source).model_dump(mode="json")
+
+
+def plan_to_dict(plan: DocumentPlan, *, include_validation: bool = False) -> dict:
+    nodes = sorted(plan.nodes, key=lambda n: n.sort_order)
+    required = sum(1 for n in nodes if n.required)
+    summary = PlanSummary(
+        node_count=len(nodes),
+        required_count=required,
+        optional_count=len(nodes) - required,
+        dependency_count=len(plan.dependencies),
+        mandatory_dependency_count=sum(1 for d in plan.dependencies if d.mandatory),
+        approved=plan.status.value == "APPROVED",
+    )
+    validation = None
+    if include_validation:
+        validation = PlanValidationResponse(**plan_service.validation_summary(plan))
+    return PlanResponse(
+        id=plan.id,
+        project_id=plan.project_id,
+        brief_revision_id=plan.brief_revision_id,
+        version=plan.version,
+        status=plan.status,
+        title=plan.title,
+        category=plan.category,
+        rationale=plan.rationale,
+        requested_deliverables=list(plan.requested_deliverables or []),
+        parameters=dict(plan.parameters or {}),
+        supersedes_id=plan.supersedes_id,
+        created_by_id=plan.created_by_id,
+        approved_by_id=plan.approved_by_id,
+        approved_at=plan.approved_at,
+        created_at=plan.created_at,
+        updated_at=plan.updated_at,
+        nodes=nodes,
+        dependencies=plan.dependencies,
+        summary=summary,
+        validation=validation,
+    ).model_dump(mode="json")
+
+
+def revision_to_dict(revision: DocumentRevision) -> dict:
+    return DocumentRevisionResponse.model_validate(revision).model_dump(mode="json")
+
+
+def document_to_dict(db: Session, document: Document) -> dict:
+    current = None
+    if document.current_revision_id is not None:
+        revision = db.get(DocumentRevision, document.current_revision_id)
+        if revision is not None:
+            current = DocumentRevisionResponse.model_validate(revision)
+    return DocumentResponse(
+        id=document.id,
+        project_id=document.project_id,
+        plan_id=document.plan_id,
+        node_id=document.node_id,
+        document_id=document.document_id,
+        path=document.path,
+        title=document.title,
+        format=document.format,
+        status=document.status,
+        current_revision_id=document.current_revision_id,
+        current_revision=current,
+        created_by_id=document.created_by_id,
+        created_at=document.created_at,
+        updated_at=document.updated_at,
+    ).model_dump(mode="json")
+
+
+def job_to_dict(job) -> dict:
+    return GenerationJobResponse.model_validate(job).model_dump(mode="json")
+
+
+def run_to_dict(run, findings: list | None = None) -> dict:
+    payload = ValidationRunResponse.model_validate(run).model_dump(mode="json")
+    if findings is not None:
+        payload["findings"] = [finding_to_dict(f) for f in findings]
+    return payload
+
+
+def finding_to_dict(finding) -> dict:
+    return ValidationFindingResponse.model_validate(finding).model_dump(mode="json")
+
+
+def review_to_dict(review) -> dict:
+    return ReviewResponse.model_validate(review).model_dump(mode="json")
+
+
+def approval_to_dict(approval, *, is_current: bool = False) -> dict:
+    payload = ApprovalResponse.model_validate(approval).model_dump(mode="json")
+    payload["is_current"] = is_current
+    return payload
+
+
+def waiver_to_dict(waiver) -> dict:
+    return WaiverResponse.model_validate(waiver).model_dump(mode="json")
+
+
+def export_to_dict(package) -> dict:
+    return ExportResponse.model_validate(package).model_dump(mode="json")

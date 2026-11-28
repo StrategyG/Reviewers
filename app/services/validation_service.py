@@ -1,0 +1,1098 @@
+"""ValidationService — deterministic document validation (spec 9).
+
+Layers (ruleset ``validation-ruleset-1.0``, D21):
+  A. Package/file: safe + unique paths, allowed names/extensions,
+     UTF-8, Markdown parse sanity, JSON validity + schema validity,
+     CSV header/row validity.
+  B. Structure: required sections (+ order) from the plan node,
+     required front matter, unresolved mandatory placeholders,
+     required tables/data blocks and length limits when configured.
+  C. Cross-document: document-ID / link references resolve,
+     terminology + labelled-date conflicts, duplicate IDs/paths,
+     mandatory dependencies resolve, stale upstream pins.
+  D. Source/provenance: material claims identify sources when the
+     node requires them, referenced sources exist and are not
+     UNTRUSTED, unsupported assertions and unlabeled inferences are
+     marked NOT_VERIFIED (never silently passed).
+  E. Semantic advisory (ruleset ``semantic-advisory-1.0``, D22):
+     heuristic checks (long sentences, empty sections, undefined
+     terms, vague language). Findings are labelled ``advisory=True``
+     and ALWAYS status NOT_VERIFIED — never a deterministic PASS.
+     The provider-backed path (``semantic_mode="provider"``) raises a
+     clear configuration error when no provider is configured instead
+     of producing a fake review.
+
+Every run is persisted as a ValidationRun + ValidationFindings; a
+re-run creates a new run (history is never overwritten). Findings
+already covered by a waiver are marked with that waiver at run time.
+
+The release threshold (spec 9) is evaluated by
+``evaluate_document_readiness`` / ``evaluate_project_readiness``:
+READY_FOR_EXPORT requires no unwaived error-level FAIL on mandatory
+checks, mandatory dependencies resolved, source checks complete or
+waived, and a valid Approval on the exact current revision of every
+approval-required document.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import json
+import re
+import uuid
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.domain.enums import (
+    AuditEventType,
+    DocumentStatus,
+    ValidationSeverity,
+    ValidationStatus,
+)
+from app.domain.errors import ConflictError, NotFoundError, ProviderNotConfiguredError, ValidationError
+from app.infra.providers.registry import is_provider_configured
+from app.models.document import Document, DocumentRevision
+from app.models.plan import Dependency, DocumentNode, DocumentPlan
+from app.models.project import Project
+from app.models.review import Waiver
+from app.models.source import Source
+from app.models.template import SchemaRevision, TemplateRevision
+from app.models.user import User
+from app.models.validation import (
+    SEMANTIC_ADVISORY_RULESET_VERSION,
+    VALIDATION_RULESET_VERSION,
+    ValidationFinding,
+    ValidationRun,
+)
+from app.services import audit_service, local_draft, review_service
+
+ALLOWED_EXTENSIONS = {"md", "json", "csv", "txt"}
+DEFAULT_FRONT_MATTER_REQUIRED = [
+    "document_id", "project_id", "title", "version", "status",
+]
+# Front-matter fields whose documented null is legitimate when nothing
+# is pinned (spec 11: "If genuinely unknown, use documented null").
+FRONT_MATTER_NULLABLE = {"schema_version", "template_id"}
+BLOCKING_SEVERITIES = {ValidationSeverity.CRITICAL, ValidationSeverity.MAJOR}
+
+# Inference / vagueness vocabulary for layer D/E (deterministic lists,
+# documented here — not a language model).
+_INFERENCE_WORDS = ("likely", "probably", "presumably", "assumed", "presumably", "it seems", "appears to")
+_VAGUE_WORDS = ("various", "several", "appropriate", "etc.", "and so on", "somehow", "in due course")
+_LABELS = ("SOURCE_FACT", "USER_REQUIREMENT", "INFERENCE", "RECOMMENDATION",
+           "GENERATED_PROPOSAL", "NEEDS_INPUT", "ASSUMPTION", "NOT_VERIFIED", "UNRESOLVED_REFERENCE")
+_DATE_LABELS = ("release date", "effective date", "deadline", "due date", "review date")
+_DATE_RE = re.compile(
+    r"(?i)\b(release date|effective date|deadline|due date|review date)\s*[:\-]\s*(\d{4}-\d{2}-\d{2})"
+)
+_DOC_ID_RE = re.compile(r"\bDOC-\d{3,}\b")
+_LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+_GLOSSARY_SECTIONS = {"definitions", "glossary", "terminology"}
+_TERM_LINE_RE = re.compile(r"^[-*\s]*\*?\*?([A-Za-z][A-Za-z0-9 _\-/]{1,60})\*?\*?\s*[:\u2013\u2014-]\s*(.+)$")
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _sentences(text: str) -> list[str]:
+    return [s.strip() for s in re.split(r"(?<=[.!?])\s+", text or "") if s.strip()]
+
+
+def _word_count(text: str) -> int:
+    return len(re.findall(r"[A-Za-z0-9]+", text or ""))
+
+
+class _Collector:
+    """Accumulates finding dicts for one run."""
+
+    def __init__(self):
+        self.findings: list[dict] = []
+
+    def add(self, *, layer, rule_id, severity, status, message,
+            section=None, locator=None, evidence=None, expected="",
+            explanation="", action="", level="error", advisory=False,
+            ruleset=VALIDATION_RULESET_VERSION):
+        self.findings.append({
+            "layer": layer, "rule_id": rule_id, "severity": severity,
+            "status": status, "message": message, "section": section,
+            "locator": locator, "evidence": evidence or {},
+            "expected": expected, "explanation": explanation,
+            "recommended_action": action, "level": level,
+            "advisory": advisory, "ruleset_version": ruleset,
+        })
+
+    def fail(self, **kw):
+        self.add(status=ValidationStatus.FAIL, **kw)
+
+    def passed(self, *, layer, rule_id, message, section=None, evidence=None):
+        self.add(layer=layer, rule_id=rule_id, severity=ValidationSeverity.INFO,
+                 status=ValidationStatus.PASS, message=message, section=section,
+                 evidence=evidence or {},
+                 expected="The check passes.",
+                 explanation="The check was performed and passed.",
+                 action="", level="error")
+
+
+# ---------------------------------------------------------------------------
+# Content parsing helpers
+# ---------------------------------------------------------------------------
+
+def _parse_markdown(content: str):
+    """Return (front_matter dict|None, fm_error|None, body, sections)."""
+    fm_error = None
+    fm: dict | None = None
+    body = content
+    if content.startswith("---\n"):
+        end = content.find("\n---", 4)
+        if end == -1:
+            fm_error = "front matter opening '---' has no closing '---'"
+        else:
+            import yaml
+
+            try:
+                fm = yaml.safe_load(content[4:end]) or {}
+                if not isinstance(fm, dict):
+                    fm_error = "front matter is not a YAML mapping"
+                    fm = None
+            except yaml.YAMLError as exc:
+                fm_error = f"front matter YAML is invalid: {exc}"
+                fm = None
+            body = content[end + 4:].lstrip("\n")
+    sections = local_draft.split_sections(body)
+    return fm, fm_error, body, sections
+
+
+def _extract_glossary(sections) -> dict[str, str]:
+    """term (normalized) -> definition (normalized), from Definitions /
+    Glossary / Terminology sections only."""
+    terms: dict[str, str] = {}
+    for title, body in sections:
+        if title.strip().lower() not in _GLOSSARY_SECTIONS:
+            continue
+        for line in body.splitlines():
+            m = _TERM_LINE_RE.match(line.strip())
+            if m:
+                terms[_norm(m.group(1))] = _norm(m.group(2))
+    return terms
+
+
+def _extract_labelled_dates(sections) -> dict[str, str]:
+    dates: dict[str, str] = {}
+    for _title, body in sections:
+        for m in _DATE_RE.finditer(body):
+            dates[_norm(m.group(1))] = m.group(2)
+    return dates
+
+
+def _check_json_against_schema(data, fields: list) -> list[str]:
+    """Return a list of schema violations for a parsed JSON value."""
+    problems: list[str] = []
+    if not isinstance(data, dict):
+        return ["JSON document root is not an object; schema fields cannot be checked"]
+    for field in fields or []:
+        name = field.get("name")
+        if not name:
+            continue
+        if field.get("required") and name not in data:
+            problems.append(f"required field '{name}' is missing")
+            continue
+        if name not in data:
+            continue
+        value = data[name]
+        ftype = (field.get("type") or "").lower()
+        if ftype == "string" and not isinstance(value, str):
+            problems.append(f"field '{name}' should be a string, got {type(value).__name__}")
+        elif ftype == "integer" and not isinstance(value, int):
+            problems.append(f"field '{name}' should be an integer, got {type(value).__name__}")
+        elif ftype == "number" and not isinstance(value, (int, float)):
+            problems.append(f"field '{name}' should be a number, got {type(value).__name__}")
+        elif ftype == "boolean" and not isinstance(value, bool):
+            problems.append(f"field '{name}' should be a boolean, got {type(value).__name__}")
+        allowed = field.get("allowed_values")
+        if allowed is not None and value not in allowed:
+            problems.append(f"field '{name}' value {value!r} is not in allowed values {allowed}")
+        constraints = field.get("constraints") or {}
+        if isinstance(value, (int, float)):
+            if "minimum" in constraints and value < constraints["minimum"]:
+                problems.append(f"field '{name}' value {value} is below minimum {constraints['minimum']}")
+            if "maximum" in constraints and value > constraints["maximum"]:
+                problems.append(f"field '{name}' value {value} is above maximum {constraints['maximum']}")
+    return problems
+
+
+# ---------------------------------------------------------------------------
+# Validation run
+# ---------------------------------------------------------------------------
+
+def run_validation(
+    db: Session, *, document: Document, actor: User,
+    revision_id: uuid.UUID | None = None, semantic_mode: str = "advisory",
+) -> ValidationRun:
+    """Run all deterministic layers (+ heuristic advisory layer E) on
+    one exact revision and persist the run + findings."""
+    if semantic_mode not in ("advisory", "provider"):
+        raise ValidationError("semantic_mode must be 'advisory' or 'provider'")
+    if semantic_mode == "provider" and not is_provider_configured():
+        # Honest configuration error (D22): never a fake AI review.
+        raise ProviderNotConfiguredError(
+            "no AI provider configured: provider-backed semantic review is "
+            "unavailable; use semantic_mode='advisory' for the labelled "
+            "heuristic review, or configure a provider adapter"
+        )
+    revision = None
+    if revision_id is not None:
+        revision = db.get(DocumentRevision, revision_id)
+        if revision is None or revision.document_id != document.id:
+            raise NotFoundError(f"document revision '{revision_id}' not found for this document")
+    else:
+        if document.current_revision_id is None:
+            raise ConflictError("document has no revision to validate")
+        revision = db.get(DocumentRevision, document.current_revision_id)
+    if revision is None:
+        raise NotFoundError("document revision not found")
+
+    project = db.get(Project, document.project_id)
+    plan = db.get(DocumentPlan, document.plan_id) if document.plan_id else None
+    node = None
+    if plan is not None:
+        node = db.execute(
+            select(DocumentNode).where(
+                DocumentNode.plan_id == plan.id, DocumentNode.node_id == document.node_id
+            )
+        ).scalar_one_or_none()
+    template_content: dict = {}
+    if revision.template_id is not None:
+        trev = db.execute(
+            select(TemplateRevision).where(
+                TemplateRevision.template_id == revision.template_id,
+                TemplateRevision.version == revision.template_version,
+            )
+        ).scalar_one_or_none()
+        if trev is not None:
+            template_content = trev.content or {}
+    schema_fields: list = []
+    if revision.schema_id is not None:
+        srev = db.execute(
+            select(SchemaRevision).where(
+                SchemaRevision.schema_id == revision.schema_id,
+                SchemaRevision.version == revision.schema_version,
+            )
+        ).scalar_one_or_none()
+        if srev is not None:
+            schema_fields = srev.fields or []
+
+    # Siblings: every other document in the project with its current revision.
+    siblings = db.execute(
+        select(Document).where(Document.project_id == document.project_id)
+        .order_by(Document.document_id)
+    ).scalars().all()
+    sibling_revisions: dict[uuid.UUID, DocumentRevision] = {}
+    for sib in siblings:
+        if sib.current_revision_id is not None:
+            rev = db.get(DocumentRevision, sib.current_revision_id)
+            if rev is not None:
+                sibling_revisions[sib.id] = rev
+    sources = db.execute(
+        select(Source).where(Source.project_id == document.project_id)
+    ).scalars().all()
+    source_by_id = {s.id: s for s in sources}
+    dependencies = []
+    if plan is not None:
+        dependencies = db.execute(
+            select(Dependency).where(Dependency.plan_id == plan.id)
+        ).scalars().all()
+    waivers = db.execute(
+        select(Waiver).where(Waiver.project_id == document.project_id)
+    ).scalars().all()
+
+    content = revision.content or ""
+    fmt = (revision.format or "markdown").lower()
+    c = _Collector()
+    fm, fm_error, body, sections = _parse_markdown(content) if fmt == "markdown" else (None, None, content, [])
+    section_titles = [t for t, _ in sections]
+    section_map = {t.lower(): b for t, b in sections}
+
+    # --- Layer A: package / file -------------------------------------------
+    _layer_a(c, document=document, content=content, fmt=fmt, siblings=siblings,
+             fm=fm, fm_error=fm_error, sections=sections, schema_fields=schema_fields)
+
+    # --- Layer B: structure -------------------------------------------------
+    _layer_b(c, document=document, node=node, template_content=template_content,
+             content=content, fmt=fmt, fm=fm, fm_error=fm_error,
+             sections=sections, section_titles=section_titles, section_map=section_map)
+
+    # --- Layer C: cross-document -------------------------------------------
+    _layer_c(c, db=db, document=document, revision=revision, plan=plan, node=node,
+             body=body, sections=sections, siblings=siblings,
+             sibling_revisions=sibling_revisions, dependencies=dependencies)
+
+    # --- Layer D: source / provenance --------------------------------------
+    _layer_d(c, document=document, revision=revision, node=node,
+             content=content, body=body, source_by_id=source_by_id)
+
+    # --- Layer E: semantic advisory (heuristic, labelled) ------------------
+    if semantic_mode == "advisory":
+        _layer_e(c, body=body, sections=sections)
+
+    # --- Persist ------------------------------------------------------------
+    counts: dict[str, int] = {}
+    for f in c.findings:
+        counts[f["status"].value] = counts.get(f["status"].value, 0) + 1
+    has_blocking_fail = any(
+        f["status"] == ValidationStatus.FAIL and f["level"] == "error"
+        and f["severity"] in BLOCKING_SEVERITIES
+        for f in c.findings
+    )
+    has_any_fail = any(
+        f["status"] == ValidationStatus.FAIL and f["level"] == "error"
+        for f in c.findings
+    )
+    status = ValidationStatus.FAIL if has_any_fail else ValidationStatus.PASS
+    limitations = [
+        "Semantic findings (layer E) are heuristic advisory checks from "
+        f"ruleset {SEMANTIC_ADVISORY_RULESET_VERSION}; they are not a "
+        "language-model review and never produce a deterministic PASS.",
+    ]
+    if semantic_mode == "provider":
+        limitations.append(
+            "Provider-backed semantic review was requested; the provider "
+            "path records its model and limitations on the run when a "
+            "provider is configured."
+        )
+    else:
+        limitations.append("No AI provider is configured; no model-assisted review was performed.")
+    run = ValidationRun(
+        project_id=document.project_id, document_id=document.id,
+        target_revision_id=revision.id, target_revision_version=revision.version,
+        ruleset_version=VALIDATION_RULESET_VERSION, semantic_mode=semantic_mode,
+        status=status, summary=counts,
+        evidence={
+            "checks_run": sorted({f["rule_id"] for f in c.findings}),
+            "layers": ["A", "B", "C", "D", "E"],
+            "target_format": fmt,
+            "blocking_fail": has_blocking_fail,
+        },
+        limitations=limitations,
+        created_by_id=actor.id,
+    )
+    db.add(run)
+    db.flush()
+    for f in c.findings:
+        finding = ValidationFinding(
+            run_id=run.id, project_id=document.project_id, document_id=document.id,
+            target_revision_id=revision.id, section=f["section"], locator=f["locator"],
+            layer=f["layer"], rule_id=f["rule_id"], ruleset_version=f["ruleset_version"],
+            severity=f["severity"], status=f["status"], level=f["level"],
+            advisory=f["advisory"], message=f["message"], evidence=f["evidence"],
+            expected=f["expected"], explanation=f["explanation"],
+            recommended_action=f["recommended_action"],
+        )
+        for w in waivers:
+            if review_service.waiver_covers_finding(w, finding):
+                finding.waived_by_waiver_id = w.id
+                finding.disposition = {
+                    "status": "waived", "by": str(w.approver_id),
+                    "at": w.created_at.isoformat() if w.created_at else None,
+                    "note": w.reason,
+                }
+                break
+        db.add(finding)
+    db.flush()
+    audit_service.record_event(
+        db, event_type=AuditEventType.VALIDATION_COMPLETED, user_id=actor.id,
+        project_id=document.project_id, entity_type="validation_run",
+        entity_id=str(run.id),
+        detail={"document_id": str(document.id), "revision_id": str(revision.id),
+                "revision_version": revision.version, "status": status.value,
+                "summary": counts, "semantic_mode": semantic_mode},
+    )
+    return run
+
+
+# ---------------------------------------------------------------------------
+# Layers
+# ---------------------------------------------------------------------------
+
+def _layer_a(c, *, document, content, fmt, siblings, fm, fm_error, sections, schema_fields):
+    # Safe path: no traversal, no absolute path, no backslash, no empty segments.
+    path = document.path or ""
+    unsafe = (
+        not path or path.startswith("/") or ".." in path.split("/")
+        or "\\" in path or "//" in path or "\x00" in path
+    )
+    if unsafe:
+        c.fail(layer="A", rule_id="VAL-PATH-SAFE", severity=ValidationSeverity.CRITICAL,
+               message=f"document path '{path}' is not safe (traversal, absolute, or empty segments)",
+               evidence={"path": path},
+               expected="Paths are relative, unique, and contain no '..', backslash, or empty segment.",
+               explanation="An unsafe path could escape the package tree or collide with another file.",
+               action="Change the plan node path to a safe relative path.")
+    else:
+        dupes = [s for s in siblings if s.id != document.id and s.path == path]
+        if dupes:
+            c.fail(layer="A", rule_id="VAL-PATH-SAFE", severity=ValidationSeverity.CRITICAL,
+                   message=f"document path '{path}' is used by more than one document",
+                   evidence={"path": path, "other_document_id": str(dupes[0].id)},
+                   expected="Every document path is unique within the project.",
+                   explanation="Two documents would overwrite each other in the export package.",
+                   action="Change one of the duplicate paths in the plan.")
+        else:
+            c.passed(layer="A", rule_id="VAL-PATH-SAFE",
+                     message=f"document path '{path}' is safe and unique",
+                     evidence={"path": path})
+    ext = path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    if ext and ext not in ALLOWED_EXTENSIONS:
+        c.fail(layer="A", rule_id="VAL-FILENAME", severity=ValidationSeverity.MAJOR,
+               message=f"extension '.{ext}' is not an allowed output extension",
+               evidence={"path": path, "extension": ext},
+               expected="Extensions are one of: md, json, csv, txt.",
+               explanation="An unlisted extension cannot be packaged or rendered by the engine.",
+               action="Change the node path to an allowed extension.")
+    elif not ext:
+        c.fail(layer="A", rule_id="VAL-FILENAME", severity=ValidationSeverity.MAJOR,
+               message=f"document path '{path}' has no file extension",
+               evidence={"path": path},
+               expected="Every document path carries an allowed extension.",
+               explanation="Without an extension the file format is ambiguous.",
+               action="Add an allowed extension to the node path.")
+    else:
+        c.passed(layer="A", rule_id="VAL-FILENAME",
+                 message=f"filename extension '.{ext}' is allowed", evidence={"extension": ext})
+    # UTF-8 validity.
+    try:
+        content.encode("utf-8")
+        c.passed(layer="A", rule_id="VAL-UTF8", message="content is valid UTF-8")
+    except UnicodeEncodeError as exc:
+        c.fail(layer="A", rule_id="VAL-UTF8", severity=ValidationSeverity.CRITICAL,
+               message=f"content is not valid UTF-8: {exc}",
+               evidence={"error": str(exc)},
+               expected="Document content is valid UTF-8 text.",
+               explanation="Invalid bytes cannot be stored or exported reliably.",
+               action="Re-save the document as UTF-8.")
+    # Format-specific parse checks.
+    if fmt == "markdown":
+        if fm_error:
+            c.fail(layer="A", rule_id="VAL-MD-PARSE", severity=ValidationSeverity.MAJOR,
+                   message=f"Markdown front matter is invalid: {fm_error}",
+                   evidence={"error": fm_error},
+                   expected="YAML front matter parses as a mapping with a closing '---'.",
+                   explanation="Downstream tools read document metadata from front matter.",
+                   action="Fix the YAML front matter.")
+        else:
+            fence_count = content.count("```")
+            if fence_count % 2 != 0:
+                c.fail(layer="A", rule_id="VAL-MD-PARSE", severity=ValidationSeverity.MAJOR,
+                       message="Markdown has an unclosed fenced code block",
+                       evidence={"fence_markers": fence_count},
+                       expected="Every ``` fence is closed.",
+                       explanation="An unclosed fence swallows the rest of the document in renderers.",
+                       action="Close the fenced code block.")
+            elif not sections:
+                c.fail(layer="A", rule_id="VAL-MD-PARSE", severity=ValidationSeverity.MAJOR,
+                       message="Markdown has no '##' sections",
+                       evidence={"sections": 0},
+                       expected="A Markdown deliverable has at least one '##' section.",
+                       explanation="A section-less document cannot be checked against the plan.",
+                       action="Add the required sections from the plan node.")
+            else:
+                c.passed(layer="A", rule_id="VAL-MD-PARSE",
+                         message=f"Markdown parses: {len(sections)} section(s), front matter valid",
+                         evidence={"sections": len(sections)})
+    elif fmt == "json":
+        try:
+            data = json.loads(content)
+        except json.JSONDecodeError as exc:
+            c.fail(layer="A", rule_id="VAL-JSON-PARSE", severity=ValidationSeverity.CRITICAL,
+                   message=f"JSON does not parse: {exc}",
+                   evidence={"error": str(exc)},
+                   expected="The document is valid JSON.",
+                   explanation="Invalid JSON cannot be consumed by downstream tools.",
+                   action="Fix the JSON syntax.")
+            return
+        c.passed(layer="A", rule_id="VAL-JSON-PARSE", message="JSON parses")
+        if schema_fields:
+            problems = _check_json_against_schema(data, schema_fields)
+            if problems:
+                c.fail(layer="A", rule_id="VAL-JSON-SCHEMA", severity=ValidationSeverity.MAJOR,
+                       message="JSON does not satisfy the pinned schema: " + "; ".join(problems),
+                       evidence={"problems": problems},
+                       expected="All required schema fields are present with valid types and values.",
+                       explanation="A schema violation means the structured data does not match its contract.",
+                       action="Fix the JSON fields listed, or update the schema version.")
+            else:
+                c.passed(layer="A", rule_id="VAL-JSON-SCHEMA",
+                         message="JSON satisfies the pinned schema",
+                         evidence={"fields_checked": len(schema_fields)})
+    elif fmt == "csv":
+        try:
+            reader = csv.reader(io.StringIO(content))
+            rows = [r for r in reader if r]
+        except csv.Error as exc:
+            c.fail(layer="A", rule_id="VAL-CSV", severity=ValidationSeverity.MAJOR,
+                   message=f"CSV does not parse: {exc}",
+                   evidence={"error": str(exc)},
+                   expected="The document is valid CSV.",
+                   explanation="Invalid CSV cannot be read as a register or table.",
+                   action="Fix the CSV syntax.")
+            return
+        if not rows:
+            c.fail(layer="A", rule_id="VAL-CSV", severity=ValidationSeverity.MAJOR,
+                   message="CSV is empty (no header row)",
+                   evidence={"rows": 0},
+                   expected="A CSV document has a header row and at least one data row.",
+                   explanation="An empty CSV carries no register data.",
+                   action="Add a header row and data rows.")
+        else:
+            header_len = len(rows[0])
+            bad = [i + 1 for i, r in enumerate(rows[1:], start=1) if len(r) != header_len]
+            if bad:
+                c.fail(layer="A", rule_id="VAL-CSV", severity=ValidationSeverity.MAJOR,
+                       message=f"CSV rows {bad} do not match the header column count ({header_len})",
+                       evidence={"header_columns": header_len, "bad_rows": bad},
+                       expected="Every data row has the same number of columns as the header.",
+                       explanation="Ragged rows break register imports.",
+                       action="Fix the column count of the listed rows.")
+            else:
+                c.passed(layer="A", rule_id="VAL-CSV",
+                         message=f"CSV valid: {len(rows) - 1} data row(s), {header_len} column(s)",
+                         evidence={"rows": len(rows) - 1, "columns": header_len})
+
+
+def _layer_b(c, *, document, node, template_content, content, fmt, fm, fm_error,
+             sections, section_titles, section_map):
+    if fmt != "markdown":
+        return
+    # Required sections (+ order) from the plan node.
+    required = list((node.required_sections or []) if node is not None else [])
+    if required:
+        lowered = [t.lower() for t in section_titles]
+        missing = [r for r in required if r.lower() not in lowered]
+        for r in missing:
+            c.fail(layer="B", rule_id="VAL-REQUIRED-SECTIONS", severity=ValidationSeverity.MAJOR,
+                   message=f"required section '{r}' is missing",
+                   section=r,
+                   evidence={"required": required, "present": section_titles},
+                   expected=f"All required sections are present: {', '.join(required)}.",
+                   explanation="The plan node declares this section mandatory for this document.",
+                   action=f"Add section '{r}' (generate, regenerate the section, or revise).")
+        if not missing:
+            present_in_order = [t for t in section_titles if t.lower() in [r.lower() for r in required]]
+            expected_order = [r for r in required if r.lower() in lowered]
+            if [t.lower() for t in present_in_order] != [r.lower() for r in expected_order]:
+                c.fail(layer="B", rule_id="VAL-SECTION-ORDER", severity=ValidationSeverity.MAJOR,
+                       message="required sections are present but out of order",
+                       evidence={"present_order": present_in_order, "expected_order": expected_order},
+                       expected="Required sections appear in the plan order: " + ", ".join(required) + ".",
+                       explanation="Section order is part of the document contract.",
+                       action="Reorder the sections to match the plan.")
+            else:
+                c.passed(layer="B", rule_id="VAL-REQUIRED-SECTIONS",
+                         message=f"all {len(required)} required section(s) present and in order",
+                         evidence={"required": required})
+    # Required front matter (template-declared, else the default set).
+    fm_required = (template_content or {}).get("front_matter_required") or DEFAULT_FRONT_MATTER_REQUIRED
+    if fm is None:
+        if fm_error:
+            c.fail(layer="B", rule_id="VAL-FRONT-MATTER", severity=ValidationSeverity.CRITICAL,
+                   message=f"required metadata is unreadable: {fm_error}",
+                   evidence={"error": fm_error},
+                   expected="Valid YAML front matter with all required fields.",
+                   explanation="Front matter carries the document's identity and provenance.",
+                   action="Repair the front matter block.")
+    else:
+        missing_fm = [
+            f for f in fm_required
+            if f not in fm or (fm[f] in (None, "") and f not in FRONT_MATTER_NULLABLE)
+        ]
+        if missing_fm:
+            c.fail(layer="B", rule_id="VAL-FRONT-MATTER", severity=ValidationSeverity.MAJOR,
+                   message=f"front matter is missing required fields: {', '.join(missing_fm)}",
+                   evidence={"missing": missing_fm, "present": sorted(fm.keys())},
+                   expected="Front matter contains: " + ", ".join(fm_required) + ".",
+                   explanation="Missing metadata breaks the document index and manifest.",
+                   action="Populate the missing front matter fields.")
+        else:
+            c.passed(layer="B", rule_id="VAL-FRONT-MATTER",
+                     message="all required front matter fields are present",
+                     evidence={"fields": fm_required})
+    # Unresolved mandatory placeholders. Only the bracketed marker
+    # form counts: the Provenance section documents the marker
+    # vocabulary in plain words ("Markers: NEEDS_INPUT, ..."), which
+    # is not an unresolved placeholder.
+    needs = content.count("[NEEDS_INPUT]")
+    unresolved = content.count("[UNRESOLVED_REFERENCE]")
+    if needs or unresolved:
+        c.fail(layer="B", rule_id="VAL-PLACEHOLDER", severity=ValidationSeverity.MAJOR,
+               message=f"unresolved mandatory placeholders: {needs} NEEDS_INPUT, {unresolved} UNRESOLVED_REFERENCE",
+               evidence={"NEEDS_INPUT": needs, "UNRESOLVED_REFERENCE": unresolved},
+               expected="No mandatory placeholder remains unresolved in a releasable document.",
+               explanation="Placeholders mark information the document still lacks; shipping them "
+                           "would present gaps as content.",
+               action="Supply the missing information (revise the section) or mark it explicitly out of scope.")
+    else:
+        c.passed(layer="B", rule_id="VAL-PLACEHOLDER", message="no unresolved mandatory placeholders")
+    # Required tables / data blocks, when the template configures them.
+    required_tables = (template_content or {}).get("required_tables") or []
+    for table_spec in required_tables:
+        title = table_spec if isinstance(table_spec, str) else table_spec.get("section", "")
+        body_text = section_map.get((title or "").lower(), "")
+        if "|" not in body_text:
+            c.fail(layer="B", rule_id="VAL-DATA-BLOCK", severity=ValidationSeverity.MODERATE,
+                   message=f"required table/data block is missing in section '{title}'",
+                   section=title,
+                   evidence={"section": title},
+                   expected=f"Section '{title}' contains a Markdown table.",
+                   explanation="The template declares a data block mandatory for this section.",
+                   action=f"Add the required table to section '{title}'.")
+    # Length limits, when the template configures them.
+    formatting = (template_content or {}).get("formatting") or {}
+    max_chars = formatting.get("max_length_chars")
+    if isinstance(max_chars, int) and len(content) > max_chars:
+        c.fail(layer="B", rule_id="VAL-LENGTH", severity=ValidationSeverity.MODERATE,
+               message=f"document is {len(content)} characters, over the configured limit of {max_chars}",
+               evidence={"length_chars": len(content), "limit_chars": max_chars},
+               expected=f"Document length is at most {max_chars} characters.",
+               explanation="Length limits keep documents within their intended scope.",
+               action="Shorten the document or raise the configured limit.")
+
+
+def _layer_c(c, *, db, document, revision, plan, node, body, sections, siblings,
+             sibling_revisions, dependencies):
+    known_doc_ids = {s.document_id for s in siblings}
+    known_paths = {s.path for s in siblings}
+    # Document-ID references must resolve.
+    refs = sorted(set(_DOC_ID_RE.findall(body or "")))
+    unresolvable = [r for r in refs if r not in known_doc_ids]
+    if unresolvable:
+        c.fail(layer="C", rule_id="VAL-REF-RESOLVES", severity=ValidationSeverity.MAJOR,
+               message=f"document references do not resolve: {', '.join(unresolvable)}",
+               evidence={"unresolved": unresolvable, "known": sorted(known_doc_ids)},
+               expected="Every DOC-xxx reference names a document in this project.",
+               explanation="A dangling reference points the reader at a document that does not exist.",
+               action="Fix the reference or add the missing document to the plan.")
+    else:
+        c.passed(layer="C", rule_id="VAL-REF-RESOLVES",
+                 message=f"all {len(refs)} document reference(s) resolve" if refs else "no document references to resolve",
+                 evidence={"references": refs})
+    # Internal Markdown links to .md files must resolve to a plan path.
+    link_targets = [t for t in _LINK_RE.findall(body or "") if t.endswith(".md") and not t.startswith("http")]
+    bad_links = [t for t in link_targets if t not in known_paths and t.split("/")[-1] not in {p.split("/")[-1] for p in known_paths}]
+    if bad_links:
+        c.fail(layer="C", rule_id="VAL-REF-RESOLVES", severity=ValidationSeverity.MAJOR,
+               message=f"internal links do not resolve: {', '.join(sorted(set(bad_links)))}",
+               evidence={"unresolved_links": sorted(set(bad_links)), "known_paths": sorted(known_paths)},
+               expected="Every internal link points at a document path in this project.",
+               explanation="Broken internal links break navigation of the package.",
+               action="Fix the link target or add the missing document.")
+    # Terminology conflicts: same term, different definition.
+    own_terms = _extract_glossary(sections)
+    for sib in siblings:
+        if sib.id == document.id:
+            continue
+        sib_rev = sibling_revisions.get(sib.id)
+        if sib_rev is None:
+            continue
+        _, _, _, sib_sections = _parse_markdown(sib_rev.content or "")
+        sib_terms = _extract_glossary(sib_sections)
+        for term, definition in own_terms.items():
+            if term in sib_terms and sib_terms[term] != definition:
+                c.fail(layer="C", rule_id="VAL-TERM-CONFLICT", severity=ValidationSeverity.MAJOR,
+                       message=f"terminology conflict: '{term}' is defined differently in "
+                               f"'{document.title}' and '{sib.title}'",
+                       section="Definitions",
+                       evidence={"term": term, "this_definition": definition,
+                                 "other_document": sib.document_id, "other_definition": sib_terms[term]},
+                       expected="One term has one canonical definition across the package.",
+                       explanation="Conflicting definitions make the package contradict itself.",
+                       action=f"Agree one definition of '{term}' and update both documents.")
+    # Labelled-date conflicts: same label, different value.
+    own_dates = _extract_labelled_dates(sections)
+    for sib in siblings:
+        if sib.id == document.id:
+            continue
+        sib_rev = sibling_revisions.get(sib.id)
+        if sib_rev is None:
+            continue
+        _, _, _, sib_sections = _parse_markdown(sib_rev.content or "")
+        sib_dates = _extract_labelled_dates(sib_sections)
+        for label, value in own_dates.items():
+            if label in sib_dates and sib_dates[label] != value:
+                c.fail(layer="C", rule_id="VAL-DATE-CONFLICT", severity=ValidationSeverity.MAJOR,
+                       message=f"date conflict: '{label}' is {value} here but {sib_dates[label]} in '{sib.title}'",
+                       evidence={"label": label, "this_value": value,
+                                 "other_document": sib.document_id, "other_value": sib_dates[label]},
+                       expected="One labelled date has one value across the package.",
+                       explanation="Conflicting dates make the package internally inconsistent.",
+                       action=f"Correct '{label}' in one of the two documents.")
+    if not own_terms and not own_dates:
+        c.passed(layer="C", rule_id="VAL-TERM-CONFLICT",
+                 message="no glossary terms or labelled dates to compare across documents",
+                 evidence={})
+    # Duplicate document IDs / paths across the project.
+    dup_ids = sorted({s.document_id for s in siblings if s.document_id == document.document_id and s.id != document.id})
+    dup_paths = sorted({s.path for s in siblings if s.path == document.path and s.id != document.id})
+    if dup_ids or dup_paths:
+        c.fail(layer="C", rule_id="VAL-DUP-DOC", severity=ValidationSeverity.CRITICAL,
+               message=f"duplicate document identity in project: ids={dup_ids}, paths={dup_paths}",
+               evidence={"duplicate_ids": dup_ids, "duplicate_paths": dup_paths},
+               expected="Document IDs and paths are unique within the project.",
+               explanation="Duplicates make the export index ambiguous.",
+               action="Rename the duplicate document ID or path in the plan.")
+    # Mandatory dependencies must resolve to a document with a current revision.
+    if plan is not None and node is not None:
+        node_by_id = {s.node_id: s for s in siblings}
+        for dep in dependencies:
+            if dep.source_node_id != node.node_id:
+                continue
+            upstream = node_by_id.get(dep.target_node_id)
+            if dep.mandatory and upstream is None:
+                c.fail(layer="C", rule_id="VAL-DEP-RESOLVES", severity=ValidationSeverity.MAJOR,
+                       message=f"mandatory dependency on node '{dep.target_node_id}' does not resolve to a document",
+                       evidence={"dependency": f"{dep.source_node_id} -> {dep.target_node_id}",
+                                 "type": dep.type.value if hasattr(dep.type, "value") else str(dep.type)},
+                       expected="Every mandatory dependency resolves to an existing document.",
+                       explanation="The document depends on upstream content that does not exist yet.",
+                       action="Generate the upstream document or remove the dependency.")
+            elif dep.mandatory and upstream is not None and upstream.current_revision_id is None:
+                c.fail(layer="C", rule_id="VAL-DEP-RESOLVES", severity=ValidationSeverity.MAJOR,
+                       message=f"mandatory dependency '{dep.target_node_id}' has no revision yet",
+                       evidence={"dependency": f"{dep.source_node_id} -> {dep.target_node_id}"},
+                       expected="Upstream documents have at least one revision before dependents release.",
+                       explanation="The dependency exists but has no content to depend on.",
+                       action="Generate the upstream document first.")
+            elif upstream is not None and upstream.current_revision_id is not None:
+                pinned = next(
+                    (d for d in (revision.depends_on or [])
+                     if d.get("node_id") == dep.target_node_id or d.get("document_id") == upstream.document_id),
+                    None,
+                )
+                if pinned and pinned.get("revision_version") is not None:
+                    if pinned["revision_version"] < _current_version(db, upstream):
+                        c.fail(layer="C", rule_id="VAL-STALE-DEP", severity=ValidationSeverity.MODERATE,
+                               message=f"upstream '{upstream.document_id}' has a newer revision "
+                                       f"(v{_current_version(db, upstream)}) than the one pinned here "
+                                       f"(v{pinned['revision_version']})",
+                               evidence={"upstream": upstream.document_id,
+                                         "pinned_version": pinned["revision_version"],
+                                         "current_version": _current_version(db, upstream)},
+                               expected="Dependents pin the current upstream revision, or are re-reviewed.",
+                               explanation="The upstream document changed after this document was generated.",
+                               action="Regenerate or review this document against the newer upstream revision.")
+
+
+def _current_version(db: Session, document: Document) -> int:
+    rev = db.get(DocumentRevision, document.current_revision_id) if document.current_revision_id else None
+    return rev.version if rev is not None else 0
+
+
+def _layer_d(c, *, document, revision, node, content, body, source_by_id):
+    required_sources = list((node.source_requirements or []) if node is not None else [])
+    refs = revision.source_refs or []
+    if required_sources and not refs:
+        c.fail(layer="D", rule_id="VAL-SOURCE-REQUIRED", severity=ValidationSeverity.MAJOR,
+               message="node requires source material but this revision cites no sources",
+               evidence={"source_requirements": required_sources, "source_refs": []},
+               expected="Material claims identify their sources when the plan node requires them.",
+               explanation="Without source citations the claims in this document cannot be traced.",
+               action="Regenerate with sources attached, or revise the node to drop the source requirement.")
+    elif refs:
+        missing = [r for r in refs if r.get("source_id") not in {str(s) for s in source_by_id}]
+        if missing:
+            c.fail(layer="D", rule_id="VAL-SOURCE-EXISTS", severity=ValidationSeverity.MAJOR,
+                   message=f"cited sources no longer exist in the project: {len(missing)} reference(s)",
+                   evidence={"missing_refs": missing},
+                   expected="Every cited source exists in the project with a recorded version and authority.",
+                   explanation="A citation to a deleted source cannot be verified.",
+                   action="Re-cite a current source or remove the stale reference.")
+        untrusted = [
+            r for r in refs
+            if (source_by_id.get(uuid.UUID(r["source_id"])) is not None
+                and source_by_id[uuid.UUID(r["source_id"])].authority.value == "UNTRUSTED")
+        ]
+        if untrusted:
+            c.fail(layer="D", rule_id="VAL-SOURCE-AUTHORITY", severity=ValidationSeverity.MAJOR,
+                   message=f"{len(untrusted)} cited source(s) are classified UNTRUSTED",
+                   evidence={"untrusted_refs": untrusted},
+                   expected="Material claims cite PRIMARY, REFERENCE, or CONSTRAINT sources — not UNTRUSTED ones.",
+                   explanation="UNTRUSTED sources must not support material claims.",
+                   action="Replace the UNTRUSTED source with an authoritative one, or label the claim NOT_VERIFIED.")
+        if not missing and not untrusted:
+            c.passed(layer="D", rule_id="VAL-SOURCE-EXISTS",
+                     message=f"all {len(refs)} cited source(s) exist with recorded authority",
+                     evidence={"cited": len(refs)})
+    # Unsupported assertions: factual-looking lines with no claim label.
+    if required_sources:
+        unlabeled = []
+        for line in (body or "").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or stripped.startswith("---"):
+                continue
+            if any(f"[{label}]" in stripped for label in _LABELS):
+                continue
+            if re.search(r"\b\d{4}-\d{2}-\d{2}\b|\b\d+(?:\.\d+)?\s*(?:%|seconds|minutes|users|requests)\b", stripped):
+                unlabeled.append(stripped[:160])
+        if unlabeled:
+            c.add(layer="D", rule_id="VAL-UNSUPPORTED-CLAIM", severity=ValidationSeverity.MODERATE,
+                  status=ValidationStatus.NOT_VERIFIED,
+                  message=f"{len(unlabeled)} factual-looking assertion(s) carry no source label",
+                  evidence={"examples": unlabeled[:3], "count": len(unlabeled)},
+                  expected="Material claims carry a [SOURCE_FACT] label with a locator, or are marked NOT_VERIFIED.",
+                  explanation="An unlabeled number or date reads as a verified fact; the validator "
+                              "cannot confirm it, so it is NOT_VERIFIED rather than passed.",
+                  action="Add [SOURCE_FACT] citations or mark the assertions [NOT_VERIFIED].")
+    # Inferences must be labelled.
+    unlabeled_inference = []
+    for line in (body or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if any(f"[{label}]" in stripped for label in _LABELS):
+            continue
+        if any(w in stripped.lower() for w in _INFERENCE_WORDS):
+            unlabeled_inference.append(stripped[:160])
+    if unlabeled_inference:
+        c.add(layer="D", rule_id="VAL-INFERENCE-LABEL", severity=ValidationSeverity.MINOR,
+              status=ValidationStatus.NOT_VERIFIED,
+              message=f"{len(unlabeled_inference)} inference(s) are not labelled [ASSUMPTION]/[INFERENCE]",
+              evidence={"examples": unlabeled_inference[:3], "count": len(unlabeled_inference)},
+              expected="Inferences and recommendations are labelled as such.",
+              explanation="Unlabelled inference reads as fact; it is NOT_VERIFIED, not passed.",
+              action="Label the inferences [ASSUMPTION] or [INFERENCE].")
+
+
+def _layer_e(c, *, body, sections):
+    """Heuristic semantic-advisory checks (D22). Every finding here is
+    NOT_VERIFIED and advisory — never a deterministic PASS."""
+    limitation = ("Heuristic rule only: this check reads surface text, it does "
+                  "not understand meaning. Treat the finding as a prompt for "
+                  "human review, not as a verdict.")
+    # Long sentences (clarity).
+    long_sentences = []
+    for sentence in _sentences(body or ""):
+        words = _word_count(sentence)
+        if words > 40:
+            long_sentences.append({"words": words, "text": sentence[:160]})
+    if long_sentences:
+        c.add(layer="E", rule_id="SEM-LONG-SENTENCE", severity=ValidationSeverity.MINOR,
+              status=ValidationStatus.NOT_VERIFIED, advisory=True,
+              ruleset=SEMANTIC_ADVISORY_RULESET_VERSION,
+              message=f"{len(long_sentences)} sentence(s) exceed 40 words (clarity)",
+              evidence={"advisory": True, "limitation": limitation,
+                        "examples": long_sentences[:3], "count": len(long_sentences)},
+              expected="Sentences stay short enough for the intended reader to follow.",
+              explanation="Very long sentences are harder to parse; a human should judge "
+                          "whether each one is clear.",
+              action="Consider splitting the flagged sentences.")
+    # Empty / near-empty sections (completeness).
+    thin = [(t, _word_count(b)) for t, b in sections if _word_count(b) < 10]
+    for title, words in thin:
+        c.add(layer="E", rule_id="SEM-EMPTY-SECTION", severity=ValidationSeverity.MINOR,
+              status=ValidationStatus.NOT_VERIFIED, advisory=True,
+              ruleset=SEMANTIC_ADVISORY_RULESET_VERSION,
+              message=f"section '{title}' has only {words} word(s) (completeness)",
+              section=title,
+              evidence={"advisory": True, "limitation": limitation, "words": words},
+              expected="Every section carries substantive content for its purpose.",
+              explanation="A near-empty section may be a stub the reader cannot use.",
+              action=f"Expand section '{title}' or remove it from the plan.")
+    # Undefined backticked terms (audience fit / ambiguity).
+    glossary = _extract_glossary(sections)
+    backticked = sorted(set(re.findall(r"`([^`\n]{4,60})`", body or "")))
+    undefined = [t for t in backticked if _norm(t) not in glossary and _norm(t) not in _norm(body or "")]
+    undefined = [t for t in undefined if t.strip().lower() not in ("todo", "tbd")]
+    if undefined:
+        c.add(layer="E", rule_id="SEM-UNDEFINED-TERM", severity=ValidationSeverity.MINOR,
+              status=ValidationStatus.NOT_VERIFIED, advisory=True,
+              ruleset=SEMANTIC_ADVISORY_RULESET_VERSION,
+              message=f"{len(undefined)} backticked term(s) are not defined in a glossary: {', '.join(undefined[:5])}",
+              evidence={"advisory": True, "limitation": limitation, "terms": undefined[:10]},
+              expected="Specialist terms are defined where the reader first meets them.",
+              explanation="An undefined term may confuse the intended reader.",
+              action="Define the terms in a Definitions section or remove the backticks.")
+    # Vague language (ambiguity).
+    vague_hits = []
+    for line in (body or "").splitlines():
+        low = line.strip().lower()
+        if any(w in low for w in _VAGUE_WORDS):
+            vague_hits.append(line.strip()[:160])
+    if vague_hits:
+        c.add(layer="E", rule_id="SEM-VAGUE", severity=ValidationSeverity.INFO,
+              status=ValidationStatus.NOT_VERIFIED, advisory=True,
+              ruleset=SEMANTIC_ADVISORY_RULESET_VERSION,
+              message=f"{len(vague_hits)} line(s) use vague language",
+              evidence={"advisory": True, "limitation": limitation,
+                        "examples": vague_hits[:3], "count": len(vague_hits)},
+              expected="Actionable detail names the who, what, and when.",
+              explanation="Vague wording leaves the reader guessing what to do.",
+              action="Replace vague phrases with concrete detail where it matters.")
+
+
+# ---------------------------------------------------------------------------
+# Release threshold (spec 9)
+# ---------------------------------------------------------------------------
+
+def _latest_run(db: Session, document_id: uuid.UUID) -> ValidationRun | None:
+    return db.execute(
+        select(ValidationRun).where(ValidationRun.document_id == document_id)
+        .order_by(ValidationRun.created_at.desc())
+    ).scalars().first()
+
+
+def _unwaived_blocking_findings(db: Session, run: ValidationRun) -> list[ValidationFinding]:
+    findings = db.execute(
+        select(ValidationFinding).where(ValidationFinding.run_id == run.id)
+    ).scalars().all()
+    out = []
+    for f in findings:
+        if (f.status == ValidationStatus.FAIL and f.level == "error"
+                and f.severity in BLOCKING_SEVERITIES):
+            if f.waived_by_waiver_id is None and review_service.is_finding_waived(db, finding=f) is None:
+                out.append(f)
+    return out
+
+
+def evaluate_document_readiness(db: Session, document: Document) -> dict:
+    """Blockers for ONE document becoming READY_FOR_EXPORT."""
+    blockers: list[dict] = []
+    plan = db.get(DocumentPlan, document.plan_id) if document.plan_id else None
+    node = None
+    if plan is not None:
+        node = db.execute(
+            select(DocumentNode).where(
+                DocumentNode.plan_id == plan.id, DocumentNode.node_id == document.node_id
+            )
+        ).scalar_one_or_none()
+    if document.current_revision_id is None:
+        blockers.append({
+            "type": "missing_revision", "severity": "CRITICAL",
+            "document_id": str(document.id), "node_id": document.node_id,
+            "message": f"document '{document.title}' has no revision yet",
+        })
+        return {"ready": False, "blockers": blockers, "document_id": str(document.id)}
+    revision = db.get(DocumentRevision, document.current_revision_id)
+    run = _latest_run(db, document.id)
+    if run is None:
+        blockers.append({
+            "type": "not_validated", "severity": "MAJOR",
+            "document_id": str(document.id), "node_id": document.node_id,
+            "message": f"document '{document.title}' has never been validated",
+        })
+    elif run.target_revision_id != document.current_revision_id:
+        blockers.append({
+            "type": "stale_validation", "severity": "MAJOR",
+            "document_id": str(document.id), "node_id": document.node_id,
+            "message": f"latest validation run targets revision v{run.target_revision_version}, "
+                       f"but the current revision is v{revision.version}",
+            "run_id": str(run.id),
+        })
+    else:
+        for f in _unwaived_blocking_findings(db, run):
+            blockers.append({
+                "type": "validation_failure", "severity": f.severity.value,
+                "document_id": str(document.id), "node_id": document.node_id,
+                "message": f"{f.rule_id}: {f.message}",
+                "finding_id": str(f.id), "rule_id": f.rule_id,
+                "run_id": str(run.id),
+            })
+    # Mandatory dependencies resolve.
+    if plan is not None and node is not None:
+        docs_by_node = {
+            d.node_id: d for d in db.execute(
+                select(Document).where(Document.project_id == document.project_id)
+            ).scalars().all()
+        }
+        for dep in db.execute(
+            select(Dependency).where(Dependency.plan_id == plan.id)
+        ).scalars().all():
+            if dep.source_node_id != node.node_id or not dep.mandatory:
+                continue
+            upstream = docs_by_node.get(dep.target_node_id)
+            if upstream is None or upstream.current_revision_id is None:
+                blockers.append({
+                    "type": "unresolved_dependency", "severity": "CRITICAL",
+                    "document_id": str(document.id), "node_id": document.node_id,
+                    "message": f"mandatory dependency on node '{dep.target_node_id}' is unresolved",
+                })
+    # Approval on the exact current revision, when the node requires it.
+    if node is not None and node.approval_required:
+        approval = review_service.get_valid_approval_for_revision(
+            db, document=document, revision_id=document.current_revision_id)
+        if approval is None:
+            blockers.append({
+                "type": "missing_approval", "severity": "MAJOR",
+                "document_id": str(document.id), "node_id": document.node_id,
+                "message": f"document '{document.title}' (revision v{revision.version}) "
+                           "has no valid approval on its exact current revision",
+            })
+    return {"ready": not blockers, "blockers": blockers, "document_id": str(document.id)}
+
+
+def evaluate_project_readiness(db: Session, project: Project) -> dict:
+    """Blockers for the whole project becoming READY_FOR_EXPORT."""
+    plans = db.execute(
+        select(DocumentPlan).where(DocumentPlan.project_id == project.id)
+        .order_by(DocumentPlan.version.desc())
+    ).scalars().all()
+    if not plans:
+        return {"ready": False, "blockers": [{
+            "type": "missing_plan", "severity": "CRITICAL", "document_id": None,
+            "node_id": None, "message": "project has no document plan",
+        }], "documents": []}
+    plan = plans[0]
+    nodes = db.execute(
+        select(DocumentNode).where(DocumentNode.plan_id == plan.id)
+        .order_by(DocumentNode.node_id)
+    ).scalars().all()
+    docs = db.execute(
+        select(Document).where(Document.project_id == project.id)
+    ).scalars().all()
+    docs_by_node = {d.node_id: d for d in docs}
+    blockers: list[dict] = []
+    per_doc: list[dict] = []
+    for node in nodes:
+        if not node.required:
+            continue
+        doc = docs_by_node.get(node.node_id)
+        if doc is None:
+            blockers.append({
+                "type": "missing_document", "severity": "CRITICAL",
+                "document_id": None, "node_id": node.node_id,
+                "message": f"required document '{node.title}' ({node.node_id}) does not exist yet",
+            })
+            per_doc.append({"node_id": node.node_id, "title": node.title,
+                            "document_id": None, "ready": False,
+                            "blockers": ["missing_document"]})
+            continue
+        result = evaluate_document_readiness(db, doc)
+        blockers.extend(result["blockers"])
+        per_doc.append({"node_id": node.node_id, "title": node.title,
+                        "document_id": str(doc.id), "ready": result["ready"],
+                        "blockers": [b["type"] for b in result["blockers"]]})
+    return {"ready": not blockers, "blockers": blockers, "documents": per_doc,
+            "plan_id": str(plan.id), "plan_version": plan.version}
+
+
+def mark_ready_for_export(db: Session, *, document: Document, actor: User) -> Document:
+    """Set READY_FOR_EXPORT only when the release threshold passes;
+    otherwise raise 409 with the explicit blocker list."""
+    result = evaluate_document_readiness(db, document)
+    if not result["ready"]:
+        raise ConflictError(
+            "document is not ready for export: "
+            + "; ".join(b["message"] for b in result["blockers"]),
+        )
+    revision = db.get(DocumentRevision, document.current_revision_id)
+    document.status = DocumentStatus.READY_FOR_EXPORT
+    if revision is not None:
+        revision.status = DocumentStatus.READY_FOR_EXPORT
+    audit_service.record_event(
+        db, event_type=AuditEventType.DOCUMENT_READY_FOR_EXPORT, user_id=actor.id,
+        project_id=document.project_id, entity_type="document",
+        entity_id=str(document.id),
+        detail={"revision_id": str(document.current_revision_id),
+                "revision_version": revision.version if revision else None},
+    )
+    return document
