@@ -1,16 +1,17 @@
-# Status — MVP 0.3
+# Status — MVP 0.4
 
 - Repository: StrategyG/Reviewers
 - Working branch: spec-v2-universal-document-mcp
-- Product scope: universal, domain-neutral, text-document generation MCP server.
-- Specification baseline: initial architecture docs committed. The complete V2 archive is available locally but has not yet been expanded file-by-file into this repository.
-- MCP MVP 0.3: implemented project persistence, source registry, requirement registry, requirement-sensitive starter plan, dependency validation, plan approval, host-assisted generation context, explicit source selection, immutable context bundle with SHA-256, draft revision persistence, Markdown/JSON/CSV baseline validation and exact-revision approval.
-- Local unit tests: PASS — 12 tests (PYTHONPATH=src pytest -q).
+- Product: universal, domain-neutral, text-document generation MCP server.
+- MCP MVP 0.4: project persistence; source registry; requirement registry; deterministic starter planner; host-assisted custom plan intake; requirement coverage gate; dependency/path validation; plan approval; source-selected immutable context bundles; host-assisted document submission; immutable revision records; baseline format/blueprint validation; exact-revision approval.
+- Local unit tests: PASS — 15 tests (PYTHONPATH=src pytest -q).
 - Python syntax compilation: PASS (python -m py_compile src/reviewers/*.py).
-- MCP package/runtime start: NOT VERIFIED in this environment; dependency/runtime interoperability still requires CI or local install test.
+- Latest GitHub Actions run for newest commit: pending verification.
+- MCP package/runtime/client interoperability: NOT VERIFIED locally.
 - Server-side model provider gateway: NOT IMPLEMENTED.
-- Full semantic/dynamic AI planner: NOT IMPLEMENTED; current planner is deterministic and rule-based.
-- Full requirement coverage and source citation validation: NOT IMPLEMENTED.
+- Fully autonomous semantic planner: NOT IMPLEMENTED; dynamic plan proposals are host-assisted and deterministically normalized/validated.
+- Full requirement coverage/claim provenance verification: PARTIAL.
+- Cross-document semantic validation and impact analysis: NOT IMPLEMENTED.
 - Authentication/role authorization and multi-tenant isolation: NOT IMPLEMENTED.
 - Release composition and ZIP export: NOT IMPLEMENTED.
-- Full production readiness: NOT VERIFIED.
+- Production readiness: NOT VERIFIED.
