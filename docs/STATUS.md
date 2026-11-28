@@ -22,3 +22,11 @@
 - Audit found a plan MCP resource defect: `get_document_plan` was referenced by the resource handler but not imported into the MCP server module. The import was corrected and a regression test added for reading the exact plan snapshot.
 - Regression CI run 46166435104 completed successfully: MCP import check and pytest suite passed. This is evidence for the plan-resource regression fix only, not for the full V2 system.
 - Full V2 implementation and production readiness remain **NOT VERIFIED**.
+
+
+## Continued execution — Batch 2
+- Added operational traceability matrix `docs/specification_v2/GRANULAR_TRACEABILITY_BATCH2.md` (26 grouped requirements; this is not yet one-to-one traceability for every detailed spec requirement).
+- Expanded `docs/EXECUTION_PLAN.md` with implementation batches covering security, lifecycle, validation, revision impact, providers, reliability and evaluation.
+- Added preliminary `docs/SECURITY_BASELINE.md` threat model and proposed role-permission matrix.
+- Security baseline is design-only. Authentication/RBAC, isolation, and other listed controls are not asserted as implemented.
+- Production readiness remains **NOT VERIFIED**.
