@@ -14,3 +14,11 @@
 - MCP resources: overview, exact plan version, context bundle, and documents.
 - MCP prompts: brief analysis, context-bound drafting, and exact-revision review.
 - Production readiness: NOT VERIFIED.
+
+
+## V2 execution audit update (2026-11-28)
+- Added initial group-level evidence traceability audit: `docs/specification_v2/IMPLEMENTATION_TRACEABILITY_AUDIT.md`.
+- Added execution batch plan: `docs/EXECUTION_PLAN.md`.
+- Audit found a plan MCP resource defect: `get_document_plan` was referenced by the resource handler but not imported into the MCP server module. The import was corrected and a regression test added for reading the exact plan snapshot.
+- CI result for the latest regression test commit is pending at time of status update. Do not mark this fix PASS until the run completes successfully.
+- Full V2 implementation and production readiness remain **NOT VERIFIED**.
