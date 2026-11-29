@@ -236,6 +236,12 @@ class AuditEventType(str, enum.Enum):
     # unaffected — the ZIP on disk stays the source of truth).
     EXPORT_DRIVE_UPLOADED = "export.drive.uploaded"
     EXPORT_DRIVE_UPLOAD_FAILED = "export.drive.upload_failed"
+    # P6: agent-token lifecycle — a scoped MCP credential was
+    # created, revoked, or rotated (rotation audits ROTATED on the
+    # old token and CREATED on the new one).
+    AGENT_TOKEN_CREATED = "agent_token.created"
+    AGENT_TOKEN_REVOKED = "agent_token.revoked"
+    AGENT_TOKEN_ROTATED = "agent_token.rotated"
 
 
 class ValidationStatus(str, enum.Enum):

@@ -93,10 +93,12 @@ from app.core.config import settings
 from app.core.security import decode_access_token
 from app.domain.errors import UnauthorizedError
 from app.infra.db.session import SessionLocal
-from app.mcp.auth import mcp_user_context
+from app.mcp.auth import mcp_token_context, mcp_user_context
 from app.mcp.event_store import RedisEventStore
 from app.mcp.server import mcp as fastmcp_app
 from app.models.user import User
+from app.services import agent_token_service
+from app.services.agent_token_service import TOKEN_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -377,7 +379,12 @@ class McpAuthMiddleware:
 
     - No ``Authorization: Bearer <JWT>`` header, or a token that
       fails ``decode_access_token`` / names no user -> 401, before
-      the request reaches the MCP transport.
+      the request reaches the MCP transport. A bearer token with
+      the ``gde_`` prefix (P6) is an AGENT TOKEN instead: it is
+      looked up by its SHA-256 hash — unknown, revoked, or expired
+      -> 401 — and authenticates as the token's owner, with the
+      token's id bound alongside the user id so ``_session()`` can
+      enforce its scopes per tool.
     - A request carrying an ``mcp-session-id`` is checked against
       the recorded owner of that session (see module docstring,
       point 2): unknown session -> 401 (re-initialize), owner
@@ -410,27 +417,58 @@ class McpAuthMiddleware:
             await _respond_json(
                 scope, send, 401, {"detail": "missing bearer token"})
             return
-        try:
-            payload = decode_access_token(token)
-            user_id = uuid.UUID(payload["sub"])
-        except (UnauthorizedError, KeyError, ValueError, AttributeError):
-            await _respond_json(
-                scope, send, 401, {"detail": "invalid access token"})
-            return
-        db = SessionLocal()
-        try:
-            user = db.get(User, user_id)
-            if user is None:
+        token_id: uuid.UUID | None = None
+        if token.startswith(TOKEN_PREFIX):
+            # P6: an agent token authenticates as its owner; the
+            # token id is bound alongside the user id so _session()
+            # can enforce the token's scopes per tool.
+            db = SessionLocal()
+            try:
+                agent_token = agent_token_service.authenticate_token(
+                    db, secret=token)
+                if agent_token is None:
+                    await _respond_json(
+                        scope, send, 401, {"detail": "invalid agent token"})
+                    return
+                user_id = agent_token.user_id
+                token_id = agent_token.id
+                try:
+                    agent_token_service.touch_token(db, token=agent_token)
+                    db.commit()
+                except Exception:
+                    # last_used_at is best-effort: a failed touch
+                    # must never break an authenticated request.
+                    db.rollback()
+                    logger.warning(
+                        "mcp agent token: last_used_at update failed",
+                        exc_info=True)
+            finally:
+                # Closed BEFORE dispatch, same as the JWT path: a
+                # long-lived GET SSE stream must not hold a database
+                # connection open for its whole lifetime.
+                db.close()
+        else:
+            try:
+                payload = decode_access_token(token)
+                user_id = uuid.UUID(payload["sub"])
+            except (UnauthorizedError, KeyError, ValueError, AttributeError):
                 await _respond_json(
                     scope, send, 401, {"detail": "invalid access token"})
                 return
-            user_id_str = str(user.id)
-        finally:
-            # The session is closed BEFORE dispatch: a long-lived GET
-            # SSE stream must not hold a database connection open for
-            # its whole lifetime. Tools load their own user row; only
-            # the id is needed from here on.
-            db.close()
+            db = SessionLocal()
+            try:
+                user = db.get(User, user_id)
+                if user is None:
+                    await _respond_json(
+                        scope, send, 401, {"detail": "invalid access token"})
+                    return
+            finally:
+                # The session is closed BEFORE dispatch: a long-lived GET
+                # SSE stream must not hold a database connection open for
+                # its whole lifetime. Tools load their own user row; only
+                # the id is needed from here on.
+                db.close()
+        user_id_str = str(user_id)
         session_id = headers.get(b"mcp-session-id")
         if session_id is not None:
             session_id_str = session_id.decode("latin-1")
@@ -447,7 +485,7 @@ class McpAuthMiddleware:
                 return
             _refresh_owner(session_id_str, user_id_str)
             is_delete = scope.get("method") == "DELETE"
-            with mcp_user_context(user_id):
+            with mcp_user_context(user_id), mcp_token_context(token_id):
                 await self.app(scope, receive, send)
             if is_delete:
                 _drop_owner(session_id_str)
@@ -461,7 +499,7 @@ class McpAuthMiddleware:
                         _record_owner(value.decode("latin-1"), user_id_str)
             await send(message)
 
-        with mcp_user_context(user_id):
+        with mcp_user_context(user_id), mcp_token_context(token_id):
             await self.app(scope, receive, capturing_send)
 
 

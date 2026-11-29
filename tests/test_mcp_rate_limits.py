@@ -31,11 +31,12 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import settings
-from app.domain.enums import AuditEventType
+from app.domain.enums import AuditEventType, GenerationJobStatus
 from app.infra.providers.registry import register_adapter
 from app.models.audit import AuditEvent
 from app.models.provider_usage import ProviderUsage
 from app.services import job_queue
+from app.worker import process_next
 from tests.conftest import TestSessionLocal
 from tests.test_mcp_batch import (
     _as_mcp_user,
@@ -202,13 +203,22 @@ def test_token_budget_hard_stop_no_second_provider_call(
     monkeypatch.setattr(settings, "mcp_provider_tokens_per_day_per_project", 10)
     node_id = plan["nodes"][0]["node_id"]
 
-    async def _body(session):
+    async def _first(session):
         document_id = await _create_doc(session, plan["id"], node_id)
         out = await _call(session, "generate_document", {
             "document_id": document_id, "engine": "provider",
             "provider_name": "test-only-usage",
         })
-        assert out["job"]["status"] == "SUCCEEDED", out["job"]
+        # P3 async-first: with a queue the call returns QUEUED; the
+        # real worker completes it (budget check passes: used 0/10).
+        assert out["job"]["status"] == "QUEUED", out["job"]
+        return document_id, out["job"]["id"]
+
+    document_id, job_id = _run(_session_body(_first))
+    assert process_next(fake_redis, timeout=1) is True
+    assert _job_row(job_id).status == GenerationJobStatus.SUCCEEDED
+
+    async def _second(session):
         err = await _call_err(session, "generate_document", {
             "document_id": document_id, "engine": "provider",
             "provider_name": "test-only-usage",
@@ -216,7 +226,10 @@ def test_token_budget_hard_stop_no_second_provider_call(
         assert "[rate_limited]" in err, err
         return err
 
-    err = _run(_session_body(_body))
+    # P3/P4 pre-flight: the budget is already spent (used 10/10),
+    # so the second call is refused synchronously — never queued,
+    # provider never called again.
+    err = _run(_session_body(_second))
     assert stub.calls == 1, "second generation must not call the provider"
     rows = _usage_rows(project["id"])
     assert len(rows) == 1
@@ -248,14 +261,23 @@ def test_token_budget_off_by_default_allows_repeated_provider_calls(
 
     async def _body(session):
         document_id = await _create_doc(session, plan["id"], node_id)
+        job_ids = []
         for _ in range(2):
             out = await _call(session, "generate_document", {
                 "document_id": document_id, "engine": "provider",
                 "provider_name": "test-only-usage",
             })
-            assert out["job"]["status"] == "SUCCEEDED", out["job"]
+            # P3 async-first: with a queue each call returns QUEUED;
+            # the worker completes both (no budget is configured).
+            assert out["job"]["status"] == "QUEUED", out["job"]
+            job_ids.append(out["job"]["id"])
+        return job_ids
 
-    _run(_session_body(_body))
+    job_ids = _run(_session_body(_body))
+    for _ in job_ids:
+        assert process_next(fake_redis, timeout=1) is True
+    for job_id in job_ids:
+        assert _job_row(job_id).status == GenerationJobStatus.SUCCEEDED
     assert stub.calls == 2
     rows = _usage_rows(project["id"])
     assert len(rows) == 2

@@ -35,6 +35,8 @@ Rules enforced here (not in routes):
 
 from __future__ import annotations
 
+import concurrent.futures
+import logging
 import re
 import time
 import uuid
@@ -64,6 +66,7 @@ from app.domain.errors import (
     ValidationError,
 )
 from app.infra.providers.registry import resolve_adapter
+from app.infra.db.session import SessionLocal
 from app.models.dead_letter import DeadLetterJob
 from app.models.document import Document, DocumentRevision
 from app.models.job import GenerationJob
@@ -73,9 +76,33 @@ from app.models.user import User
 from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, style as style_service, template_service
 from app.services.context_service import assemble_context
 
+logger = logging.getLogger(__name__)
+
 _MAX_ATTEMPTS_DEFAULT = 3
 # Dependency types that force generation order (target before source).
 _ORDERING_DEP_TYPES = {"REQUIRES", "DERIVES_FROM", "INFORMS"}
+
+# P3: synchronous generations run in a worker thread so the calling
+# transport can stop waiting at ``mcp_sync_generation_timeout_seconds``
+# while the thread finishes the job in-process. A small shared pool
+# (not one executor per call): several backgrounded generations may
+# be in flight at once, each with its own DB session. Threads are
+# non-daemon — a process exit waits for in-flight generations, which
+# is the honest behaviour for a server (a worker thread is never
+# killed mid-revision).
+_SYNC_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="gde-sync-gen",
+)
+
+# HTTP statuses for errors reconstructed from a finished job row
+# (the row stores code + message, not the status — see
+# ``_error_from_job``).
+_JOB_ERROR_STATUSES = {
+    "provider_not_configured": 503, "provider_error": 503,
+    "provider_timeout": 503, "rate_limited": 429,
+    "validation_error": 422, "conflict": 409, "not_found": 404,
+    "forbidden": 403, "worker_error": 500,
+}
 
 
 def _audit(db, *, event_type, actor, project_id, entity_type, entity_id, detail):
@@ -630,6 +657,10 @@ def _fail_job(db: Session, *, job: GenerationJob, actor: User, project_id: uuid.
            entity_type="generation_job", entity_id=job.id,
            detail={"error_code": error.code, "message": error.message, "attempts": job.attempts})
     db.commit()
+    # P3: a SINGLE job's terminal state is now pushed (P2) like a
+    # batch job's — before this, only polling could see it, because
+    # the batch choke point in _run_batch_sync never runs for singles.
+    job_events.publish_terminal_event(job)
 
 
 def _succeed_job(db: Session, *, job: GenerationJob, actor: User, project_id: uuid.UUID) -> None:
@@ -640,24 +671,187 @@ def _succeed_job(db: Session, *, job: GenerationJob, actor: User, project_id: uu
            detail={"result_revision_id": str(job.result_revision_id) if job.result_revision_id else None,
                    "attempts": job.attempts})
     db.commit()
+    # P3: see _fail_job — SINGLE jobs publish their terminal event too.
+    job_events.publish_terminal_event(job)
 
 
-def generate_single(
+# ---------------------------------------------------------------------------
+# P3: synchronous runs behind a timeout guard
+# ---------------------------------------------------------------------------
+
+def _error_from_job(job: GenerationJob) -> DomainError:
+    """Rebuild the caller's error from a finished job row (the row
+    stores code + message, not the HTTP status). Used when a guarded
+    run finished between the timeout and the caller's re-read: the
+    caller reports the real outcome instead of a stale background."""
+    code = job.error_code or "generation_failed"
+    return DomainError(
+        job.error_message or f"generation failed ({code})",
+        code=code, status_code=_JOB_ERROR_STATUSES.get(code, 500),
+    )
+
+
+def _mark_backgrounded(db: Session, *, job: GenerationJob) -> GenerationJob:
+    """Mark a still-RUNNING job as backgrounded: the calling
+    transport stopped waiting, the worker thread keeps the job. Only
+    the ``parameters`` column is written, so a status the thread
+    committed concurrently is never clobbered. Returns the refreshed job."""
+    db.refresh(job)
+    if job.status in (GenerationJobStatus.SUCCEEDED, GenerationJobStatus.FAILED,
+                      GenerationJobStatus.PAUSED, GenerationJobStatus.CANCELLED):
+        return job
+    params = dict(job.parameters or {})
+    params["backgrounded"] = True
+    job.parameters = params
+    db.commit()
+    db.refresh(job)
+    return job
+
+
+def _fail_stuck_job(db: Session, *, job_id: uuid.UUID, error: Exception) -> None:
+    """Last resort for a background thread that raised outside the
+    per-item handling: mark the job FAILED (``worker_error``) instead
+    of leaving it RUNNING forever — a FAILED job can be resumed, a
+    stuck RUNNING one cannot. Best-effort; never raises."""
+    try:
+        db.rollback()
+        job = db.get(GenerationJob, job_id)
+        if job is None or job.status != GenerationJobStatus.RUNNING:
+            return
+        job.status = GenerationJobStatus.FAILED
+        job.error_code = "worker_error"
+        job.error_message = f"background sync run failed: {error}"
+        job.finished_at = _utcnow()
+        db.commit()
+        job_events.publish_terminal_event(job)
+    except Exception:
+        logger.exception("could not fail stuck job %s", job_id)
+    logger.exception("background sync run of job %s failed", job_id)
+
+
+def _run_batch_job_thread(job_id: uuid.UUID) -> None:
+    """Thread entry for a guarded BATCH sync run: own session, the
+    exact worker entry point (``run_batch_job``) — pause / resume /
+    checkpoint semantics are identical to the worker's."""
+    db = SessionLocal()
+    try:
+        run_batch_job(db, job_id=job_id)
+    except Exception as exc:  # noqa: BLE001 - a stuck RUNNING job is worse
+        _fail_stuck_job(db, job_id=job_id, error=exc)
+    finally:
+        db.close()
+
+
+def _run_single_job_thread(job_id: uuid.UUID) -> None:
+    """Thread entry for a guarded SINGLE sync run: own session, the
+    job row is the whole call (mode / instruction / pins live in the
+    row + parameters, like the worker reconstructs a batch job)."""
+    db = SessionLocal()
+    try:
+        job = db.get(GenerationJob, job_id)
+        if job is None:
+            return
+        plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
+        project = db.get(Project, job.project_id)
+        actor = db.get(User, job.created_by_id)
+        if plan is None or project is None or actor is None:
+            job.status = GenerationJobStatus.FAILED
+            job.error_code = "worker_error"
+            job.error_message = "single job's plan, project, or creator no longer exists"
+            job.finished_at = _utcnow()
+            db.commit()
+            job_events.publish_terminal_event(job)
+            return
+        node = next((n for n in plan.nodes if n.node_id == job.node_ids[0]), None)
+        if node is None:
+            job.status = GenerationJobStatus.FAILED
+            job.error_code = "worker_error"
+            job.error_message = "single job's plan node no longer exists"
+            job.finished_at = _utcnow()
+            db.commit()
+            job_events.publish_terminal_event(job)
+            return
+        params = job.parameters or {}
+        # The exact project state the creation call saw (stored in
+        # parameters by _create_single_job); the plan-status
+        # reconstruction is only a fallback for rows written before
+        # this field existed.
+        try:
+            previous_state = ProjectState(params["previous_state"])
+        except (KeyError, ValueError):
+            previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
+                              else ProjectState.PLAN_DRAFT)
+        _run_single_job(
+            db, job=job, project=project, plan=plan, node=node, actor=actor,
+            mode=job.mode, engine=job.engine, provider_name=job.provider_name,
+            instruction=job.instruction,
+            section=params.get("section"), target_format=params.get("target_format"),
+            target_revision_id=uuid.UUID(params["target_revision_id"])
+            if params.get("target_revision_id") else None,
+            template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
+            template_version=params.get("template_version"),
+            schema_id=uuid.UUID(params["schema_id"]) if params.get("schema_id") else None,
+            schema_version=params.get("schema_version"),
+            allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
+            style=params.get("style"), provider_feedback=params.get("provider_feedback"),
+            previous_state=previous_state,
+        )
+    except Exception as exc:  # noqa: BLE001 - see _run_batch_job_thread
+        _fail_stuck_job(db, job_id=job_id, error=exc)
+    finally:
+        db.close()
+
+
+def _run_batch_sync_guarded(db: Session, *, job: GenerationJob) -> GenerationJob:
+    """Run a BATCH job's synchronous execution in a worker thread,
+    waiting at most ``mcp_sync_generation_timeout_seconds``. Returns
+    the job refreshed from the database: terminal when the run
+    finished in time, RUNNING + ``parameters.backgrounded=true``
+    when the thread is still working — the thread finishes the job
+    in-process and the caller polls ``get_job``. The job row MUST be
+    committed before calling this (the thread loads it fresh)."""
+    timeout = settings.mcp_sync_generation_timeout_seconds
+    future = _SYNC_EXECUTOR.submit(_run_batch_job_thread, job.id)
+    try:
+        future.result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        pass  # the thread keeps the job; result below
+    db.refresh(job)
+    if job.status in (GenerationJobStatus.SUCCEEDED, GenerationJobStatus.FAILED,
+                      GenerationJobStatus.PAUSED, GenerationJobStatus.CANCELLED):
+        return job
+    if job.status == GenerationJobStatus.QUEUED:
+        # The guard thread is this job's worker: report RUNNING, like
+        # _run_batch_sync does first. Without this, a timeout of 0
+        # (or a thread not yet scheduled) returns the job still
+        # QUEUED with backgrounded=true — which reads as "waiting
+        # for a worker" when a thread is already committed to it.
+        job.status = GenerationJobStatus.RUNNING
+        db.commit()
+        db.refresh(job)
+        if job.status in (GenerationJobStatus.SUCCEEDED, GenerationJobStatus.FAILED,
+                          GenerationJobStatus.PAUSED, GenerationJobStatus.CANCELLED):
+            return job
+    return _mark_backgrounded(db, job=job)
+
+
+def _create_single_job(
     db: Session, *, project: Project, plan: DocumentPlan, node: DocumentNode,
-    actor: User, mode: GenerationMode = GenerationMode.CREATE,
-    engine: GenerationEngine = GenerationEngine.TEMPLATE,
-    provider_name: str | None = None, instruction: str | None = None,
-    section: str | None = None, target_format: str | None = None,
-    target_revision_id: uuid.UUID | None = None,
-    template_id: uuid.UUID | None = None, template_version: int | None = None,
-    schema_id: uuid.UUID | None = None, schema_version: int | None = None,
-    allow_unapproved_plan: bool = False,
-    style: dict | None = None, provider_feedback: list | None = None,
-) -> tuple[GenerationJob, DocumentRevision | None, DomainError | None]:
-    """Run one single-document generation. Returns (job, revision,
-    error): on failure ``revision`` is None and ``error`` carries the
-    failure (the job row is FAILED and committed). Never raises for a
-    generation failure — the route maps the returned error to HTTP."""
+    actor: User, mode: GenerationMode, engine: GenerationEngine,
+    provider_name: str | None, instruction: str | None,
+    section: str | None, target_format: str | None,
+    target_revision_id: uuid.UUID | None,
+    template_id: uuid.UUID | None, template_version: int | None,
+    schema_id: uuid.UUID | None, schema_version: int | None,
+    allow_unapproved_plan: bool, style: dict | None,
+    provider_feedback: list | None,
+) -> tuple[GenerationJob, ProjectState]:
+    """Create the SINGLE job row (RUNNING) + GENERATION_STARTED audit
+    and mark the project GENERATING. Committed on return — a guard
+    thread may load the row immediately after. The row carries the
+    whole call (mode / pins / provider feedback in ``parameters``),
+    so the thread reconstructs it exactly like the worker does for a
+    batch job."""
     previous_state = project.state
     job = GenerationJob(
         project_id=project.id, kind=GenerationJobKind.SINGLE, mode=mode,
@@ -669,11 +863,14 @@ def generate_single(
                 "error": None, "attempts": 0}],
         parameters={"allow_unapproved_plan": allow_unapproved_plan,
                     "section": section, "target_format": target_format,
+                    "target_revision_id": str(target_revision_id) if target_revision_id else None,
                     "template_id": str(template_id) if template_id else None,
                     "template_version": template_version,
                     "schema_id": str(schema_id) if schema_id else None,
                     "schema_version": schema_version,
-                    "style": style},
+                    "style": style, "provider_feedback": provider_feedback,
+                    # P3: the guard thread restores exactly this state.
+                    "previous_state": previous_state.value},
         instruction=instruction, attempts=0,
         max_attempts=settings.generation_max_attempts,
         created_by_id=actor.id, started_at=_utcnow(),
@@ -686,6 +883,24 @@ def generate_single(
     if project.state != ProjectState.ARCHIVED:
         project.state = ProjectState.GENERATING
     db.commit()
+    return job, previous_state
+
+
+def _run_single_job(
+    db: Session, *, job: GenerationJob, project: Project, plan: DocumentPlan,
+    node: DocumentNode, actor: User, mode: GenerationMode,
+    engine: GenerationEngine, provider_name: str | None,
+    instruction: str | None, section: str | None, target_format: str | None,
+    target_revision_id: uuid.UUID | None,
+    template_id: uuid.UUID | None, template_version: int | None,
+    schema_id: uuid.UUID | None, schema_version: int | None,
+    allow_unapproved_plan: bool, style: dict | None,
+    provider_feedback: list | None, previous_state: ProjectState,
+) -> tuple[DocumentRevision | None, DomainError | None]:
+    """Run one single-document generation against an existing job
+    row. Returns (revision, error): on failure ``revision`` is None
+    and ``error`` carries the failure (the job row is FAILED and
+    committed). Never raises for a generation failure."""
     try:
         revision = _generate_one(
             db, project=project, plan=plan, node=node, actor=actor, job=job,
@@ -704,7 +919,7 @@ def generate_single(
         if project.state == ProjectState.GENERATING:
             project.state = previous_state
             db.commit()
-        return job, None, exc
+        return None, exc
     job.items = [{**job.items[0], "status": "SUCCEEDED",
                   "revision_id": str(revision.id), "revision_version": revision.version,
                   "attempts": job.attempts}]
@@ -713,7 +928,120 @@ def generate_single(
         project.state = previous_state
         db.commit()
     db.refresh(job)
-    return job, revision, None
+    return revision, None
+
+
+def generate_single(
+    db: Session, *, project: Project, plan: DocumentPlan, node: DocumentNode,
+    actor: User, mode: GenerationMode = GenerationMode.CREATE,
+    engine: GenerationEngine = GenerationEngine.TEMPLATE,
+    provider_name: str | None = None, instruction: str | None = None,
+    section: str | None = None, target_format: str | None = None,
+    target_revision_id: uuid.UUID | None = None,
+    template_id: uuid.UUID | None = None, template_version: int | None = None,
+    schema_id: uuid.UUID | None = None, schema_version: int | None = None,
+    allow_unapproved_plan: bool = False,
+    style: dict | None = None, provider_feedback: list | None = None,
+    run_async: bool | None = None,
+) -> tuple[GenerationJob, DocumentRevision | None, DomainError | None]:
+    """Run one single-document generation. Returns (job, revision,
+    error).
+
+    P3 — async-first (``run_async=None`` follows the queue, like
+    ``generate_batch``): with a Redis queue available the work is a
+    QUEUED BATCH job for the one node (mode / section / target
+    revision / style / provider feedback travel in
+    ``job.parameters``; the worker runs it) and this call returns
+    ``(job, None, None)`` immediately — poll ``get_job``. With
+    ``run_async=True`` an enqueue failure falls back to the
+    synchronous run below, exactly like ``generate_batch``.
+
+    The synchronous run executes in a worker thread with its own
+    session and is waited on for at most
+    ``mcp_sync_generation_timeout_seconds``: past the timeout this
+    returns ``(job RUNNING, None, None)`` with
+    ``job.parameters.backgrounded=true`` — the thread finishes the
+    job in-process and the caller polls ``get_job``. A job that
+    finished between the timeout and the re-read is reported by its
+    real outcome, never as backgrounded. On failure ``revision`` is
+    None and ``error`` carries the failure (the job row is FAILED
+    and committed). Never raises for a generation failure — the
+    route maps the returned error to HTTP. Callers that need the
+    revision in the same call (REST, self-validation, provider
+    feedback) pass ``run_async=False``.
+
+    P3/P4 — an ALREADY-exhausted provider token budget is refused
+    synchronously, before any job is queued or any provider is
+    resolved: the call returns ``(job FAILED, None, rate_limited)``
+    exactly as the pre-P3 sync path behaved. Only the
+    already-exhausted case is refused here — queueing a job that
+    can only fail the same way would waste a worker delivery and
+    hide the refusal behind a poll. A budget that runs out
+    mid-generation is still enforced by the in-run check in
+    ``_generate_one`` (worker or guard thread)."""
+    if engine == GenerationEngine.PROVIDER:
+        # P3/P4 pre-flight: the budget check is a cheap DB read and
+        # makes no provider call — see provider_usage docstring.
+        try:
+            provider_usage.check_token_budget(
+                db, project_id=project.id, actor_id=actor.id)
+        except DomainError as exc:
+            job, previous_state = _create_single_job(
+                db, project=project, plan=plan, node=node, actor=actor,
+                mode=mode, engine=engine, provider_name=provider_name,
+                instruction=instruction, section=section,
+                target_format=target_format,
+                target_revision_id=target_revision_id,
+                template_id=template_id, template_version=template_version,
+                schema_id=schema_id, schema_version=schema_version,
+                allow_unapproved_plan=allow_unapproved_plan,
+                style=style, provider_feedback=provider_feedback,
+            )
+            _fail_job(db, job=job, actor=actor, project_id=project.id,
+                      error=exc)
+            if project.state == ProjectState.GENERATING:
+                project.state = previous_state
+                db.commit()
+            return job, None, exc
+    async_mode = run_async if run_async is not None else job_queue.queue_available()
+    if async_mode:
+        job, _previous_state = _create_batch_job(
+            db, project=project, plan=plan, actor=actor, node_ids=[node.node_id],
+            engine=engine, provider_name=provider_name, instruction=instruction,
+            template_id=template_id, template_version=template_version,
+            mode=mode, section=section, target_format=target_format,
+            target_revision_id=target_revision_id, provider_feedback=provider_feedback,
+            allow_unapproved_plan=allow_unapproved_plan, style=style,
+        )
+        if job_queue.enqueue_job(job.id):
+            db.refresh(job)
+            return job, None, None
+        # Enqueue failed after the availability check: fall through
+        # to the synchronous run below (same fallback as generate_batch).
+    job, previous_state = _create_single_job(
+        db, project=project, plan=plan, node=node, actor=actor,
+        mode=mode, engine=engine, provider_name=provider_name, instruction=instruction,
+        section=section, target_format=target_format, target_revision_id=target_revision_id,
+        template_id=template_id, template_version=template_version,
+        schema_id=schema_id, schema_version=schema_version,
+        allow_unapproved_plan=allow_unapproved_plan,
+        style=style, provider_feedback=provider_feedback,
+    )
+    future = _SYNC_EXECUTOR.submit(_run_single_job_thread, job.id)
+    try:
+        future.result(timeout=settings.mcp_sync_generation_timeout_seconds)
+    except concurrent.futures.TimeoutError:
+        pass  # the thread keeps the job; the outcome is read below
+    db.refresh(job)
+    if job.status == GenerationJobStatus.SUCCEEDED:
+        revision = (db.get(DocumentRevision, job.result_revision_id)
+                    if job.result_revision_id else None)
+        return job, revision, None
+    if job.status == GenerationJobStatus.FAILED:
+        return job, None, _error_from_job(job)
+    # Still RUNNING (PAUSED/CANCELLED keep their own status and are
+    # never marked backgrounded): the thread finishes it in-process.
+    return _mark_backgrounded(db, job=job), None, None
 
 
 # ---------------------------------------------------------------------------
@@ -727,6 +1055,14 @@ def _create_batch_job(
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     stop_after: int | None = None, allow_unapproved_plan: bool = False,
     style: dict | None = None,
+    # P3: a single-document generation is a one-node BATCH job — the
+    # worker reconstructs the whole call from these (mode / section /
+    # target revision / provider feedback); plain batches leave them
+    # at their defaults (CREATE, no section, no target, no feedback).
+    mode: GenerationMode = GenerationMode.CREATE,
+    section: str | None = None, target_format: str | None = None,
+    target_revision_id: uuid.UUID | None = None,
+    provider_feedback: list | None = None,
 ) -> tuple[GenerationJob, ProjectState]:
     """Validate the batch and persist the job row in status QUEUED
     (all items PENDING). Returns (job, previous project state). The
@@ -749,7 +1085,7 @@ def _create_batch_job(
     ordered = [nid for nid in order if nid in {n.node_id for n in selected}]
     previous_state = project.state
     job = GenerationJob(
-        project_id=project.id, kind=GenerationJobKind.BATCH, mode=GenerationMode.CREATE,
+        project_id=project.id, kind=GenerationJobKind.BATCH, mode=mode,
         status=GenerationJobStatus.QUEUED, engine=engine, provider_name=provider_name,
         plan_id=plan.id, node_ids=ordered,
         items=[{"node_id": nid, "document_id": nodes_by_id[nid].document_id,
@@ -759,7 +1095,12 @@ def _create_batch_job(
                     "stop_after": stop_after,
                     "template_id": str(template_id) if template_id else None,
                     "template_version": template_version,
-                    "style": style},
+                    "style": style,
+                    # P3: the single-generation call, for the worker.
+                    "mode": mode.value, "section": section,
+                    "target_format": target_format,
+                    "target_revision_id": str(target_revision_id) if target_revision_id else None,
+                    "provider_feedback": provider_feedback},
         instruction=instruction, attempts=0,
         max_attempts=settings.generation_max_attempts,
         created_by_id=actor.id, started_at=_utcnow(),
@@ -768,7 +1109,7 @@ def _create_batch_job(
     db.flush()
     _audit(db, event_type=AuditEventType.GENERATION_STARTED, actor=actor, project_id=project.id,
            entity_type="generation_job", entity_id=job.id,
-           detail={"kind": "BATCH", "engine": engine.value, "node_ids": ordered})
+           detail={"kind": "BATCH", "mode": mode.value, "engine": engine.value, "node_ids": ordered})
     if project.state != ProjectState.ARCHIVED:
         project.state = ProjectState.GENERATING
     db.commit()
@@ -811,11 +1152,15 @@ def generate_batch(
     the caller polls ``GET /jobs/{id}`` for progress. Otherwise — no
     Redis, Redis unreachable, or ``run_async=False`` — the job runs
     synchronously in-process with a checkpoint commit after every
-    document, exactly as before. An enqueue that fails after the
-    availability check also falls back to the synchronous run, so a
-    batch request never fails because Redis died mid-request.
+    document, exactly as before, behind the P3 timeout guard: past
+    ``mcp_sync_generation_timeout_seconds`` the call returns the
+    still-RUNNING job (``parameters.backgrounded=true``) instead of
+    blocking, and the thread finishes it in-process. An enqueue that
+    fails after the availability check also falls back to the
+    synchronous run, so a batch request never fails because Redis
+    died mid-request.
     Returns the job (QUEUED in worker mode; SUCCEEDED / FAILED /
-    PAUSED in synchronous mode). Validation errors (unapproved plan,
+    PAUSED — or RUNNING-backgrounded — in synchronous mode). Validation errors (unapproved plan,
     unknown node, dependency cycle) still raise before any job row
     is created, in both modes."""
     async_mode = run_async if run_async is not None else job_queue.queue_available()
@@ -829,13 +1174,9 @@ def generate_batch(
     if async_mode and job_queue.enqueue_job(job.id):
         db.refresh(job)
         return job
-    return _run_batch_sync(
-        db, job=job, project=project, plan=plan, actor=actor,
-        engine=engine, provider_name=provider_name, instruction=instruction,
-        template_id=template_id, template_version=template_version,
-        stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
-        previous_state=previous_state, style=style,
-    )
+    # No queue (or the enqueue failed): run in-process behind the P3
+    # timeout guard instead of blocking the caller indefinitely.
+    return _run_batch_sync_guarded(db, job=job)
 
 
 def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
@@ -919,6 +1260,29 @@ def _run_batch_items(
             allow_unapproved_plan=allow_unapproved_plan,
             previous_state=previous_state, style=style,
         )
+    # P3: a one-node BATCH job may carry a whole single-generation
+    # call in its parameters (async-first generate_single). Plain
+    # batches carry none of these keys, so the defaults below are
+    # exactly the old hardcoded behaviour (CREATE, whole document,
+    # no target revision, no provider feedback).
+    params = job.parameters or {}
+    try:
+        item_mode = GenerationMode(params.get("mode", GenerationMode.CREATE.value))
+    except ValueError:
+        raise ValidationError(
+            f"invalid generation mode in job parameters: {params.get('mode')!r}")
+    item_section = params.get("section")
+    item_target_format = params.get("target_format")
+    try:
+        item_target_revision_id = (
+            uuid.UUID(params["target_revision_id"])
+            if params.get("target_revision_id") else None
+        )
+    except ValueError:
+        raise ValidationError(
+            "invalid target_revision_id in job parameters: "
+            f"{params.get('target_revision_id')!r}")
+    item_provider_feedback = params.get("provider_feedback")
     nodes_by_id = {n.node_id: n for n in plan.nodes}
     # ONE canonical items list for the whole run. It is mutated in
     # place and assigned back to job.items before every commit; it is
@@ -987,11 +1351,13 @@ def _run_batch_items(
         try:
             revision = _generate_one(
                 db, project=project, plan=plan, node=node, actor=actor, job=job,
-                mode=GenerationMode.CREATE, engine=engine, provider_name=provider_name,
-                instruction=instruction, section=None, target_format=None,
-                target_revision_id=None, template_id=template_id,
+                mode=item_mode, engine=engine, provider_name=provider_name,
+                instruction=instruction, section=item_section,
+                target_format=item_target_format,
+                target_revision_id=item_target_revision_id, template_id=template_id,
                 template_version=template_version, schema_id=None, schema_version=None,
                 allow_unapproved_plan=allow_unapproved_plan, style=style,
+                provider_feedback=item_provider_feedback,
             )
         except DomainError as exc:
             db.rollback()
@@ -1356,7 +1722,9 @@ def generate_long_document(
     ``get_job`` exposes the section checkpoints through
     ``parameters.sections``. With a Redis queue available the job is
     left QUEUED for the worker; otherwise it runs synchronously
-    in-process. Validation errors (unapproved plan, unknown node,
+    in-process behind the P3 timeout guard (past the timeout the
+    call returns the still-RUNNING job instead of blocking).
+    Validation errors (unapproved plan, unknown node,
     ``stop_after_sections`` < 1) raise before any job row is created."""
 
     if stop_after_sections is not None and stop_after_sections < 1:
@@ -1397,13 +1765,9 @@ def generate_long_document(
     if async_mode and job_queue.enqueue_job(job.id):
         db.refresh(job)
         return job
-    return _run_batch_sync(
-        db, job=job, project=project, plan=plan, actor=actor,
-        engine=engine, provider_name=provider_name, instruction=instruction,
-        template_id=template_id, template_version=template_version,
-        stop_after=None, allow_unapproved_plan=allow_unapproved_plan,
-        previous_state=previous_state, style=style,
-    )
+    # No queue (or the enqueue failed): run in-process behind the P3
+    # timeout guard instead of blocking the caller indefinitely.
+    return _run_batch_sync_guarded(db, job=job)
 
 
 # ---------------------------------------------------------------------------
@@ -1440,8 +1804,9 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     SUCCEEDED items are never regenerated. Only BATCH jobs can be
     resumed; a FAILED single job must be re-requested. When a Redis
     queue is available the resumed job is re-enqueued (QUEUED) for the
-    worker; otherwise it runs synchronously in-process as before, and
-    an enqueue failure also falls back to the synchronous run."""
+    worker; otherwise it runs synchronously in-process behind the P3
+    timeout guard, and an enqueue failure also falls back to the
+    synchronous run."""
     if job.kind != GenerationJobKind.BATCH:
         raise ConflictError("only a batch job can be resumed; re-request a failed single generation")
     if job.status not in (GenerationJobStatus.PAUSED, GenerationJobStatus.FAILED):
@@ -1498,13 +1863,13 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
         # Enqueue failed after the availability check: fall through
         # to the synchronous run below.
     params = job.parameters or {}
-    return _run_batch_sync(
-        db, job=job, project=project, plan=plan, actor=actor,
-        engine=job.engine, provider_name=job.provider_name, instruction=job.instruction,
-        template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
-        template_version=params.get("template_version"),
-        stop_after=None, allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
-        previous_state=ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED else ProjectState.PLAN_DRAFT,
-        # M6: a resumed job keeps the style it was created with.
-        style=params.get("style"),
-    )
+    # The guard thread runs the job through run_batch_job, which
+    # refuses PAUSED/CANCELLED jobs — so a resumed job must leave
+    # its PAUSED/FAILED state BEFORE the thread loads it (what
+    # _run_batch_sync used to do first, when resume called it
+    # directly). The status is committed with the reset above.
+    job.status = GenerationJobStatus.RUNNING
+    # Commit the resume reset above: the guard thread loads the row
+    # fresh, so it must see the PENDING items and cleared limits.
+    db.commit()
+    return _run_batch_sync_guarded(db, job=job)

@@ -55,6 +55,9 @@ EXPECTED_TOOLS = {
     "create_export", "get_export", "upload_export_to_drive", "get_job",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
+    # P6: agent tokens (42 -> 46).
+    "create_agent_token", "list_agent_tokens", "revoke_agent_token",
+    "rotate_agent_token",
 }
 
 EXPECTED_RESOURCE_TEMPLATES = {

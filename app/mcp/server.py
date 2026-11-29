@@ -52,16 +52,18 @@ from app.domain.enums import (
     SourceAuthority,
     WaiverScopeType,
 )
-from app.domain.errors import DomainError, NotFoundError
+from app.domain.errors import DomainError, ForbiddenError, NotFoundError
 from app.infra.db.session import SessionLocal
 from app.mcp import live_sessions, subscriptions
 from app.mcp.auth import (
     McpConfigError,
+    current_mcp_token_id,
     current_mcp_user_id,
     require_membership,
     resolve_mcp_user,
 )
 from app.mcp.serialize import (
+    agent_token_to_dict,
     approval_to_dict,
     brief_to_dict,
     document_to_dict,
@@ -79,6 +81,7 @@ from app.mcp.serialize import (
     source_to_dict,
     waiver_to_dict,
 )
+from app.models.agent_token import AgentToken
 from app.models.document import Document, DocumentRevision
 from app.models.export import ExportPackage
 from app.models.job import GenerationJob
@@ -91,6 +94,7 @@ from app.schemas.brief import BriefContent
 from app.schemas.plan import ProposePlanRequest
 from app.schemas.validation import DocumentReadinessResponse
 from app.services import (
+    agent_token_service,
     audit_service,
     brief_service,
     export_service,
@@ -148,6 +152,10 @@ def _session(tool_name: str | None = None):
         user = _resolve_actor(db)
         _register_current_live_session(user)
         _check_user_rate_limit(user, name)
+        # P6: when this request authenticated with an agent token,
+        # the token's scopes gate the tool (after the rate limit, so
+        # a refused call still counts as a call for that user).
+        _check_token_scope(db, name)
         yield db, user
         db.commit()
     except DomainError as exc:
@@ -274,6 +282,55 @@ def _check_project_rate_limit(user, project_id) -> None:
         code="rate_limited",
         status_code=429,
     )
+
+
+# ---------------------------------------------------------------------------
+# Agent-token scope enforcement (P6)
+# ---------------------------------------------------------------------------
+# Which tools WRITE (create / mutate / approve / export / subscribe /
+# manage tokens). Everything else a token may call is a READ tool.
+# This is an EXPLICIT set over tool names — adding a new write tool
+# without adding it here silently grants it to read-scoped tokens,
+# so the inventory test in tests/test_mcp_p6.py asserts this set
+# against EXPECTED_TOOLS (46 tools, 31 write + 15 read).
+WRITE_TOOLS = frozenset({
+    "create_project", "add_project_member", "remove_project_member",
+    "update_brief", "add_source",
+    "propose_plan", "approve_plan",
+    "add_glossary_term", "update_glossary_term", "remove_glossary_term",
+    "create_document", "generate_document", "revise_document",
+    "generate_batch", "generate_long_document", "resume_job",
+    "run_validation", "run_self_validation", "revise_with_provider_feedback",
+    "mark_ready_for_export", "submit_review", "decide_review",
+    "create_waiver", "create_export", "upload_export_to_drive",
+    "subscribe_to_job", "subscribe_to_project", "unsubscribe",
+    "create_agent_token", "revoke_agent_token", "rotate_agent_token",
+})
+
+
+def _check_token_scope(db: Session, tool_name: str) -> None:
+    """P6: enforce the agent token's scopes for this tool.
+
+    No-ops unless the request authenticated with an agent token
+    (``current_mcp_token_id`` is None for JWT and stdio requests).
+    A read-scoped token calling a WRITE_TOOLS tool gets
+    ``forbidden``; a read tool passes. The token row is re-loaded
+    in the tool's own session, so a token revoked after the HTTP
+    middleware authenticated the request is refused here.
+    """
+    token_id = current_mcp_token_id.get()
+    if token_id is None:
+        return
+    token = db.get(AgentToken, token_id)
+    if token is None or token.is_revoked or token.is_expired:
+        raise DomainError(
+            "agent token is no longer valid", code="unauthorized",
+            status_code=401,
+        )
+    if tool_name in WRITE_TOOLS and "write" not in (token.scopes or []):
+        raise ForbiddenError(
+            f"agent token {token.token_prefix}... has read-only scope "
+            f"and cannot call write tool {tool_name!r}")
 
 
 def _resolve_actor(db: Session):
@@ -802,11 +859,27 @@ def get_document(
         return {"document": document_to_dict(db, doc)}
 
 
+def _job_result(job: GenerationJob) -> dict:
+    """Job payload for batch-style tools (P3): when the job was
+    backgrounded by the sync timeout guard, say so explicitly so
+    the caller polls ``get_job`` instead of assuming a finished job
+    from a QUEUED/RUNNING status alone."""
+    result = {"job": job_to_dict(job)}
+    if (job.parameters or {}).get("backgrounded"):
+        result["background"] = True
+        result["note"] = (
+            "Generation exceeded the synchronous timeout and is still "
+            "running in-process; poll get_job for the result."
+        )
+    return result
+
+
 def _generate(
     db: Session, user, *, document_id: str, mode: GenerationMode,
     engine: GenerationEngine, instruction: str | None,
     section: str | None = None, provider_name: str | None = None,
     allow_unapproved_plan: bool = False, style: dict | None = None,
+    run_async: bool | None = None,
 ) -> dict:
     doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
     plan = plan_service.get_plan(db, plan_id=doc.plan_id)
@@ -816,11 +889,33 @@ def _generate(
         mode=mode, engine=engine, provider_name=provider_name,
         instruction=instruction, section=section,
         allow_unapproved_plan=allow_unapproved_plan, style=style,
+        run_async=run_async,
     )
     if error is not None:
         # A failed job never creates a revision; surface the error
         # code plus the job id so the caller can poll get_job.
         raise ToolError(f"[{error.code}] {error.message} (job_id={job.id})")
+    if revision is None:
+        # P3: no error, no revision — the job was QUEUED for a
+        # worker (async-first) or backgrounded by the sync timeout
+        # guard. The caller polls get_job; there is no revision to
+        # return yet, and reporting one would be a lie.
+        backgrounded = bool((job.parameters or {}).get("backgrounded"))
+        note = (
+            "Generation is still running in-process after the "
+            "synchronous timeout; poll get_job for the result."
+            if backgrounded else
+            "Generation was queued for a worker; poll get_job for "
+            "the result."
+        )
+        db.refresh(doc)
+        return {
+            "job": job_to_dict(job),
+            "document": document_to_dict(db, doc),
+            "revision": None,
+            "background": backgrounded,
+            "note": note,
+        }
     db.refresh(doc)
     return {
         "job": job_to_dict(job),
@@ -839,6 +934,7 @@ def generate_document(
     provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
     allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
     style: Annotated[dict | None, Field(description="Style for this generation, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. Tone: 'formal' (default, historical wording), 'plain', or 'concise'. heading_depth: 1 (flat, default), 2 (### sub-headings per section), or 3 (+ #### per source fact). Omit for the default; an explicit style overrides the brief's tone. The style used is recorded in the revision's provenance.")] = None,
+    run_async: Annotated[bool | None, Field(description="P3: None (default) = async-first — queue the generation for a worker when a Redis queue is available and return the QUEUED job immediately, else run synchronously. True = always queue (fails over to synchronous when the queue is unavailable). False = always run synchronously in-process, behind a timeout guard: past the timeout the call returns the still-RUNNING job (revision null, background true) and the generation finishes in-process; poll get_job.")] = None,
 ) -> dict:
     """Generate one document revision (OWNER/ADMIN/EDITOR).
 
@@ -848,6 +944,10 @@ def generate_document(
     content). With ``engine='provider'`` and no provider configured
     the call fails with ``provider_not_configured`` and no revision
     is created.
+
+    When the generation is queued or backgrounded (see ``run_async``)
+    the result carries ``revision: null`` and a ``note`` — poll
+    ``get_job`` for the revision instead of assuming one exists.
     """
     with _session("generate_document") as (db, user):
         return _generate(
@@ -857,7 +957,7 @@ def generate_document(
             instruction=instruction, section=section,
             provider_name=provider_name,
             allow_unapproved_plan=allow_unapproved_plan,
-            style=style,
+            style=style, run_async=run_async,
         )
 
 
@@ -869,12 +969,16 @@ def revise_document(
     engine: Annotated[str, Field(description="Engine: 'template' (default) or 'provider'.")] = "template",
     provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
     style: Annotated[dict | None, Field(description="Style for this revision, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. See generate_document for the shape. Omit to keep the current revision's style.")] = None,
+    run_async: Annotated[bool | None, Field(description="P3: None (default) = async-first (see generate_document). False = always run synchronously behind the timeout guard.")] = None,
 ) -> dict:
     """Revise a document from an explicit instruction (OWNER/ADMIN/EDITOR).
 
     Creates a NEW immutable revision; the previous revision (and any
     approval on it) is preserved. The new revision is DRAFT — a
-    revision after approval is not approved automatically.
+    revision after approval is not approved automatically. When the
+    revision is queued or backgrounded (see ``run_async``) the
+    result carries ``revision: null`` and a ``note`` — poll
+    ``get_job`` for the revision.
     """
     with _session("revise_document") as (db, user):
         return _generate(
@@ -883,6 +987,7 @@ def revise_document(
             engine=_enum(engine, GenerationEngine, "engine"),
             instruction=instruction, section=section,
             provider_name=provider_name, style=style,
+            run_async=run_async,
         )
 
 
@@ -911,9 +1016,10 @@ def generate_batch(
 
     With a Redis queue available the call returns immediately with
     the job QUEUED — poll it with ``get_job`` (a worker picks it
-    up). Without Redis the job runs synchronously in-process and
-    this call returns the finished job (SUCCEEDED / FAILED /
-    PAUSED), so a large batch can take a while. The plan must be
+    up). Without Redis the job runs synchronously in-process behind
+    the P3 timeout guard: past the timeout the call returns the
+    still-RUNNING job (``background: true`` in the result) and the
+    job finishes in-process — poll ``get_job``. The plan must be
     APPROVED unless ``allow_unapproved_plan`` is set explicitly;
     unknown node ids are rejected before any job row is created.
     """
@@ -934,7 +1040,7 @@ def generate_batch(
             allow_unapproved_plan=allow_unapproved_plan,
             style=style,
         )
-        return {"job": job_to_dict(job)}
+        return _job_result(job)
 
 
 @mcp.tool()
@@ -966,10 +1072,11 @@ def generate_long_document(
 
     With a Redis queue available the call returns immediately with
     the job QUEUED — poll it with ``get_job`` (a worker picks it
-    up). Without Redis the job runs synchronously in-process and
-    this call returns the finished job (SUCCEEDED / FAILED /
-    PAUSED). The plan must be APPROVED unless
-    ``allow_unapproved_plan`` is set explicitly.
+    up). Without Redis the job runs synchronously in-process behind
+    the P3 timeout guard (past the timeout the call returns the
+    still-RUNNING job, ``background: true`` — poll ``get_job``).
+    The plan must be APPROVED unless ``allow_unapproved_plan`` is
+    set explicitly.
     """
     with _session("generate_long_document") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
@@ -988,7 +1095,7 @@ def generate_long_document(
             allow_unapproved_plan=allow_unapproved_plan,
             style=style,
         )
-        return {"job": job_to_dict(job)}
+        return _job_result(job)
 
 
 # ---------------------------------------------------------------------------
@@ -1028,14 +1135,17 @@ def run_self_validation(
     most 3 iterations, then escalate to a human with the exact
     failing findings.
 
-    Outcome is ``CONVERGED`` (no blocking findings remain) or
+    Outcome is ``CONVERGED`` (no blocking findings remain),
     ``ESCALATED`` (blocking findings remain after the iterations, or
     no finding was repairable — e.g. a placeholder that needs
-    human-supplied information). The result carries the per-iteration
-    trace: revision id, validation run id, blocking findings, and
-    the repairs applied — the "diffs tried" a human needs to take
-    over. Every revision the loop creates is DRAFT; the loop never
-    approves, never waives, and never releases anything.
+    human-supplied information), or ``BACKGROUNDED`` (P3: a provider
+    repair exceeded the synchronous timeout — the job named in
+    ``job_id`` is still running; poll ``get_job``, then re-run this
+    tool). The result carries the per-iteration trace: revision id,
+    validation run id, blocking findings, and the repairs applied —
+    the "diffs tried" a human needs to take over. Every revision
+    the loop creates is DRAFT; the loop never approves, never
+    waives, and never releases anything.
     """
     with _session("run_self_validation") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
@@ -1307,14 +1417,16 @@ def resume_job(
     A dead-lettered job cannot be resumed this way; requeue it from
     the dead-letter queue instead. With a Redis queue available the
     resumed job is re-enqueued for the worker; otherwise it runs
-    synchronously in-process and this call returns the finished job.
+    synchronously in-process behind the P3 timeout guard (past the
+    timeout the call returns the still-RUNNING job,
+    ``background: true`` — poll ``get_job``).
     """
     with _session("resume_job") as (db, user):
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=WRITE_ROLES)
         _check_project_rate_limit(user, job.project_id)
         job = generation_service.resume_job(db, job=job, actor=user)
-        return {"job": job_to_dict(job)}
+        return _job_result(job)
 
 
 # ---------------------------------------------------------------------------
@@ -1460,6 +1572,82 @@ def list_subscriptions() -> dict:
                          "project_id": str(job.project_id),
                          "status": job.status.value})
         return {"jobs": jobs, "projects": subs["projects"]}
+
+
+# ---------------------------------------------------------------------------
+# Agent tokens (P6)
+# ---------------------------------------------------------------------------
+# Long-lived bearer tokens for MCP clients (CI jobs, scripts, other
+# agents) over the streamable-HTTP transport: ``Authorization:
+# Bearer gde_<secret>``. The secret is shown ONCE at creation /
+# rotation and never stored — only its SHA-256 hash. A token acts as
+# its owner (project roles still apply per tool) and carries scopes:
+# ``read`` (read tools only) or ``write`` (read + write tools);
+# ``_check_token_scope`` enforces this in ``_session``. Tokens are
+# per-user, not per-project: these tools always operate on the
+# CALLER's own tokens (no user_id parameter), and a read-scoped
+# token cannot create a token (no privilege escalation). Token auth
+# is MCP-HTTP only — REST still requires a JWT, and stdio stays
+# single-user local (these tools work there too, so the first token
+# can be created over stdio).
+
+@mcp.tool()
+def create_agent_token(
+    name: Annotated[str, Field(description="Human-readable token name (e.g. 'ci-nightly').")],
+    scopes: Annotated[list[str], Field(description="Scopes: ['read'] for read-only tools, or ['read', 'write'] / ['write'] for read + write tools.")] = ["read"],
+    expires_in_days: Annotated[int | None, Field(description="Optional expiry in whole days (>= 1). Omit for a token that never expires.")] = None,
+) -> dict:
+    """Create an agent token for the caller (any authenticated user).
+
+    Returns the token metadata plus the ``secret`` — store it now:
+    it is never shown again. The secret authenticates as the caller
+    over MCP streamable-HTTP only (``Authorization: Bearer <secret>``).
+    """
+    with _session("create_agent_token") as (db, user):
+        token, secret = agent_token_service.create_token(
+            db, user=user, name=name, scopes=scopes,
+            expires_in_days=expires_in_days,
+        )
+        return {"agent_token": agent_token_to_dict(token), "secret": secret}
+
+
+@mcp.tool()
+def list_agent_tokens() -> dict:
+    """List the caller's agent tokens (metadata only — secrets are
+    never stored and never shown again)."""
+    with _session("list_agent_tokens") as (db, user):
+        tokens = agent_token_service.list_tokens(db, user=user)
+        return {"agent_tokens": [agent_token_to_dict(t) for t in tokens]}
+
+
+@mcp.tool()
+def revoke_agent_token(
+    token_id: Annotated[str, Field(description="Agent token UUID.")],
+) -> dict:
+    """Revoke one of the caller's agent tokens (OWNER of the token
+    only — another user's token id is a 404). A revoked token is
+    refused immediately, both at the HTTP edge and in the scope
+    check; revocation is permanent."""
+    with _session("revoke_agent_token") as (db, user):
+        token = agent_token_service.revoke_token(
+            db, user=user, token_id=_uuid(token_id, "token_id"))
+        return {"agent_token": agent_token_to_dict(token)}
+
+
+@mcp.tool()
+def rotate_agent_token(
+    token_id: Annotated[str, Field(description="Agent token UUID.")],
+) -> dict:
+    """Rotate one of the caller's agent tokens: the old token is
+    revoked and a new one with the same name, scopes, and expiry is
+    created. Returns the new token metadata plus the new ``secret``
+    (shown once). The old secret stops working immediately."""
+    with _session("rotate_agent_token") as (db, user):
+        new_token, secret = agent_token_service.rotate_token(
+            db, user=user, token_id=_uuid(token_id, "token_id"))
+        return {"agent_token": agent_token_to_dict(new_token),
+                "secret": secret,
+                "rotated_from_token_id": token_id}
 
 
 # ---------------------------------------------------------------------------

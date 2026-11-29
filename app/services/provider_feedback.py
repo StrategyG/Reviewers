@@ -118,11 +118,33 @@ def revise_with_provider_feedback(
         instruction=_feedback_instruction(findings),
         target_revision_id=document.current_revision_id,
         style=style, provider_feedback=summaries,
+        # P3: the caller needs the revision in this call, so this
+        # never takes the async-first path — the timeout guard still
+        # applies, and a backgrounded generation is reported (below)
+        # instead of blocking the call.
+        run_async=False,
     )
     if error is not None:
         # A generation failure is a caller error, not a silent
         # no-feedback outcome (same rule as M4's provider path).
         raise error
+    if revision is None:
+        # P3: the revision exceeded the synchronous timeout — the job
+        # keeps running in-process. Report it honestly (no revision
+        # was created yet) so the caller polls get_job and calls this
+        # tool again afterwards.
+        return {
+            "feedback_applied": False,
+            "document_id": str(document.id),
+            "validation_run_id": str(run.id),
+            "findings": summaries,
+            "engine": engine_enum.value,
+            "job_id": str(job.id),
+            "background": True,
+            "reason": "revision exceeded the synchronous timeout; "
+                      f"job {job.id} is still running — poll get_job, "
+                      "then call revise_with_provider_feedback again",
+        }
     return {
         "feedback_applied": True,
         "document_id": str(document.id),

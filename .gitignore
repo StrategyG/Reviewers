@@ -18,3 +18,6 @@ storage/
 next-env.d.ts
 
 backups/
+
+# Local Redis snapshot (redis-server writes it in the cwd on save)
+dump.rdb

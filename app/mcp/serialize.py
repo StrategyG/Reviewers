@@ -93,6 +93,25 @@ def glossary_term_to_dict(term) -> dict:
     }
 
 
+def agent_token_to_dict(token) -> dict:
+    """One agent token's metadata (P6). Plain dict — no Pydantic
+    schema exists for agent tokens (no REST surface for them).
+    Deliberately metadata only: the secret is shown exactly once
+    at creation / rotation and the hash is never returned."""
+    return {
+        "id": str(token.id),
+        "user_id": str(token.user_id),
+        "name": token.name,
+        "scopes": list(token.scopes or []),
+        "token_prefix": token.token_prefix,
+        "expires_at": token.expires_at.isoformat() if token.expires_at else None,
+        "last_used_at": token.last_used_at.isoformat() if token.last_used_at else None,
+        "revoked_at": token.revoked_at.isoformat() if token.revoked_at else None,
+        "created_at": token.created_at.isoformat() if token.created_at else None,
+        "updated_at": token.updated_at.isoformat() if token.updated_at else None,
+    }
+
+
 def plan_to_dict(plan: DocumentPlan, *, include_validation: bool = False) -> dict:
     nodes = sorted(plan.nodes, key=lambda n: n.sort_order)
     required = sum(1 for n in nodes if n.required)

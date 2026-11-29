@@ -174,6 +174,15 @@ Goal: external agents drive GDE autonomously, under the same gates.
   stay in GDE.
 - **R4.5 Multi-agent patterns.** Reviewer agent and researcher agent as
   MCP clients; every agent's actions are attributed in the audit log.
+- **MCP hardening (docs/MCP_ROADMAP.md Track B, P1–P6 done).**
+  P1 shared session store + P2 notifications/subscriptions,
+  P4 rate limits + provider token budgets, P5 health/metrics/
+  structured logs, P3 timeouts + async-first single generation
+  (a lone generation never blocks its caller past
+  `mcp_sync_generation_timeout_seconds`), P6 agent tokens
+  (`gde_…` bearer credentials with `read`/`write` scopes for MCP
+  HTTP clients). Remaining in Track B: P7 tool versioning, P8
+  deployment + recovery.
 
 Dependencies: R4.1–R4.2 need the HTTP transport (done, Item 2) plus a
 subscription store; R4.4 needs the R2.5 per-node outcomes.

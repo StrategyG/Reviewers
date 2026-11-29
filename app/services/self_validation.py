@@ -119,7 +119,7 @@ def _iteration_record(
 def _result(
     outcome: str, *, document: Document, revision: DocumentRevision,
     iterations: list[dict], escalated_findings: list[ValidationFinding],
-    escalation_reason: str | None,
+    escalation_reason: str | None, job_id: str | None = None,
 ) -> dict:
     return {
         "outcome": outcome,
@@ -129,6 +129,9 @@ def _result(
         "iterations": iterations,
         "escalated_findings": [_finding_summary(f) for f in escalated_findings],
         "escalation_reason": escalation_reason,
+        # P3: the still-running job when the outcome is BACKGROUNDED
+        # (None for CONVERGED / ESCALATED).
+        "job_id": job_id,
     }
 
 
@@ -496,12 +499,36 @@ def run_self_validation_loop(
                 target_revision_id=revision.id,
                 # M6: a provider repair keeps the revision's style.
                 style=(revision.provenance or {}).get("style"),
+                # P3: the loop needs the revision in this call, so it
+                # never takes the async-first path — the timeout guard
+                # still applies, and a backgrounded generation is
+                # reported (below) instead of blocking the loop.
+                run_async=False,
             )
             if error is not None:
                 # A provider failure is a caller error, not an
                 # escalation: re-raise so the tool reports it honestly
                 # (provider_not_configured, timeout, rate_limited).
                 raise error
+            if new_revision is None:
+                # P3: the provider repair exceeded the synchronous
+                # timeout — the job keeps running in-process. Name it
+                # and stop: the loop is idempotent against the
+                # document's current revision, so the caller polls
+                # get_job and re-runs the loop afterwards. This is
+                # neither a convergence nor an escalation, so no
+                # loop-outcome audit event is recorded for it (the
+                # job itself carries GENERATION_STARTED + its
+                # eventual terminal audit + push event).
+                return _result(
+                    "BACKGROUNDED", document=document, revision=revision,
+                    iterations=iterations, escalated_findings=blocking,
+                    escalation_reason=(
+                        "provider repair exceeded the synchronous timeout; "
+                        f"job {job.id} is still running — poll get_job, "
+                        "then re-run run_self_validation"),
+                    job_id=str(job.id),
+                )
             revision = new_revision
             applied = [{"rule_id": f.rule_id, "detail": "revised by provider per findings"}
                        for f in repairable]
