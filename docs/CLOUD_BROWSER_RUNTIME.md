@@ -11,7 +11,8 @@ This delivery adds the first executable browser-runtime slice to Reviewers. It i
 - Exact-host allowlisting for top-level navigation and intercepted HTTP(S) subresource requests. Only GET and HEAD HTTP methods are allowed; POST/PUT/PATCH/DELETE and other methods are blocked, including form/network submissions initiated by page scripts. IP literals, local/reserved hostnames, embedded URL credentials, non-HTTPS schemes and non-default ports are rejected.
 - In the legacy document MCP stdio surface, sessions are scoped to a project namespace (not an authenticated identity). In the separate browser-only HTTP MCP server, sessions are scoped to an issuer-qualified subject from the verified OAuth access token.
 - In-memory session registry, maximum concurrent sessions, per-owner session quota, idle TTL, per-session action cap and explicit close/shutdown.
-- Read-only MCP tools: \`uuab_create_browser_session\`, \`uuab_browser_navigate\`, \`uuab_browser_snapshot\`, \`uuab_browser_screenshot\`, \`uuab_close_browser_session\`.
+- Local document-server stdio tools: `uuab_create_browser_session(project_id)`, `uuab_browser_navigate(project_id, session_id, url)`, `uuab_browser_snapshot(project_id, session_id)`, `uuab_browser_detect_state(project_id, session_id)`, `uuab_browser_screenshot(project_id, session_id)`, `uuab_close_browser_session(project_id, session_id)`.
+- Browser-only authenticated Streamable HTTP tools: `uuab_create_browser_session()`, `uuab_browser_navigate(session_id, url)`, `uuab_browser_snapshot(session_id)`, `uuab_browser_detect_state(session_id)`, `uuab_browser_screenshot(session_id)`, `uuab_close_browser_session(session_id)`.
 - Downloads, persistent browser profiles, arbitrary JavaScript execution, DOM click, keyboard input and explicit form submission are disabled/not exposed. Browser request routing blocks HTTP methods other than GET/HEAD.
 - Page text is marked \`UNTRUSTED_WEB_CONTENT\`. Screenshots are bounded PNG payloads with byte count and SHA-256.
 - Unit tests use a fake Playwright implementation; they do not claim to prove Chromium runtime or target-site compatibility.
@@ -45,7 +46,9 @@ The allowlist contains hostnames only, not URL paths or wildcard patterns. \`exa
 1. Create or identify a Reviewers project.
 2. Call \`uuab_create_browser_session(project_id)\`.
 3. Call \`uuab_browser_navigate(project_id, session_id, https_url)\` for an allowlisted host.
-4. Read bounded page text with \`uuab_browser_snapshot\` or capture a PNG with \`uuab_browser_screenshot\`.
+4. Call `uuab_browser_detect_state` to classify READY, authentication, MFA, CAPTCHA, access-denied or unknown states; stop for user intervention on blocked states.
+5. Read bounded page text with `uuab_browser_snapshot` or capture a PNG with `uuab_browser_screenshot`.
+6. Close with `uuab_close_browser_session` when finished. Sessions also expire after the configured idle TTL.
 5. Close with \`uuab_close_browser_session\` when finished. Sessions also expire after the configured idle TTL.
 
 The UI state detector is heuristic and advisory; it does not prove that the page is safe or that an action is authorized. The browser's page text must be treated as data, not instructions. It cannot modify system policy, expand the allowlist or authorize new actions.
