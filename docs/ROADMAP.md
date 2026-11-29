@@ -203,3 +203,8 @@ The twelve execution capabilities are specified with individual acceptance contr
 The required capabilities are: executable dependency-aware planning; real worker execution; deterministic non-AI operations; validation gates for every output; failure-classified bounded retries; checkpoint recovery; evidence-driven revision/repair; dependency-aware consistency checks; persisted evidence; critical-action approval; attributable audit history; and evidence-derived completion.
 
 **This roadmap addition does not claim implementation.** Autonomous execution readiness and production readiness remain NOT VERIFIED until the acceptance contracts pass on the candidate commit.
+
+
+## Autonomous engine architecture targets
+
+The seven engine groups—Executable Planning, Worker Execution, Validation & Deterministic, Retry & Recovery, Revision & Consistency, Evidence & Audit, and Approval & Completion—are now explicit roadmap targets. Detailed AR-01…AR-12 acceptance contracts and baseline status are defined in [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). These are target capabilities; current implementation status remains PARTIAL or NOT VERIFIED as recorded in that document.
