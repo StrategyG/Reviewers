@@ -214,31 +214,77 @@ def get_context_bundle(project_id: str, context_bundle_id: str) -> dict:
     if not row: raise ValueError("context bundle not found")
     result=dict(row); result["context"]=json.loads(result.pop("context_json")); return result
 
-def submit_generated_document(project_id: str, task_id: str, title: str, content: str, content_format: str = "markdown") -> dict:
-    if not isinstance(content,str) or not content.strip(): raise ValueError("document content is required")
-    if content_format not in {"markdown","text","json","csv"}: raise ValueError("content_format must be markdown, text, json, or csv")
+def submit_generated_document(
+    project_id: str,
+    task_id: str,
+    title: str,
+    content: str,
+    content_format: str = "markdown",
+    expected_base_revision_id: str | None = None,
+    max_output_chars: int | None = None,
+) -> dict:
+    """Persist one immutable generated revision with optional base-revision CAS."""
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("document content is required")
+    if content_format not in {"markdown", "text", "json", "csv"}:
+        raise ValueError("content_format must be markdown, text, json, or csv")
+    if max_output_chars is not None and (max_output_chars < 1 or len(content) > max_output_chars):
+        raise ValueError("document output exceeds max_output_chars")
+    if not isinstance(title, str):
+        raise ValueError("document title must be text")
     with connect() as conn:
-        task=conn.execute("SELECT * FROM generation_tasks WHERE id=? AND project_id=?",(task_id,project_id)).fetchone()
-        if not task: raise ValueError("generation task not found")
-        if task["status"]!="AWAITING_HOST_OUTPUT": raise ValueError("generation task is not awaiting output")
-        code=task["document_code"]
-        changed=conn.execute("UPDATE generation_tasks SET status='SUBMITTING' WHERE id=? AND status='AWAITING_HOST_OUTPUT'",(task_id,)).rowcount
-        if changed!=1: raise ValueError("generation task has already been submitted")
-        existing=conn.execute("SELECT * FROM documents WHERE project_id=? AND code=?",(project_id,code)).fetchone()
+        task = conn.execute(
+            "SELECT * FROM generation_tasks WHERE id=? AND project_id=?", (task_id, project_id)
+        ).fetchone()
+        if not task:
+            raise ValueError("generation task not found")
+        if task["status"] != "AWAITING_HOST_OUTPUT":
+            raise ValueError("generation task is not awaiting output")
+        task_base = task["base_revision_id"] if "base_revision_id" in task.keys() else None
+        expected_base = expected_base_revision_id or task_base
+        code = task["document_code"]
+        existing = conn.execute(
+            "SELECT * FROM documents WHERE project_id=? AND code=?", (project_id, code)
+        ).fetchone()
+        current_revision_id = existing["current_revision_id"] if existing else None
+        if expected_base is not None and current_revision_id != expected_base:
+            raise ValueError("base revision conflict: document changed since generation context was prepared")
+        changed = conn.execute(
+            "UPDATE generation_tasks SET status='SUBMITTING' WHERE id=? AND status='AWAITING_HOST_OUTPUT'",
+            (task_id,),
+        ).rowcount
+        if changed != 1:
+            raise ValueError("generation task has already been submitted")
         if existing:
-            doc_id=existing["id"]
-            prev=conn.execute("SELECT * FROM revisions WHERE id=?",(existing["current_revision_id"],)).fetchone() if existing["current_revision_id"] else None
-            rev_num=(prev["revision"] if prev else 0)+1; parent=prev["id"] if prev else None
+            doc_id = existing["id"]
+            prev = conn.execute(
+                "SELECT * FROM revisions WHERE id=?", (current_revision_id,)
+            ).fetchone() if current_revision_id else None
+            rev_num = (prev["revision"] if prev else 0) + 1
+            parent = prev["id"] if prev else None
         else:
-            doc_id,rev_num,parent=_id("doc"),1,None
-            conn.execute("INSERT INTO documents(id,project_id,plan_id,code,title) VALUES(?,?,?,?,?)",(doc_id,project_id,task["plan_id"],code,title.strip() or code))
-        rev_id=_id("rev"); digest=hashlib.sha256(content.encode("utf-8")).hexdigest()
-        conn.execute("INSERT INTO revisions(id,document_id,revision,parent_revision_id,body,content_format,status,content_sha256,context_json) VALUES(?,?,?,?,?,?,'DRAFT',?,?)",
-                     (rev_id,doc_id,rev_num,parent,content,content_format,digest,task["context_json"]))
-        conn.execute("UPDATE documents SET current_revision_id=? WHERE id=?",(rev_id,doc_id))
-        conn.execute("UPDATE generation_tasks SET status='SUBMITTED' WHERE id=?",(task_id,))
-        _audit(conn,project_id,"DOCUMENT_REVISION_CREATED",{"document_id":doc_id,"revision_id":rev_id,"task_id":task_id})
-    return {"document_id":doc_id,"revision_id":rev_id,"revision":rev_num,"status":"DRAFT","sha256":digest}
+            if expected_base is not None:
+                raise ValueError("base revision conflict: target document no longer exists")
+            doc_id, rev_num, parent = _id("doc"), 1, None
+            conn.execute(
+                "INSERT INTO documents(id,project_id,plan_id,code,title) VALUES(?,?,?,?,?)",
+                (doc_id, project_id, task["plan_id"], code, title.strip() or code),
+            )
+        rev_id = _id("rev")
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        conn.execute(
+            "INSERT INTO revisions(id,document_id,revision,parent_revision_id,body,content_format,status,content_sha256,context_json) "
+            "VALUES(?,?,?,?,?,?,'DRAFT',?,?)",
+            (rev_id, doc_id, rev_num, parent, content, content_format, digest, task["context_json"]),
+        )
+        conn.execute("UPDATE documents SET current_revision_id=? WHERE id=?", (rev_id, doc_id))
+        conn.execute("UPDATE generation_tasks SET status='SUBMITTED' WHERE id=?", (task_id,))
+        _audit(conn, project_id, "DOCUMENT_REVISION_CREATED", {
+            "document_id": doc_id, "revision_id": rev_id, "task_id": task_id,
+            "generation_run_id": task["run_id"] if "run_id" in task.keys() else None,
+            "content_sha256": digest,
+        })
+    return {"document_id": doc_id, "revision_id": rev_id, "revision": rev_num, "status": "DRAFT", "sha256": digest}
 
 def get_documents(project_id: str) -> list[dict]:
     with connect() as conn:
