@@ -7,7 +7,8 @@ generation jobs). Feature routers for reviews/exports land in Fase 4+.
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
+from fastapi.responses import PlainTextResponse
 
 from app.api.v1 import (
     auth,
@@ -24,14 +25,20 @@ from app.api.v1 import (
     validation,
     workspaces,
 )
+from app.api.v1.deps import get_current_user
 from app.core.config import settings, validate_production_secret
 from app.core.errors import register_error_handlers
+from app.core.logging import RequestIdMiddleware, configure_json_logging
+from app.core.metrics import render_prometheus
 from app.infra.db.session import check_db_connection
 from app.mcp.http import McpExactPathEndpoint, mcp_http_app, mcp_http_lifespan
+from app.services import job_queue
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Structured JSON logs from the first request on (P5).
+    configure_json_logging()
     # Fail fast at startup (M1): never serve production traffic with
     # the default / too-short signing key. Settings construction
     # already validates this; the lifespan re-checks so a key rotated
@@ -54,6 +61,11 @@ app = FastAPI(
 )
 
 register_error_handlers(app)
+
+# One request id per HTTP request (P5): bound to the log context and
+# echoed back as the x-request-id response header. Pure ASGI, no
+# body buffering, so the /mcp SSE streams pass through untouched.
+app.add_middleware(RequestIdMiddleware)
 
 app.include_router(auth.router, prefix="/api/v1")
 app.include_router(workspaces.router, prefix="/api/v1")
@@ -86,11 +98,48 @@ app.add_route(
 
 @app.get("/health")
 def health():
-    """Liveness + database connectivity probe.
+    """Liveness + dependency probe (P5: extended).
 
     Returns ``{"status": "ok", "database": "ok"}`` when the app boots and
     PostgreSQL answers SELECT 1; ``database`` is ``"error"`` (and the
-    overall status ``"degraded"``) when the DB is unreachable.
+    overall status ``"degraded"``) when the DB is unreachable. Also
+    reports the Redis queue state (``"ok"`` / ``"error"`` /
+    ``"unavailable"`` when REDIS_URL is unset), the queue mode and
+    depth, and the application version. The ``status`` field keeps
+    its original meaning (database only) so existing checks keep
+    working; Redis health is reported, not folded in.
     """
     db_ok = check_db_connection()
-    return {"status": "ok" if db_ok else "degraded", "database": "ok" if db_ok else "error"}
+    redis_client = job_queue.get_redis_client()
+    if redis_client is None:
+        redis_status = "unavailable"
+        redis_depth = None
+    else:
+        try:
+            redis_client.ping()
+            redis_status = "ok"
+        except Exception:
+            redis_status = "error"
+        redis_depth = job_queue.queue_depth()
+    return {
+        "status": "ok" if db_ok else "degraded",
+        "database": "ok" if db_ok else "error",
+        "redis": redis_status,
+        "queue_mode": "redis" if redis_depth is not None else "in-process",
+        "redis_queue_depth": redis_depth,
+        "version": settings.app_version,
+    }
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+def metrics_endpoint(_user=Depends(get_current_user)):
+    """Prometheus text exposition (P5).
+
+    In-process counters + histograms: MCP tool calls by tool/status,
+    tool-call latency, provider calls/tokens by provider/model.
+    Operator-authenticated (same JWT as ``/api/v1/ops/status``);
+    numbers are per-process — a scraper sums across processes.
+    """
+    return PlainTextResponse(
+        render_prometheus(), media_type="text/plain; version=0.0.4"
+    )

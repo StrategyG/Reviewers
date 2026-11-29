@@ -36,6 +36,7 @@ Rules enforced here (not in routes):
 from __future__ import annotations
 
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -43,6 +44,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.metrics import observe_provider_call
 from app.domain.enums import (
     AuditEventType,
     DeadLetterState,
@@ -68,7 +70,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_events, job_queue, local_draft, template_service
+from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, template_service
 from app.services.context_service import assemble_context
 
 _MAX_ATTEMPTS_DEFAULT = 3
@@ -343,21 +345,49 @@ def _extract_provider_section_body(content: str, title: str) -> str:
 
 
 def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: GenerationJob,
-                              db: Session) -> object:
+                              db: Session, actor: User | None = None) -> object:
     """Bounded retry for transient provider errors only. Deterministic
-    (non-transient) errors raise immediately with no retry."""
+    (non-transient) errors raise immediately with no retry.
+
+    P4/P5: every adapter invocation is metered (provider calls +
+    latency + tokens) and a successful call writes one
+    ``provider_usage`` row in its own transaction — the tokens were
+    spent even if the generation that used them later fails. The
+    daily token budget is checked by the callers (``_generate_one``,
+    ``_generate_section``) BEFORE resolving the adapter, so an
+    over-budget project never reaches this function.
+    """
     last_error: ProviderError | None = None
     for attempt in range(1, job.max_attempts + 1):
         job.attempts = attempt
+        started = time.monotonic()
         try:
-            return adapter.generate(prompt, parameters=parameters)
+            response = adapter.generate(prompt, parameters=parameters)
         except ProviderError as exc:
+            observe_provider_call(
+                adapter.provider_name, adapter.model_name, "error",
+                time.monotonic() - started,
+            )
             last_error = exc
             db.commit()  # persist the attempts count before (re)raising
             if not exc.transient or attempt >= job.max_attempts:
                 raise
             job.status = GenerationJobStatus.RETRY_QUEUED
             db.commit()
+            continue
+        observe_provider_call(
+            adapter.provider_name, adapter.model_name, "ok",
+            time.monotonic() - started, usage=getattr(response, "usage", None),
+        )
+        provider_usage.record_provider_usage(
+            project_id=job.project_id,
+            user_id=actor.id if actor is not None else None,
+            job_id=job.id,
+            provider_name=adapter.provider_name,
+            model_name=adapter.model_name,
+            usage=getattr(response, "usage", None),
+        )
+        return response
     raise last_error  # pragma: no cover - loop always raises or returns
 
 
@@ -479,12 +509,18 @@ def _generate_one(
     notes: list = []
     provider_response = None
     if engine == GenerationEngine.PROVIDER:
+        # P4: hard stop before any provider spend — checked BEFORE
+        # the adapter is resolved, so an over-budget project is
+        # refused with rate_limited even when no provider is set up.
+        provider_usage.check_token_budget(
+            db, project_id=project.id, actor_id=actor.id, job_id=job.id,
+        )
         adapter = resolve_adapter(provider_name)  # raises ProviderNotConfiguredError when unset
         provider_response = _call_provider_with_retry(
             adapter, _provider_prompt(context),
             parameters={"mode": mode.value, "template": template.name,
                         "template_version": template_rev.version},
-            job=job, db=db,
+            job=job, db=db, actor=actor,
         )
         content = provider_response.content
         # Normalize the provider's front matter to real system values
@@ -1034,11 +1070,16 @@ def _generate_section(
     section is never stored."""
 
     if engine == GenerationEngine.PROVIDER:
+        # P4: same hard stop as _generate_one, before the adapter is
+        # resolved — one section call is one provider call.
+        provider_usage.check_token_budget(
+            db, project_id=project.id, actor_id=actor.id, job_id=job.id,
+        )
         adapter = resolve_adapter(provider_name)
         response = _call_provider_with_retry(
             adapter, _provider_section_prompt(context, title, preceding),
             parameters={"mode": GenerationMode.CREATE.value, "section": title},
-            job=job, db=db,
+            job=job, db=db, actor=actor,
         )
         body = _extract_provider_section_body(response.content, title)
         if not body:

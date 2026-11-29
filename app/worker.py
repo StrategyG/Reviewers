@@ -47,6 +47,7 @@ import sys
 import uuid
 
 from app.core.config import settings
+from app.core.logging import configure_json_logging
 from app.infra.db.session import SessionLocal
 from app.services import generation_service, job_queue, redelivery
 
@@ -179,8 +180,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=5,
                         help="BLPOP poll timeout in seconds (default 5)")
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    # P5: structured JSON logs on stderr (same format as the API).
+    configure_json_logging()
     if args.command == "list-dead":
         return _cmd_list_dead()
     if args.command == "requeue":
