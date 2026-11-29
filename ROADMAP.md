@@ -1,7 +1,7 @@
 # GDE Roadmap — Toward an Autonomous Document Engine
 
-> Status: `main` @ `6fd70c5` (PR #1 merged). Draft PR #3: worker redelivery +
-> dead-letter queue. This document is the single forward-looking roadmap; it
+> Status: main @ fdb7cbd (PR #1, PR #3, PR #4, PR #8 M1, PR #9 P1+P2, PR #11 M2+M3, PR #13 P4+P5, PR #14 M4+M5 merged). Active Draft PRs: `PR #5` R1.1, `PR #6` R1.5 MCP-only, `PR #7` MCP Roadmap, and this Draft PR for `P3+P6`.
+> This document is the single forward-looking roadmap; it
 > supersedes the "next steps" lists in the `IMPLEMENTATION_REPORT.md`
 > addenda. Changes to this roadmap go through a PR against this file
 > (draft first).
@@ -44,7 +44,13 @@ engine; authority stays with the human.
 | Plan validation persistence (Item B) | Done: `PlanValidationRun` / `PlanValidationFinding`, Alembic head `c4d5e6f7a8b9` |
 | Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
 | Review fixes (PR #1) | Done: M1–M3 + m1–m9, CI green |
-| Worker redelivery + dead-letter | Draft PR #3: max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409 |
+| Worker redelivery + dead-letter | Done (`PR #3` merged): max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409 |
+| M1 | Done (`PR #8` merged) |
+| P1+P2 | Done (`PR #9` merged) |
+| M2+M3 | Done (`PR #11` merged) |
+| P4+P5 | Done (`PR #13` merged) |
+| M4+M5 | Done (`PR #14` merged) |
+| P3+P6 Timeouts/async fallback + scoped agent credentials | In Progress — Draft PR |
 
 ## 2. R1 — Autonomous execution (worker 2.0)
 
