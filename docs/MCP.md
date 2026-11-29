@@ -115,7 +115,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (27)
+## Tools (29)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -144,6 +144,7 @@ form `[code] message`, using the same codes as the REST API
 | `get_document` | any member | One document with its current revision |
 | `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README) |
 | `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT |
+| `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process and returns the finished job. `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate) |
 | `run_validation` | OWNER/ADMIN/EDITOR | Deterministic validation (layers A–D) + advisory layer E; `semantic_mode="advisory"` (default) / `"provider"` (provider-backed JSON review; findings `E-PROVIDER-*`, always `NOT_VERIFIED`) |
 | `list_findings` | any member | Findings of the latest validation run (empty before the first run) |
 | `mark_ready_for_export` | OWNER/ADMIN/EDITOR | READY_FOR_EXPORT when the release threshold passes, else 409-style error listing blockers |
@@ -251,10 +252,12 @@ document bodies.
   default (`gemini-3.6-flash`) comes from Google's public docs.
 - **No binary download over MCP.** Export ZIPs are fetched via the
   HTTP API (see Resources).
-- **Synchronous generation.** Batch generation runs in-process
-  (same MVP limitation as the REST API); there is no Redis worker
-  yet. Long generations block the tool call — keep documents small
-  or use the HTTP batch job endpoints for large packages.
+- **Batch generation is async with Redis, synchronous without it.**
+  `generate_batch` returns the job QUEUED when a Redis queue is
+  available (poll `get_job`; a worker runs it); without Redis the
+  job runs in-process and the call returns the finished job, so a
+  large batch can block the tool call. Single-document generation
+  (`generate_document` / `revise_document`) is always synchronous.
 - **Audit log is append-only by convention**, not DB-enforced
   (same as the REST API).
 
@@ -263,7 +266,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (27 / 4 / 2);
+- exact tool/resource/prompt inventory (29 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -282,6 +285,15 @@ document bodies.
 - `semantic_mode="provider"` validation fails without a provider;
 - entry point fails fast (exit 2) without `GDE_MCP_USER_EMAIL`.
 
+`tests/test_mcp_batch.py` (7 tests, in-memory FastMCP client +
+fakeredis worker path): `generate_batch` creates a QUEUED BATCH job
+through MCP and the real worker path (`process_next`) completes it
+(3 DRAFT revisions); subset `node_ids`, `stop_after` → PAUSED →
+resume via HTTP → SUCCEEDED, pollable via `get_job`; REVIEWER
+forbidden, non-member `not_found`; DRAFT plan 409 unless
+`allow_unapproved_plan`; unknown node / bad engine / `stop_after`
+0 → `validation_error`.
+
 `tests/test_mcp_http.py` (10 tests, real HTTP JSON-RPC + real MCP
 client over `httpx.ASGITransport`): 401 without/invalid token,
 list/get as a JWT user, second-user isolation (404), member tools +
@@ -289,9 +301,9 @@ role enforcement over HTTP, DELETE → 405, real-client initialize +
 tool call, Host-with-port regression (421). `tests/test_mcp_members.py`:
 each member tool + 409 demote/remove last OWNER.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py -q`
-(10 + 10 + member tests passed). Full suite:
-`.venv/bin/python -m pytest tests/ -q` (164 passed).
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py -q`
+(10 + 10 + member tests + 7 batch tests passed). Full suite:
+`.venv/bin/python -m pytest tests/ -q` (192 passed, 1 skipped).
 
 ## Verifikasi live
 

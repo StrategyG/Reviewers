@@ -684,3 +684,70 @@ Keterbatasan:
   cakupan Item C; sudah dicakup Item 1 lewat stub).
 - Bukti mentah (log dev/build/start, HTML hasil curl) ada di
   `/tmp/gde-itemc/` — tidak masuk repo, seperti skrip smoke Item 1–3.
+## Addendum — M1: batch generation via MCP — 29 Nov 2026 (branch `mcp/batch-generation`)
+
+> Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum di
+> atas tidak diubah. M1 adalah item pertama `docs/MCP_ROADMAP.md`
+> (draft PR #7, belum di-merge); PR ini dibangun dari `main`
+> (62967a2) dan independen dari PR #5 (R1.1) dan PR #6 (R1.5-MCP).
+
+Satu tool MCP baru, `generate_batch` (`app/mcp/server.py`) — bentuk
+MCP dari `POST /document-plans/{plan_id}/generate-batch`, dengan
+semantik yang identik: memanggil `generation_service.generate_batch`
+yang sama dan mengembalikan bentuk job yang sama (`job_to_dict`).
+Parameter: `plan_id` (wajib), `node_ids` (default: semua node plan,
+urutan dependensi), `engine` (`"template"` default / `"provider"`),
+`provider_name`, `instruction`, `template_id`, `template_version`,
+`stop_after` (≥ 1, lalu job PAUSED dan bisa dilanjutkan), dan
+`allow_unapproved_plan` (pengecualian eksplisit dari gate plan
+APPROVED). Role OWNER/ADMIN/EDITOR (sama seperti
+`require_plan_write` di HTTP); non-member 404, REVIEWER 403.
+Dengan antrean Redis tersedia, panggilan kembali langsung dengan job
+QUEUED — dipantau lewat `get_job`, dikerjakan worker. Tanpa Redis,
+job berjalan sinkron in-process dan panggilan mengembalikan job yang
+sudah selesai (SUCCEEDED / FAILED / PAUSED), sama seperti HTTP.
+Tanpa migrasi — hanya kolom dan antrean yang sudah ada.
+
+Bukti:
+
+- **Tes baru 7** (`tests/test_mcp_batch.py`, client FastMCP
+  in-memory + fakeredis + jalur worker nyata `process_next`):
+  batch penuh lalu worker selesai (3 revisi DRAFT); subset 1 node;
+  `stop_after=1` → PAUSED → resume via HTTP → SUCCEEDED; poll via
+  `get_job`; REVIEWER forbidden; non-member `not_found`; plan DRAFT
+  409 kecuali `allow_unapproved_plan=true` (lalu SUCCEEDED); node
+  tak dikenal / engine buruk / `stop_after=0` → `validation_error`.
+  Satu bug tes sendiri diperbaiki selama pengerjaan (tes plan DRAFT
+  lupa seed template — bukan bug aplikasi). Set MCP+worker gabungan:
+  **54 passed**. **Full suite branch: 192 passed, 1 skipped,
+  2 warnings, 275,91 dtk** (baseline main 185 + 7 baru, 0 regresi).
+- **Live smoke 11/11** (`/tmp/gde-m1-live-smoke.py`, DB dev + Redis
+  nyata + transport stdio asli via konektor `custom.gde` + worker
+  nyata `python -m app.worker --once`): `list-tools` memuat
+  `generate_batch` (29 tool); `generate_batch` → QUEUED (3 item,
+  BATCH) → worker → SUCCEEDED; `get_job` QUEUED lalu SUCCEEDED;
+  3 revisi DRAFT; REVIEWER forbidden; subset 1 node → SUCCEEDED,
+  1 revisi. Observasi transien (bukan bug kode): pada run smoke
+  pertama, `worker --once` pertama tidak mengambil job (job tetap
+  QUEUED, `worker_attempts=0` — tidak pernah diklaim); `--once`
+  manual segera sesudahnya memproses job yang sama ke SUCCEEDED,
+  dan run ulang penuh smoke **11/11** tanpa perubahan kode.
+- Konektor `custom.gde` diperbarui ke kondisi tree ini: `tools.json`
+  di-regenerate (**29 tool**, `generate_batch` ada, tanpa tool
+  dead-letter PR #6 yang belum ada di tree ini), `generate_batch`
+  masuk `ALLOWED_TOOLS`, CONNECTOR.md diperbarui (29 tool;
+  `get_job` + `generate_batch` kini tercatat teruji live).
+
+Keterbatasan:
+
+- M1 memakai antrean global yang sudah ada di `main` (LPUSH +
+  BLPOP = LIFO antar job). Konkurensi nyata dan fairness antar
+  proyek menunggu R1.1 (PR #5, belum di-merge) — tool ini tidak
+  bergantung padanya, tapi antrean batch dari beberapa proyek
+  berbagi satu antrean sampai R1.1 masuk.
+- Resume setelah `stop_after` (PAUSED) masih lewat HTTP
+  (`POST /jobs/{id}/resume`) atau requeue worker — belum ada tool
+  MCP resume (bukan bagian M1; kandidat M8 / R4.3).
+- `docs/MCP_ROADMAP.md` sendiri ada di draft PR #7 yang belum
+  di-merge — penanda "M1 DONE" di roadmap itu belum ditulis di PR
+  ini; dicatat di deskripsi PR agar diperbarui saat PR #7 merge.

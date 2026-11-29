@@ -640,6 +640,54 @@ def revise_document(
         )
 
 
+@mcp.tool()
+def generate_batch(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    node_ids: Annotated[list[str] | None, Field(description="Plan node ids to generate (default: every node of the plan, in dependency order).")] = None,
+    engine: Annotated[str, Field(description="Engine: 'template' (deterministic local draft, default) or 'provider' (requires a configured AI provider; fails with provider_not_configured otherwise).")] = "template",
+    provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+    instruction: Annotated[str | None, Field(description="User instruction / change request recorded in provenance.")] = None,
+    template_id: Annotated[str | None, Field(description="Template UUID to render with (default: the plan's template).")] = None,
+    template_version: Annotated[int | None, Field(description="Template version to render with (default: latest).")] = None,
+    stop_after: Annotated[int | None, Field(description="Process at most this many documents, then PAUSE the job (resumable via the HTTP resume endpoint or a worker requeue; must be >= 1).")] = None,
+    allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+) -> dict:
+    """Generate a whole plan (or a subset of its nodes) as one batch
+    job (OWNER/ADMIN/EDITOR) — the MCP form of
+    POST /document-plans/{id}/generate-batch, with identical
+    semantics: same service call, same job shape.
+
+    Documents run in dependency order with a checkpoint after each
+    one; a failed document does not abort the others, and a paused
+    or failed job resumes without regenerating finished documents.
+    Every revision created is DRAFT — never approved.
+
+    With a Redis queue available the call returns immediately with
+    the job QUEUED — poll it with ``get_job`` (a worker picks it
+    up). Without Redis the job runs synchronously in-process and
+    this call returns the finished job (SUCCEEDED / FAILED /
+    PAUSED), so a large batch can take a while. The plan must be
+    APPROVED unless ``allow_unapproved_plan`` is set explicitly;
+    unknown node ids are rejected before any job row is created.
+    """
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        if stop_after is not None and stop_after < 1:
+            raise ToolError("[validation_error] 'stop_after' must be >= 1")
+        job = generation_service.generate_batch(
+            db, project=plan.project, plan=plan, actor=user,
+            node_ids=node_ids,
+            engine=_enum(engine, GenerationEngine, "engine"),
+            provider_name=provider_name, instruction=instruction,
+            template_id=_uuid(template_id, "template_id") if template_id is not None else None,
+            template_version=template_version,
+            stop_after=stop_after,
+            allow_unapproved_plan=allow_unapproved_plan,
+        )
+        return {"job": job_to_dict(job)}
+
+
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
