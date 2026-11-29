@@ -49,13 +49,42 @@ and the request is resolved to that user, with the same role checks
 as the REST API — no token → 401 `missing bearer token`, invalid
 token → 401, non-member → `not_found` (404, existence not leaked).
 
-- **Stateless.** The server keeps no session: POSTs are answered as
-  a single plain JSON object (`json_response=True` — allowed by the
-  MCP spec; this server sends no server-initiated messages), and
-  `DELETE /mcp` answers 405. There is no `mcp-session-id` to manage.
-- **Exact route.** `POST /mcp` is registered as an exact path (no
-  trailing slash, no 307 redirect — Starlette's `redirect_slashes`
-  would break the MCP client).
+- **Stateful sessions + resumability (P1).** The server keeps
+  sessions (`stateless=False`): a client initializes once, then
+  reuses its `mcp-session-id` on every POST and opens `GET /mcp`
+  for the long-lived SSE stream that carries server-initiated
+  messages (push notifications, see below). A session's events are
+  stored in a **Redis event store** (`app/mcp/event_store.py`,
+  Redis Streams, key `mcp:events:stream:<stream_id>`, capped at
+  1000 entries per stream; `REDIS_URL` unset or unreachable →
+  events are delivered live but not stored, and resumability
+  degrades instead of failing the call). A client that disconnects
+  reconnects with `Last-Event-ID` and the transport replays the
+  missed messages from the store. Only **one** standalone GET
+  stream is allowed per session (a second one is 409).
+- **Session ownership is bound in Redis.** On initialize, the
+  server records `mcp:session_owner:<session_id> → user_id`
+  (TTL 3600 s, refreshed per request). A request carrying another
+  user's session id is 401 `mcp session belongs to another user`;
+  an unknown session id is 401 `unknown mcp session;
+  re-initialize`. The binding means a stolen session id is
+  useless to anyone but its owner, and a server restart is
+  treated as normal MCP behaviour: the client re-initializes and
+  gets a new session.
+- **DELETE terminates the session.** `DELETE /mcp` with a valid
+  session id ends it (200/202/204); later requests with that id
+  are 401.
+- **Live sessions are not shared between processes.** The session
+  object itself lives in the serving process's memory (the SDK
+  keeps sessions in an in-memory dict; there is no session store
+  to plug in `mcp==1.21.0`). What IS shared in Redis: the event
+  store, the session-owner binding, and the push subscriptions —
+  so a client that re-initializes on another process keeps its
+  subscriptions and can resume missed events, but must open a new
+  transport connection. A deployment that needs session objects
+  to survive a process death is not possible with this SDK
+  version; run one MCP process per URL, or a load balancer with
+  session affinity.
 - **Client headers.** A POST must carry
   `Accept: application/json, text/event-stream`; the SDK rejects a
   bare `*/*` with 406. `GET /mcp` opens a long-lived SSE stream
@@ -115,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (29)
+## Tools (33)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -154,6 +183,57 @@ form `[code] message`, using the same codes as the REST API
 | `create_export` | OWNER/ADMIN/EXPORTER | Immutable versioned ZIP (real SHA-256 manifest); required docs must be ready or the export is blocked with the blocker list |
 | `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) |
 | `get_job` | any member | Generation job status, per-document items, error |
+| `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
+| `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
+| `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
+| `list_subscriptions` | any member | This user's subscriptions; jobs carry their current status for catch-up after a reconnect |
+
+## Push notifications (P2)
+
+Instead of polling `get_job`, a client subscribes and receives a
+standard MCP `notifications/message` (level `info`, logger `gde`)
+on its **streamable-HTTP GET stream** when a job reaches a terminal
+state. The notification `data` is structured:
+
+```json
+{"event": "job.completed", "job_id": "<uuid>", "project_id": "<uuid>",
+ "status": "SUCCEEDED", "engine": "template", "error_code": null}
+```
+
+`event` is one of `job.completed`, `job.failed`, `job.paused`,
+`job.cancelled`, `job.dead_lettered`; `status` is the job's terminal
+status, `error_code` the failure code when there is one. Events are
+published for every terminal transition: the synchronous path and
+the worker path publish from the same choke point
+(`_run_batch_sync`), `cancel_job` publishes `job.cancelled`, and
+the dead-letter path publishes `job.dead_lettered`.
+
+Rules that matter:
+
+- **Subscriptions are per user, in Redis** (`mcp:subs:user:<id>:jobs`
+  / `:projects` plus reverse sets per job/project), so they survive
+  a process death and a session re-establishment. Delivery is
+  best-effort: without Redis the subscribe tools fail with
+  `[service_unavailable]` instead of silently dropping the
+  subscription.
+- **Delivery needs a live session.** The serving process keeps a
+  per-process registry of live sessions (`app/mcp/live_sessions.py`);
+  a fan-out loop per process (`app/mcp/fanout.py`) subscribes to
+  the Redis channel `gde:mcp:events` and pushes each event to the
+  live sessions of its subscribed users. Any tool call re-registers
+  the calling session, so a client that re-initializes on a new
+  process is deliverable again the moment it calls any tool (its
+  natural `list_subscriptions` catch-up does this) — no fresh
+  subscribe call is needed.
+- **Membership is re-checked at send time.** A user removed from
+  the project after subscribing receives nothing; a non-subscriber
+  receives nothing. Subscribing is a manual human decision — the
+  server never subscribes on the client's behalf and never loops
+  a requeue from a notification.
+- **Over stdio there is no push.** A stdio session is a one-shot
+  process with no GET stream: subscribing records the
+  subscription, but nothing can be delivered to it. Use
+  streamable-HTTP for notifications.
 
 Invariants (identical to the REST API):
 
@@ -224,6 +304,7 @@ Environment variables:
 |---|---|---|
 | `GDE_MCP_USER_EMAIL` | yes (stdio only) | Email of the user the server acts as |
 | `DATABASE_URL` | no (defaults to `.env` / built-in dev value) | PostgreSQL connection string |
+| `REDIS_URL` | no (event store + push disabled without it) | Redis for the MCP event store, session-owner binding, and push subscriptions; same instance as the worker queues |
 | `MCP_ALLOWED_HOSTS` | no (HTTP only; JSON list) | Host allowlist for DNS-rebinding protection on `/mcp`; default `["localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver"]` |
 
 No secret is ever sent to the MCP client. The server never logs
@@ -239,11 +320,15 @@ document bodies.
 
 ## Limitations (honest)
 
-- **HTTP transport is single-process.** The session manager lives
-  per event loop with in-memory state; there is no Redis and no
-  server-initiated messages (hence JSON responses). A multi-process
-  deployment needs a shared session store — follow-up, not in this
-  release. Stdio remains single-user as before.
+- **HTTP transport is stateful but single-process for live
+  sessions.** Sessions, the event store, the owner binding, and
+  subscriptions are shared in Redis (see "HTTP transport" above),
+  so a client can re-initialize on another process and resume —
+  but a live session object cannot move between processes with
+  `mcp==1.21.0`, so run one MCP process per URL or use session
+  affinity. Without Redis there is no resumability and no push
+  (calls still work; subscribing fails with
+  `[service_unavailable]`).
 - **AI provider: Gemini adapter exists; live Gemini not verified.**
   `engine="provider"` and `semantic_mode="provider"` now work when
   `AI_PROVIDER=gemini` + a key are configured (see README), tested
@@ -266,7 +351,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (29 / 4 / 2);
+- exact tool/resource/prompt inventory (33 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -294,16 +379,34 @@ forbidden, non-member `not_found`; DRAFT plan 409 unless
 `allow_unapproved_plan`; unknown node / bad engine / `stop_after`
 0 → `validation_error`.
 
-`tests/test_mcp_http.py` (10 tests, real HTTP JSON-RPC + real MCP
+`tests/test_mcp_http.py` (11 tests, real HTTP JSON-RPC + real MCP
 client over `httpx.ASGITransport`): 401 without/invalid token,
 list/get as a JWT user, second-user isolation (404), member tools +
-role enforcement over HTTP, DELETE → 405, real-client initialize +
-tool call, Host-with-port regression (421). `tests/test_mcp_members.py`:
-each member tool + 409 demote/remove last OWNER.
+role enforcement over HTTP, session-owner binding (another user's
+session id → 401, unknown id → 401), DELETE terminates the
+session, real-client initialize + tool call, Host-with-port
+regression (421). `tests/test_mcp_members.py`: each member tool +
+409 demote/remove last OWNER.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py -q`
-(10 + 10 + member tests + 7 batch tests passed). Full suite:
-`.venv/bin/python -m pytest tests/ -q` (192 passed, 1 skipped).
+`tests/test_mcp_event_store.py` (5 tests, fakeredis): store +
+replay in order, unknown/synthetic ids → no replay, stream cap,
+degradation without Redis / with unreachable Redis.
+`tests/test_mcp_subscriptions.py` (7 tests, in-memory FastMCP
+client + shared fakeredis): subscribe/list/unsubscribe (job and
+project), role checks, no-Redis → `service_unavailable`, push
+delivery only to subscribers, membership re-checked at send time,
+and the reconnect regression — after the live-session registry is
+cleared (process death), a plain `list_subscriptions` call
+re-registers the session and the next event is delivered without
+a fresh subscribe call.
+
+Note: the in-process ASGI transports (Starlette `TestClient`,
+`httpx.ASGITransport`) block forever on an infinite SSE GET
+stream — they cannot hold it open — so the GET stream itself is
+covered only by the live smoke below, not by pytest.
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (205 passed, 1 skipped).
 
 ## Verifikasi live
 

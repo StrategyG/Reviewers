@@ -751,3 +751,130 @@ Keterbatasan:
 - `docs/MCP_ROADMAP.md` sendiri ada di draft PR #7 yang belum
   di-merge — penanda "M1 DONE" di roadmap itu belum ditulis di PR
   ini; dicatat di deskripsi PR agar diperbarui saat PR #7 merge.
+
+## Addendum — P1+P2: shared sessions (event store) + notifications/subscriptions — 29 Nov 2026 (branch `mcp/shared-sessions-notifications`)
+
+Roadmap MCP (`docs/MCP_ROADMAP.md`, PR #7, belum di-merge): item P1
+(shared session store) + P2 (notifications + subscriptions,
+R4.1/R4.2). Dikerjakan setelah M1 (PR #8, sudah merge).
+
+### Penerimaan yang disesuaikan (disetujui user 29 Nov 14:15 WIB)
+
+Audit teknis membuktikan penerimaan P1 harfiah di roadmap TIDAK
+dapat dibangun: di SDK `mcp==1.21.0` sesi hidup di dict in-memory
+manager (`_server_instances`), tidak ada session store yang bisa
+di-plug; satu-satunya bagian yang bisa dibagi antar proses adalah
+event store (ABC saja, tanpa implementasi bawaan); spesifikasi MCP
+memperlakukan hilangnya sesi saat server restart sebagai perilaku
+normal (klien re-initialize). Yang dibangun sebagai gantinya:
+
+- Event store Redis (`app/mcp/event_store.py`, Redis Streams,
+  cap 1000 entri/stream) + sesi stateful SSE (bukan stateless).
+- Ikatan pemilik sesi di Redis (`mcp:session_owner:<id>`,
+  TTL 3600 dtk): request dengan session id milik user lain → 401,
+  session id tak dikenal → 401.
+- Subscription + event di Redis dikunci ke USER (bukan sesi):
+  proses mati tidak menghilangkan langganan/event; delivery lewat
+  subscriber Redis per proses → sesi lokal.
+- Objek sesi hidup tidak berpindah proses — koneksi transport
+  harus dibuka ulang (klien SSE melakukan ini otomatis).
+
+### Yang diimplementasi
+
+- `app/mcp/event_store.py` — `RedisEventStore(EventStore)`:
+  `store_event` (XADD, `approximate=False`), `replay_events_after`
+  (XRANGE eksklusif dari `Last-Event-ID`); best-effort: Redis down
+  → id sintetis / replay None, tidak pernah raise.
+- `app/mcp/http.py` — ditulis ulang untuk stateful:
+  `stateless=False, json_response=False, event_store=RedisEventStore()`;
+  `McpAuthMiddleware` mengikat pemilik sesi (dict lokal sebagai
+  fast path + fallback saat Redis down) dan menutup `SessionLocal()`
+  SEBELUM dispatch (sesi DB tidak lagi dipegang selama stream SSE
+  hidup); fan-out task per loop (`_start_fanout_once`, idempotent).
+- `app/mcp/live_sessions.py` — registry per proses
+  (`dict[user_id, WeakSet[ServerSession]]`).
+- `app/mcp/subscriptions.py` — forward/reverse set Redis
+  (`mcp:subs:user:{id}:jobs|:projects`,
+  `mcp:subs:job:{id}`/`mcp:subs:project:{id}`),
+  channel `gde:mcp:events`.
+- `app/mcp/fanout.py` — `deliver_event` (resolve subscriber,
+  cek ulang membership per user, kirim `send_log_message`
+  level info logger `gde`, prune sesi gagal) + `fanout_loop`
+  (pub/sub, reconnect backoff 1/2/5/10/30 dtk).
+- `app/services/job_events.py` — `publish_job_event` /
+  `publish_terminal_event` (SUCCEEDED→`job.completed`,
+  FAILED→`job.failed`, PAUSED→`job.paused`,
+  CANCELLED→`job.cancelled`, dead-letter→`job.dead_lettered`).
+  Publisher ter-wire di `_run_batch_sync` (choke point tunggal
+  jalur sync + worker + resume), branch early-FAILED
+  `run_batch_job`, `cancel_job`, dan `handle_worker_failure`.
+- `app/mcp/server.py` — 4 tool baru (total 33):
+  `subscribe_to_job`, `subscribe_to_project`, `unsubscribe`,
+  `list_subscriptions` (jobs diperkaya status saat ini untuk
+  catch-up). Setiap tool call mendaftarkan ulang sesi hidup
+  pemanggil (`_register_current_live_session` via `_session()`).
+
+### Tiga bug nyata yang ditemukan live smoke (diperbaiki di PR ini)
+
+1. **Sesi tidak terdaftar ulang setelah re-init (P2).** Langganan
+   bertahan di Redis, tapi delivery butuh objek sesi hidup yang
+   hanya ada di memori proses. Klien yang re-init di proses baru
+   tidak terdaftar sampai ia memanggil tool subscribe lagi —
+   `list_subscriptions`-nya menunjukkan langganan hidup sementara
+   delivery mati diam-diam. Perbaikan: `_session()` mendaftarkan
+   sesi pemanggil pada SETIAP tool call. Tes regresi di
+   `test_mcp_subscriptions.py` (registry dikosongkan = proses mati,
+   lalu `list_subscriptions` → sesi terdaftar lagi → event
+   terkirim).
+2. **Replay mengembalikan EventMessage yang salah tipe.**
+   `replay_events_after` memanggil callback dengan `JSONRPCMessage`
+   mentah, padahal kontrak SDK adalah `EventMessage(message,
+   event_id)`; `_create_event_data` mengakses `.message` /
+   `.event_id` → AttributeError → SDK menelan exception dan
+   stream replay berakhir kosong. Perbaikan: kirim
+   `EventMessage(message, event_id=<id asli>)`. Tes unit diperbaiki
+   (sebelumnya memodelkan callback sebagai pesan mentah — celah
+   yang membiarkan bug ini lolos).
+3. **Worker crash di antrean kosong (drive-by, di luar P1/P2).**
+   `socket_timeout=5` di `get_redis_client()` sama dengan timeout
+   BLPOP (5 dtk): antrean kosong membuat kedua timer berlomba dan
+   worker keluar 1 dengan Redis TimeoutError, bukan polling lagi.
+   Perbaikan: `socket_timeout=30` + komentar. Diverifikasi live:
+   `worker --once` di antrean kosong (depth 0) keluar 0.
+
+Bukan bug (dijelaskan di smoke): antrean `main` adalah LIFO
+(LPUSH+BLPOP; FIFO baru di R1.1/PR #5 yang belum merge), jadi
+urutan selesai job2/job3 tidak dijamin — smoke mengurutkan
+berdasarkan entry id Redis, bukan asumsi urutan. Peringatan
+"Error parsing SSE message" (data SSE kosong) berasal dari
+client SDK saat menerima ping SSE — benign, di luar cakupan.
+
+### Verifikasi
+
+- **Full suite: 205 passed, 1 skipped, 2 warnings, 292,53 dtk**
+  (baseline main 192 + 13 tes baru: 5 event store, 7
+  subscription incl. regresi, 1 HTTP net; 0 regresi).
+- **Live smoke 20/20** (`/tmp/gde-p1p2-live-smoke.py`, dua uvicorn
+  asli :8123/:8124 + DB dev + Redis nyata + worker nyata):
+  initialize + batch di A, subscribe job+project, GET SSE stream
+  terbuka, A dimatikan (SIGTERM), re-init di B (sesi baru, user
+  sama) → `list_subscriptions` masih memuat langganan,
+  `job.completed` diterima di B TANPA polling, user
+  tak-subscribe menerima 0, dua event di GET stream, replay
+  dengan `Last-Event-ID` mengembalikan hanya event yang lebih
+  baru, DELETE mengakhiri sesi (401 sesudahnya), session id di
+  bawah token user lain → 401.
+- `docs/MCP.md`: transport ditulis ulang (stateful + event store +
+  owner binding + push), inventaris tool 33, bagian "Push
+  notifications (P2)", `REDIS_URL` di tabel env.
+- `docs/MCP_ROADMAP.md` TIDAK disentuh (hanya ada di branch PR #7)
+  — penanda P1/P2 DONE dicatat di deskripsi PR.
+
+Keterbatasan:
+
+- Sesi hidup tidak berpindah proses (batas SDK, lihat di atas).
+- Tanpa Redis: tidak ada resumability dan tidak ada push
+  (subscribe gagal `[service_unavailable]`; tool lain tetap jalan).
+- Tes pytest tidak dapat menahan GET stream SSE tak-hingga
+  (keterbatasan harness TestClient/ASGITransport, bukan bug
+  aplikasi) — cakupan itu hanya di live smoke.

@@ -24,7 +24,7 @@ import uuid
 from contextlib import contextmanager
 from typing import Annotated
 
-from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 from sqlalchemy import select
@@ -47,6 +47,7 @@ from app.domain.enums import (
 )
 from app.domain.errors import DomainError, NotFoundError
 from app.infra.db.session import SessionLocal
+from app.mcp import live_sessions, subscriptions
 from app.mcp.auth import (
     McpConfigError,
     current_mcp_user_id,
@@ -72,6 +73,7 @@ from app.mcp.serialize import (
 )
 from app.models.document import Document, DocumentRevision
 from app.models.export import ExportPackage
+from app.models.job import GenerationJob
 from app.models.plan import DocumentNode, DocumentPlan
 from app.models.project import Project, ProjectMember
 from app.models.review import Review
@@ -109,6 +111,7 @@ def _session():
     db = SessionLocal()
     try:
         user = _resolve_actor(db)
+        _register_current_live_session(user)
         yield db, user
         db.commit()
     except DomainError as exc:
@@ -896,6 +899,149 @@ def get_job(
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
         return {"job": job_to_dict(job)}
+
+
+# ---------------------------------------------------------------------------
+# Job / project subscriptions (P2 push notifications)
+# ---------------------------------------------------------------------------
+
+def _register_live_session(user, ctx: Context) -> None:
+    """Record this call's live session for push delivery (P2).
+
+    Best-effort: when there is no request session (should not
+    happen on either transport) nothing is registered and the
+    subscription still stands in Redis.
+    """
+    try:
+        session = ctx.request_context.session
+    except Exception:
+        return
+    if session is not None:
+        live_sessions.register(str(user.id), session)
+
+
+def _register_current_live_session(user) -> None:
+    """Record the calling session for push delivery, on EVERY tool
+    call (P2; invoked from ``_session()``).
+
+    A subscription lives in Redis per user, so it survives a process
+    death — but delivery needs the *live* session object, which lives
+    only in the serving process's memory. A client that re-initializes
+    on a new process (the normal reconnect flow) has a new session
+    object that nothing has registered yet; without this, only a fresh
+    subscribe call would re-register it and a merely re-initialized
+    client would silently get no push — its ``list_subscriptions``
+    catch-up call would show the subscription alive while delivery
+    stayed dead. Found by the P1+P2 live smoke, 29 Nov 2026:
+    the re-initialized client got no ``job.completed`` for a job it
+    was still subscribed to.
+
+    Best-effort and idempotent: outside a request (direct service
+    calls, tests driving the service layer) ``mcp.get_context()``
+    has no request context and nothing is registered; the
+    subscription still stands in Redis and the subscribe tools
+    register explicitly (which also covers stdio, where the actor
+    comes from configuration rather than a request).
+    """
+    try:
+        ctx = mcp.get_context()
+        session = ctx.request_context.session
+    except (ValueError, LookupError):
+        return
+    if session is not None:
+        live_sessions.register(str(user.id), session)
+
+
+@mcp.tool()
+def subscribe_to_job(
+    job_id: Annotated[str, Field(description="Generation job UUID to subscribe to.")],
+    ctx: Context,
+) -> dict:
+    """Subscribe to push notifications for one generation job.
+
+    The client receives a ``notifications/message`` (level ``info``,
+    logger ``gde``) with structured ``data`` when the job completes,
+    fails, pauses, is cancelled, or is dead-lettered — no polling.
+    The subscription is stored per user in Redis, so it survives a
+    process death and a session re-establishment; delivery itself
+    needs a live stateful streamable-HTTP session (over stdio the
+    subscription is recorded but nothing can be pushed to a
+    one-shot process). Any project member may subscribe; a client
+    that never subscribed receives nothing.
+    """
+    with _session() as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        subscriptions.subscribe_job(str(user.id), str(job.id))
+        _register_live_session(user, ctx)
+        return {"subscribed": {"job_id": str(job.id),
+                               "project_id": str(job.project_id),
+                               "status": job.status.value}}
+
+
+@mcp.tool()
+def subscribe_to_project(
+    project_id: Annotated[str, Field(description="Project UUID to subscribe to.")],
+    ctx: Context,
+) -> dict:
+    """Subscribe to push notifications for every job in one project.
+
+    Same delivery semantics as ``subscribe_to_job``: a
+    ``notifications/message`` per job completion, failure, pause,
+    cancellation, or dead-lettering in this project. Any project
+    member may subscribe.
+    """
+    with _session() as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        subscriptions.subscribe_project(str(user.id), str(project.id))
+        _register_live_session(user, ctx)
+        return {"subscribed": {"project_id": str(project.id)}}
+
+
+@mcp.tool()
+def unsubscribe(
+    job_id: Annotated[str | None, Field(description="Generation job UUID to stop following.")] = None,
+    project_id: Annotated[str | None, Field(description="Project UUID to stop following.")] = None,
+) -> dict:
+    """Stop receiving push notifications for one job and/or project.
+
+    Pass at least one of ``job_id`` / ``project_id``. Returns
+    whether each named subscription existed and was removed.
+    """
+    if job_id is None and project_id is None:
+        raise ToolError("[validation_error] pass job_id, project_id, or both")
+    removed: dict = {}
+    with _session() as (db, user):
+        if job_id is not None:
+            job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+            require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+            removed["job_id"] = subscriptions.unsubscribe_job(str(user.id), str(job.id))
+        if project_id is not None:
+            project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+            removed["project_id"] = subscriptions.unsubscribe_project(
+                str(user.id), str(project.id))
+        return {"unsubscribed": removed}
+
+
+@mcp.tool()
+def list_subscriptions() -> dict:
+    """List this user's job and project push subscriptions.
+
+    Jobs carry their current status, so a client that
+    re-established its session can catch up on anything it missed
+    without polling each job individually.
+    """
+    with _session() as (db, user):
+        subs = subscriptions.list_subscriptions(str(user.id))
+        jobs = []
+        for job_id in subs["jobs"]:
+            job = db.get(GenerationJob, uuid.UUID(job_id))
+            if job is None:
+                continue
+            jobs.append({"job_id": str(job.id),
+                         "project_id": str(job.project_id),
+                         "status": job.status.value})
+        return {"jobs": jobs, "projects": subs["projects"]}
 
 
 # ---------------------------------------------------------------------------

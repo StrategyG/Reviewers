@@ -63,7 +63,14 @@ def get_redis_client():
 
         client = redis_lib.Redis.from_url(
             url, decode_responses=True,
-            socket_connect_timeout=2, socket_timeout=5,
+            # Must exceed every BLPOP timeout the worker uses
+            # (default 5s, see dequeue_job_id): with socket_timeout
+            # equal to the BLPOP timeout, an idle queue raced the two
+            # timers and the worker exited 1 with a Redis
+            # TimeoutError instead of polling again (found by the
+            # P1+P2 live smoke, 29 Nov 2026). Keep --timeout below
+            # this value.
+            socket_connect_timeout=2, socket_timeout=30,
         )
         client.ping()
         return client

@@ -54,7 +54,7 @@ from app.domain.errors import ConflictError, NotFoundError
 from app.infra.db.session import SessionLocal
 from app.models.dead_letter import DeadLetterJob
 from app.models.job import GenerationJob
-from app.services import audit_service, job_queue
+from app.services import audit_service, job_events, job_queue
 
 logger = logging.getLogger(__name__)
 
@@ -195,6 +195,9 @@ def handle_worker_failure(job_id: uuid.UUID, error: Exception | str,
                 return "unknown"
             outcome = _record_failure(db, job=job, error=error, client=client)
             db.commit()
+            if outcome == "dead_letter":
+                # P2 push: subscribers learn the job will never run again.
+                job_events.publish_job_event("job.dead_lettered", job)
             logger.info("worker: job %s failure #%d -> %s",
                         job_id, job.worker_attempts, outcome)
             return outcome
