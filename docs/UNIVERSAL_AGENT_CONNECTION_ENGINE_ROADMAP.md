@@ -3,7 +3,18 @@
 **Product:** Reviewers — Universal Document Generation MCP  
 **Target branch:** `spec-v2-universal-document-mcp`  
 **Workstream:** External agent and web-application connectivity  
-**Status:** PLANNED — not implemented or site-qualified by this roadmap update.
+**Roadmap classification:** ADOPTED — formal Phase 13 / V12 Workstream W16 / Execution Batch B17.  
+**Implementation status:** PLANNED — not implemented or site-qualified.
+
+
+## Roadmap adoption
+
+UACE/UUAB is an adopted product roadmap workstream, formally included in:
+- `docs/ROADMAP.md` — Phase 13.
+- `docs/V12_ROADMAP.md` — Workstream W16.
+- `docs/V12_EXECUTION_PLAN.md` — Execution Batch B17.
+
+This specification is the authoritative design and acceptance reference for that workstream. It is not a draft proposal. Its implementation status remains PLANNED until code, tests, operational evidence and site qualification satisfy its exit criteria.
 
 ## 1. Objective
 
