@@ -174,7 +174,8 @@
 | M9 | Security | Security review/remediation |
 | M10 | Reliability | Load/recovery/observability |
 | M11 | Evaluation | Reproducible benchmark |
-| M12 | Release | Production gate |\n| M13 | UACE/UUAB connectivity | Native adapter and site-specific browser end-to-end qualification, security review and artifact evidence |
+| M12 | Release | Production gate |
+| M13 | UACE/UUAB connectivity | Native adapter and site-specific browser end-to-end qualification, security review and artifact evidence |
 
 
 ## Phase 13 — Universal Agent Connection & Cloud Browser Bridge (UACE/UUAB)
