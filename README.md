@@ -11,7 +11,10 @@ A domain-neutral MCP server specification for dynamic, structured, traceable doc
 - Markdown, JSON, CSV, TXT and ZIP export contracts
 
 ## Status
-Specification and initial architecture baseline only. No production implementation is claimed.
+MVP document-generation workflows are implemented in part. The repository is not production-ready; see [Status](docs/STATUS.md) for evidence and known gaps.
+
+## Optional UUAB browser runtime
+An initial opt-in, read-only Playwright runtime is available for trusted single-user stdio use. It requires an exact HTTPS hostname allowlist and is not a cloud-deployed service. See [Cloud Browser Runtime](docs/CLOUD_BROWSER_RUNTIME.md).
 
 ## Documents
 - [Architecture](docs/ARCHITECTURE.md)
