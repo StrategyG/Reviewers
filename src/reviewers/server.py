@@ -9,7 +9,8 @@ from .release_engine import create_release_candidate, export_release
 from .browser_runtime import BrowserPolicy, BrowserRuntime
 from .generation_engine import (
     GenerationError, start_generation, submit_generation_output, get_generation_run,
-    resume_generation_run, cancel_generation_run,
+    resume_generation_run, cancel_generation_run, start_generation_batch,
+    advance_generation_batch, get_generation_batch, cancel_generation_batch,
 )
 
 mcp = FastMCP("Universal Document Generation MCP")
@@ -134,6 +135,43 @@ def resume_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
 def cancel_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
     """Cancel a queued, awaiting-host, or running generation run where cancellation is still possible."""
     return cancel_generation_run(project_id, generation_run_id)
+
+
+@mcp.tool()
+async def start_generation_batch_tool(
+    project_id: str,
+    plan_id: str,
+    mode: str = "HOST_ASSISTED",
+    operations_by_document: dict | None = None,
+    source_ids: list[str] | None = None,
+    instructions_by_document: dict | None = None,
+    limits: dict | None = None,
+    provider_name: str = "",
+    model_name: str = "",
+    idempotency_key: str = "",
+) -> dict:
+    """Start a dependency-aware multi-document batch. Only nodes with approved dependencies are started."""
+    return await start_generation_batch(
+        project_id, plan_id, mode=mode, operations_by_document=operations_by_document,
+        source_ids=source_ids, instructions_by_document=instructions_by_document,
+        limits=limits, provider_name=provider_name or None, model_name=model_name or None,
+        idempotency_key=idempotency_key or None,
+    )
+
+@mcp.tool()
+async def advance_generation_batch_tool(project_id: str, generation_batch_id: str) -> dict:
+    """Advance a batch after upstream dependency revisions have been validated and approved."""
+    return await advance_generation_batch(project_id, generation_batch_id)
+
+@mcp.tool()
+def get_generation_batch_tool(project_id: str, generation_batch_id: str) -> dict:
+    """Read batch status, per-document states, child run IDs and output revision IDs."""
+    return get_generation_batch(project_id, generation_batch_id)
+
+@mcp.tool()
+async def cancel_generation_batch_tool(project_id: str, generation_batch_id: str) -> dict:
+    """Cancel active child generation runs and mark unstarted batch items cancelled."""
+    return await cancel_generation_batch(project_id, generation_batch_id)
 
 
 @mcp.tool()
