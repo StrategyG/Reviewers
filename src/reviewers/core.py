@@ -238,8 +238,8 @@ def submit_generated_document(
         ).fetchone()
         if not task:
             raise ValueError("generation task not found")
-        if task["status"] != "AWAITING_HOST_OUTPUT":
-            raise ValueError("generation task is not awaiting output")
+        if task["status"] not in {"AWAITING_HOST_OUTPUT", "RUNNING"}:
+            raise ValueError("generation task is not ready to persist output")
         task_base = task["base_revision_id"] if "base_revision_id" in task.keys() else None
         expected_base = expected_base_revision_id or task_base
         code = task["document_code"]
@@ -250,7 +250,7 @@ def submit_generated_document(
         if expected_base is not None and current_revision_id != expected_base:
             raise ValueError("base revision conflict: document changed since generation context was prepared")
         changed = conn.execute(
-            "UPDATE generation_tasks SET status='SUBMITTING' WHERE id=? AND status='AWAITING_HOST_OUTPUT'",
+            "UPDATE generation_tasks SET status='SUBMITTING' WHERE id=? AND status IN ('AWAITING_HOST_OUTPUT','RUNNING')",
             (task_id,),
         ).rowcount
         if changed != 1:
