@@ -88,6 +88,7 @@
 - Added fake-Playwright unit tests for domain policy, navigation, session ownership, snapshots, screenshot hash, network route blocking, capacity and action limits.
 - Browser is disabled by default. Exact domains must be set in `REVIEWERS_BROWSER_ALLOWED_DOMAINS`.
 - **Implemented scope is partial and read-only.** No click/fill/submit, downloads, persistent login, human handoff, queue/worker recovery, artifact verification or site adapter qualification.
-- Existing project IDs provide only local namespace scoping; they are not authenticated caller identities. Current tools are appropriate only for the trusted single-user stdio deployment. Remote/public exposure is BLOCKED pending authentication, RBAC, tenant isolation and network egress controls.
-- Unit tests use a fake browser backend. Actual Chromium launch, Docker isolation, cloud deployment, egress firewall, remote MCP transport and real-site compatibility are **NOT VERIFIED**.
+- Added a separate `reviewers-browser-mcp` entry point for authenticated Streamable HTTP using an external OAuth 2.1 resource-server trust configuration: RS256/JWKS validation, issuer/audience/expiration, required `uuab:browser` scope, resource URL validation and issuer-qualified session ownership.
+- Reviewers does not provide an Authorization Server or sign users in; a separately configured external identity provider must issue access tokens. The OAuth provider, public endpoint, TLS proxy, container egress firewall, JWKS rotation, token revocation policy and site-specific adapter remain NOT CONFIGURED / NOT VERIFIED.
+- Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch, cloud deployment, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility are **NOT VERIFIED**.
 - UACE overall remains PARTIAL / NOT PRODUCTION READY.
