@@ -123,3 +123,68 @@ The individual AR contracts are grouped into seven implementation engines to sim
 7. **Approval & Completion Engine** — AR-10, AR-12; critical-action gates, separation of duties and completion computed solely from verified evidence.
 
 The seven engines are grouping labels, not seven newly implemented subsystems. Their acceptance is determined by the underlying AR contracts and test evidence.
+
+
+## Universal Agent Connection Engine (UACE) and Universal UI Agent Bridge (UUAB)
+
+### Goal
+Allow an MCP client (including free-tier clients where MCP/tool connection is supported) to request tasks that Reviewers executes through its own isolated browser runtime. This does **not** grant access to ChatGPT's internal Cloud Browser. Reviewers owns browser infrastructure, session security, execution and evidence.
+
+### Connection paths
+- **Native/protocol connection:** API, supported A2A protocol, or connector endpoint where available.
+- **Universal UI Agent Bridge:** browser automation or computer-use against a user-authorized web UI when no supported API/protocol is available and the site permits such automation.
+
+### UACE capability backlog
+- UACE-01 Connection profiles, adapters and capability manifests.
+- UACE-02 Authentication/session provisioning, secure credential handling, session encryption and revocation.
+- UACE-03 Capability discovery, health checks, endpoint/UI capability checks.
+- UACE-04 Protocol gateway and message/task bridge.
+- UACE-05 Task handoff, lifecycle, asynchronous status and return channel.
+- UACE-06 Permission-scoped sessions, isolated browser contexts and tenant isolation.
+- UACE-07 Connection telemetry, trace IDs and audit events.
+
+### UUAB / Cloud Browser backlog
+- UUAB-01 Cloud browser runtime with isolated, disposable or explicitly persistent sessions.
+- UUAB-02 Browser worker and approved automation library/driver.
+- UUAB-03 UI state detector: login, loading, generation, error, result and ambiguous states.
+- UUAB-04 Browser task contract: steps, allowed domains, action policy, timeout and expected evidence.
+- UUAB-05 Human-readable progress and safe interruption/cancellation.
+- UUAB-06 Artifact collector: user-authorized download/capture and storage.
+- UUAB-07 Artifact verification: file existence, hash, format, metadata and task association.
+- UUAB-08 Screenshots/DOM snapshots and event evidence with privacy minimization.
+- UUAB-09 Checkpoint/recovery, reconciliation and bounded retries.
+- UUAB-10 Human approval gates for login handoff, external submissions, purchases, destructive actions, and other consequential actions.
+- UUAB-11 Prompt-injection and hostile-page defenses: treat page content as untrusted, prohibit page instructions from changing Reviewers policies, credentials or task scope.
+- UUAB-12 Policy and site-permission compliance checks; block automation where prohibited, CAPTCHA or access controls must not be bypassed, and require manual intervention where appropriate.
+
+### Example: client -> Reviewers -> Google Flow UI
+1. MCP client sends a video-generation task with approved prompt, inputs and constraints.
+2. Reviewers creates a task and scoped execution plan.
+3. UACE checks connection profile and availability; UUAB checks site and policy eligibility.
+4. Browser worker uses an authorized session and performs only contract-scoped actions.
+5. Worker monitors UI states; ambiguous state, CAPTCHA, unexpected login or policy block stops execution and returns BLOCKED/NEEDS_USER.
+6. Result is collected only when available through the UI; artifact is verified and stored.
+7. Evidence and status are returned to MCP client. A UI success indication alone is not sufficient proof of a valid artifact.
+
+### Security, privacy and operational constraints
+- Browser sessions are isolated, least-privilege and revocable; secrets never enter task prompts, logs or artifact evidence.
+- User-provided login/authorization is required; no credential theft, session hijacking, CAPTCHA bypass or evasion of access controls.
+- Browser content is untrusted input and cannot override system policy, task scope, approvals or validator rules.
+- Domain allowlist, action allowlist, timeouts, resource limits, download restrictions and safe output handling are mandatory.
+- External service terms, user quotas, availability, and UI changes may constrain automation; no compatibility or success guarantees.
+- UI automation is less reliable than a supported API/protocol and must expose BLOCKED, RETRYABLE, FAILED and NOT VERIFIED outcomes.
+- Persistent browser sessions require explicit user consent and secure storage; prefer short-lived isolated sessions.
+
+### Acceptance criteria
+- Connection creation, health check, disconnect and revocation are tested.
+- Browser sessions are isolated across users/tasks; secrets are absent from logs/evidence.
+- Allowed and denied action-policy tests pass; page-injected instructions cannot expand scope.
+- UI state transitions are tested using mocked/fault-injected scenarios.
+- Timeout, cancellation, crash/recovery, duplicate task and retry exhaustion are tested.
+- Artifact verification tests reject missing, wrong-task, malformed or unverified outputs.
+- Human-intervention states are handled without bypassing CAPTCHA or authentication barriers.
+- End-to-end evidence ties client request, task, browser session (opaque ID), actions, output hash, validation and status.
+- Integration is labeled qualified only for individually tested sites and workflows; no universal browser compatibility claim.
+
+### Status
+UACE/UUAB are ROADMAP TARGETS, not currently implemented or qualified by this documentation update. ChatGPT Free access to internal ChatGPT Cloud Browser is not implied; a compatible MCP client may invoke Reviewers-owned browser infrastructure subject to client MCP support, connection availability, authorization and site policy.
