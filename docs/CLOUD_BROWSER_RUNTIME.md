@@ -10,7 +10,7 @@ This delivery adds the first executable browser-runtime slice to Reviewers. It i
 - Browser is disabled by default. Activation requires an explicit HTTPS hostname allowlist.
 - Exact-host allowlisting for top-level navigation and intercepted HTTP(S) subresource requests. IP literals, local/reserved hostnames, embedded URL credentials, non-HTTPS schemes and non-default ports are rejected.
 - Session ownership is scoped to an existing Reviewers project ID in the current trusted single-user stdio deployment.
-- In-memory session registry, maximum concurrent sessions, idle TTL, per-session action cap and explicit close/shutdown.
+- In-memory session registry, maximum concurrent sessions, per-owner session quota, idle TTL, per-session action cap and explicit close/shutdown.
 - Read-only MCP tools: \`uuab_create_browser_session\`, \`uuab_browser_navigate\`, \`uuab_browser_snapshot\`, \`uuab_browser_screenshot\`, \`uuab_close_browser_session\`.
 - Downloads, persistent browser profiles, arbitrary JavaScript execution, DOM click, keyboard input and form submission are disabled/not exposed.
 - Page text is marked \`UNTRUSTED_WEB_CONTENT\`. Screenshots are bounded PNG payloads with byte count and SHA-256.
@@ -29,6 +29,7 @@ Set an exact, comma-separated hostname allowlist before starting Reviewers:
 export REVIEWERS_BROWSER_ENABLED=1
 export REVIEWERS_BROWSER_ALLOWED_DOMAINS="example.com,app.example.com"
 export REVIEWERS_BROWSER_MAX_SESSIONS=2
+export REVIEWERS_BROWSER_MAX_SESSIONS_PER_OWNER=1
 export REVIEWERS_BROWSER_SESSION_TTL=900
 export REVIEWERS_BROWSER_ACTION_LIMIT=60
 export REVIEWERS_BROWSER_NAVIGATION_TIMEOUT_MS=15000
