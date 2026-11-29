@@ -181,11 +181,11 @@ def render_template(template: str, data: dict[str, Any]) -> str:
     return _TEMPLATE_TOKEN.sub(lambda match: _resolve_template_value(data, match.group(1)), template)
 
 
-def _render_deterministic(operation: str, input_data: Any, template: str | None) -> tuple[str, str]:
+def _render_deterministic(operation: str, input_data: Any, template: str | None, output_format: str) -> tuple[str, str]:
     if operation == "RENDER_TEMPLATE":
         if not isinstance(input_data, dict):
             raise GenerationError("INVALID_INPUT", "RENDER_TEMPLATE requires object input_data")
-        return render_template(template or "", input_data), "markdown"
+        return render_template(template or "", input_data), output_format
     if operation == "SERIALIZE_JSON":
         return json.dumps(input_data, ensure_ascii=False, sort_keys=True, indent=2) + "\n", "json"
     if operation == "SERIALIZE_CSV":
@@ -284,12 +284,14 @@ def _get_run_row(project_id: str, run_id: str) -> dict[str, Any]:
 def _prepare_run(project_id: str, plan_id: str, document_code: str, mode: str, operation: str,
                  source_ids: list[str], output_format: str, instructions: str, limits: dict[str, int],
                  input_data: Any, template: str | None, base_revision_id: str | None,
-                 provider_name: str | None, model_name: str | None, idempotency_key: str | None) -> dict[str, Any]:
+                 provider_name: str | None, model_name: str | None, idempotency_key: str | None,
+                 max_cost_usd: float | None) -> dict[str, Any]:
     # An idempotency key is bound to the normalized request; re-use with changed input is rejected.
     request = {
         "mode": mode, "operation": operation, "source_ids": source_ids, "output_format": output_format,
         "instructions": instructions, "limits": limits, "input_data": input_data, "template": template,
         "base_revision_id": base_revision_id, "provider_name": provider_name, "model_name": model_name,
+        "max_cost_usd": max_cost_usd,
     }
     request_json = _json(request)
     request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
@@ -304,8 +306,6 @@ def _prepare_run(project_id: str, plan_id: str, document_code: str, mode: str, o
                 raise GenerationError("IDEMPOTENCY_CONFLICT", "idempotency key was already used with a different request")
             return _get_run_row(project_id, existing["id"])
 
-    task = core.prepare_generation_task(project_id, plan_id, document_code, source_ids)
-    context = task["context"]
     base_revision = None
     if base_revision_id:
         with connect() as conn:
@@ -320,6 +320,10 @@ def _prepare_run(project_id: str, plan_id: str, document_code: str, mode: str, o
         if row["current_revision_id"] != base_revision_id:
             raise GenerationError("REVISION_CONFLICT", "base revision is no longer the current document revision")
         base_revision = dict(row)
+
+    task = core.prepare_generation_task(project_id, plan_id, document_code, source_ids)
+    context = task["context"]
+    if base_revision is not None:
         context["base_document"] = {
             "document_id": base_revision["document_id"], "revision_id": base_revision["revision_id"],
             "revision": base_revision["revision"], "content": base_revision["body"],
@@ -385,7 +389,7 @@ def _persist_output(run: dict[str, Any], title: str, content: str, response_meta
         with connect() as conn:
             current = conn.execute("SELECT status FROM generation_runs WHERE id=? AND project_id=?",
                                    (run["id"], run["project_id"])).fetchone()
-        if not current or current["status"] == "CANCELLED":
+            if not current or current["status"] == "CANCELLED":
             return get_generation_run(run["project_id"], run["id"])
         # Put run identity and provider provenance into the immutable revision context.
         context["generation"]["generation_run_id"] = run["id"]
@@ -477,6 +481,9 @@ async def _run_provider(run: dict[str, Any]) -> dict[str, Any]:
             error = exc
         except Exception as exc:
             error = ProviderError("PROVIDER_INTERNAL_ERROR", f"provider adapter failed: {type(exc).__name__}", False)
+        current = get_generation_run(run["project_id"], run["id"])
+        if current["status"] == "CANCELLED":
+            return current
         if not error.retryable or attempt >= run["max_attempts"]:
             return _mark_failed(run, error.code, str(error), error.retryable)
         _set_run(run["id"], run["project_id"], status="RETRY_WAIT", attempt_count=attempt,
@@ -529,20 +536,36 @@ async def start_generation(project_id: str, plan_id: str, document_code: str, *,
         raise GenerationError("CONTEXT_TOO_LARGE", "input_data exceeds max_input_chars")
     if template is not None and (not isinstance(template, str) or len(template) > limits_value["max_input_chars"]):
         raise GenerationError("CONTEXT_TOO_LARGE", "template must be text within max_input_chars")
-    request_extras = {"max_cost_usd": max_cost_usd}
-    request = _prepare_run(project_id, plan_id, document_code.strip(), mode, operation, source_ids, fmt,
-                           instructions_value, limits_value, input_data, template, base_revision_id,
-                           provider_name, model_name, idempotency_key)
-    # Add cost budget to the persisted run request without changing the idempotency-bound hash.
-    run = request
-    if run["status"] not in {"QUEUED", "AWAITING_HOST_OUTPUT"}:
-        return run
-    full_request = dict(run["request"])
-    full_request.update(request_extras)
     with connect() as conn:
-        conn.execute("UPDATE generation_runs SET request_json=? WHERE id=? AND project_id=?",
-                     (_json(full_request), run["id"], project_id))
-    run = _get_run_row(project_id, run["id"])
+        plan_row = conn.execute("SELECT status,plan_json FROM plans WHERE id=? AND project_id=?",
+                                (plan_id, project_id)).fetchone()
+    if not plan_row:
+        raise GenerationError("PLAN_NOT_FOUND", "plan not found")
+    plan_data = json.loads(plan_row["plan_json"])
+    node = next((item for item in plan_data.get("nodes", []) if item.get("code") == document_code.strip()), None)
+    if not node:
+        raise GenerationError("DOCUMENT_CODE_NOT_FOUND", "document code not found in approved plan")
+    if output_format is None:
+        if operation == "SERIALIZE_JSON":
+            fmt = "json"
+        elif operation == "SERIALIZE_CSV":
+            fmt = "csv"
+        else:
+            fmt = _normalise_format(node.get("format", "markdown"))
+    if mode == "DETERMINISTIC_ONLY" and operation in {"SERIALIZE_JSON", "SERIALIZE_CSV"}:
+        canonical = "json" if operation == "SERIALIZE_JSON" else "csv"
+        if output_format is not None and fmt != canonical:
+            raise GenerationError("OUTPUT_FORMAT_MISMATCH", f"{operation} requires output_format={canonical}")
+        fmt = canonical
+
+    run = _prepare_run(project_id, plan_id, document_code.strip(), mode, operation, source_ids, fmt,
+                       instructions_value, limits_value, input_data, template, base_revision_id,
+                       provider_name, model_name, idempotency_key, max_cost_usd)
+    if run["status"] not in {"QUEUED", "AWAITING_HOST_OUTPUT"}:
+        if run["status"] == "AWAITING_HOST_OUTPUT":
+            run["context"] = get_run_context(project_id, run["id"])
+            run["host_submission_required"] = True
+        return run
 
     if mode == "HOST_ASSISTED":
         result = get_generation_run(project_id, run["id"])
@@ -552,15 +575,9 @@ async def start_generation(project_id: str, plan_id: str, document_code: str, *,
 
     if mode == "DETERMINISTIC_ONLY":
         try:
-            content, rendered_format = _render_deterministic(operation, input_data, template)
+            content, rendered_format = _render_deterministic(operation, input_data, template, fmt)
             if rendered_format != fmt:
-                # Deterministic serializers declare their canonical format. Do not silently relabel bytes.
-                if output_format is not None and _normalise_format(output_format) != rendered_format:
-                    raise GenerationError("OUTPUT_FORMAT_MISMATCH", f"{operation} emits {rendered_format}, not {fmt}")
-                with connect() as conn:
-                    conn.execute("UPDATE generation_runs SET output_format=? WHERE id=?", (rendered_format, run["id"]))
-                    conn.execute("UPDATE generation_tasks SET output_format=? WHERE id=?", (rendered_format, run["generation_task_id"]))
-                run["output_format"] = rendered_format
+                raise GenerationError("OUTPUT_FORMAT_MISMATCH", f"{operation} emitted {rendered_format}, expected {fmt}")
             context = get_run_context(project_id, run["id"])
             return _persist_output(run, document_code, content, {"provider_name": "DETERMINISTIC_ENGINE",
                                                                   "model_name": None, "request_id": None,
