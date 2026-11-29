@@ -148,6 +148,7 @@ Depends on the general executable planning, real worker, retry/recovery, evidenc
 ### UUAB implementation progress — 2026-11-29
 - [x] Initial opt-in, read-only Playwright browser runtime and MCP session/navigation/snapshot/screenshot/close tools added.
 - [x] Exact-host HTTPS allowlist, session TTL/capacity/action limits and fake-browser unit tests added.
+- [x] Read-only UI state detector for common auth/MFA/CAPTCHA/access-denied/unknown barriers; human-intervention states fail closed.
 - [ ] Cloud deployment, authenticated caller identity, RBAC, tenant isolation and network egress policy.
 - [ ] User login handoff, safe UI action adapter, durable task worker, cancellation/recovery and evidence.
 - [ ] Secure download collection, artifact verification and site-specific E2E qualification.
