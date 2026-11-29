@@ -5,7 +5,7 @@
 - Product: universal, domain-neutral, text-document generation MCP server.
 - Implemented: project persistence; text source registry; requirements; deterministic and host-assisted dynamic plan intake; MUST requirement coverage gate; plan validation and approval; source-selected immutable context bundles; host-assisted generation submission; immutable revisions; baseline format/blueprint validation; exact-revision approval; release candidate; ZIP export with source/dependency registers, manifest, per-file SHA-256 and archive SHA-256.
 - Release/export integration tests: added.
-- MCP SDK compatibility: dependency constrained to mcp>=1.0.0,<2.0.0 because this branch uses the FastMCP v1 API.
+- MCP SDK compatibility: dependency constrained to mcp>=1.30.0,<2.0.0 because this branch uses the FastMCP v1 API.
 - GitHub Actions now checks MCP server import before running tests; latest result must be read from Actions.
 - Server-side model provider gateway: NOT IMPLEMENTED.
 - Full semantic planning/validation: NOT IMPLEMENTED.
@@ -82,7 +82,7 @@
 - The browser runtime does not expose ChatGPT's internal Cloud Browser. Google Flow remains a candidate only; no site compatibility is claimed.
 
 ## UUAB browser runtime — initial code delivery (2026-11-29)
-- Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
+- Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, blocked WebSocket upgrades, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
 - Added read-only MCP tools: `uuab_create_browser_session`, `uuab_browser_navigate`, `uuab_browser_snapshot`, `uuab_browser_screenshot`, `uuab_close_browser_session`.
 - Added optional `browser` dependency group and `docs/CLOUD_BROWSER_RUNTIME.md` deployment/configuration notes.
 - Added fake-Playwright unit tests for domain policy, navigation, session ownership, snapshots, screenshot hash, network route blocking, capacity and action limits.
@@ -90,5 +90,5 @@
 - **Implemented scope is partial and read-only.** No click/fill/submit, downloads, persistent login, human handoff, queue/worker recovery, artifact verification or site adapter qualification.
 - Added a separate `reviewers-browser-mcp` entry point for authenticated Streamable HTTP using an external OAuth 2.1 resource-server trust configuration: RS256/JWKS validation, issuer/audience/expiration, required `uuab:browser` scope, resource URL validation and issuer-qualified session ownership.
 - Reviewers does not provide an Authorization Server or sign users in; a separately configured external identity provider must issue access tokens. The OAuth provider, public endpoint, TLS proxy, container egress firewall, JWKS rotation, token revocation policy and site-specific adapter remain NOT CONFIGURED / NOT VERIFIED.
-- Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch, cloud deployment, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility are **NOT VERIFIED**.
+- Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch, cloud deployment, live identity-provider integration, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility are **NOT VERIFIED**.
 - UACE overall remains PARTIAL / NOT PRODUCTION READY.
