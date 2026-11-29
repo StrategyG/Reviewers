@@ -67,6 +67,7 @@ from app.mcp.serialize import (
     document_to_dict,
     export_to_dict,
     finding_to_dict,
+    glossary_term_to_dict,
     job_to_dict,
     member_to_dict,
     plan_to_dict,
@@ -94,10 +95,12 @@ from app.services import (
     brief_service,
     export_service,
     generation_service,
+    glossary_service,
     job_queue,
     plan_service,
     project_service,
     review_service,
+    self_validation,
     source_service,
     validation_service,
 )
@@ -330,6 +333,23 @@ def _document_for(db: Session, user, document_id: str, allowed_roles=None) -> Do
     require_membership(db, project_id=doc.project_id, user=user, allowed_roles=allowed_roles)
     _check_project_rate_limit(user, doc.project_id)
     return doc
+
+
+def _plan_for(db: Session, user, plan_id: str, allowed_roles=None) -> DocumentPlan:
+    """Load a plan the MCP user may access (404 for non-members)."""
+    plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+    require_membership(db, project_id=plan.project_id, user=user, allowed_roles=allowed_roles)
+    _check_project_rate_limit(user, plan.project_id)
+    return plan
+
+
+def _glossary_term_for(db: Session, user, term_id: str, allowed_roles=None):
+    """Load a glossary term the MCP user may access, via its plan's project."""
+    term = glossary_service.get_term(db, term_id=_uuid(term_id, "term_id"))
+    plan = plan_service.get_plan(db, plan_id=term.plan_id)
+    require_membership(db, project_id=plan.project_id, user=user, allowed_roles=allowed_roles)
+    _check_project_rate_limit(user, plan.project_id)
+    return term
 
 
 def _plan_node(db: Session, plan: DocumentPlan, document: Document) -> DocumentNode:
@@ -661,6 +681,77 @@ def list_plan_validations(
 
 
 # ---------------------------------------------------------------------------
+# Plan glossary (M5)
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_glossary_terms(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+) -> dict:
+    """List a plan's shared glossary terms, alphabetical by term (any
+    member). The glossary is the plan's single source of truth for
+    what a term means and which number must agree wherever the term
+    is used; validation layer C checks every document against it."""
+    with _session("list_glossary_terms") as (db, user):
+        plan = _plan_for(db, user, plan_id, allowed_roles=READ_ROLES)
+        terms = glossary_service.list_terms(db, plan=plan)
+        return {"plan_id": str(plan.id),
+                "terms": [glossary_term_to_dict(t) for t in terms]}
+
+
+@mcp.tool()
+def add_glossary_term(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    term: Annotated[str, Field(description="Term as written (e.g. 'API rate limit').")],
+    definition: Annotated[str, Field(description="The one canonical definition of the term.")],
+    canonical_value: Annotated[str | None, Field(description="Optional canonical value — the number that must agree wherever the term is used (e.g. '100 requests per minute').")] = None,
+) -> dict:
+    """Add one term to a plan's shared glossary (OWNER/ADMIN/EDITOR).
+    A duplicate term (case-insensitive) is a conflict — one term has
+    one canonical definition; update the existing term instead."""
+    with _session("add_glossary_term") as (db, user):
+        plan = _plan_for(db, user, plan_id, allowed_roles=WRITE_ROLES)
+        row = glossary_service.add_term(
+            db, plan=plan, actor=user, term=term, definition=definition,
+            canonical_value=canonical_value)
+        return {"term": glossary_term_to_dict(row)}
+
+
+@mcp.tool()
+def update_glossary_term(
+    term_id: Annotated[str, Field(description="Glossary term UUID.")],
+    definition: Annotated[str | None, Field(description="New canonical definition (omit to leave unchanged).")] = None,
+    canonical_value: Annotated[str | None, Field(description="New canonical value (omit to leave unchanged; pass '' to clear it).")] = None,
+) -> dict:
+    """Update a glossary term's definition and/or canonical value
+    (OWNER/ADMIN/EDITOR). The term spelling itself never changes
+    here (rename = remove + add). Agreeing one definition here is
+    the human decision that resolves a VAL-TERM-CONFLICT — the
+    self-validation loop then aligns documents to it."""
+    with _session("update_glossary_term") as (db, user):
+        row = _glossary_term_for(db, user, term_id, allowed_roles=WRITE_ROLES)
+        if definition is None and canonical_value is None:
+            raise ToolError("[validation_error] pass definition and/or canonical_value to update")
+        row = glossary_service.update_term(
+            db, term=row, actor=user, definition=definition, canonical_value=canonical_value)
+        return {"term": glossary_term_to_dict(row)}
+
+
+@mcp.tool()
+def remove_glossary_term(
+    term_id: Annotated[str, Field(description="Glossary term UUID.")],
+) -> dict:
+    """Remove a term from a plan's glossary (OWNER/ADMIN/EDITOR).
+    Documents that defined the term differently stop being checked
+    against it — the removal itself is the human decision that the
+    term is no longer canonical."""
+    with _session("remove_glossary_term") as (db, user):
+        row = _glossary_term_for(db, user, term_id, allowed_roles=WRITE_ROLES)
+        glossary_service.remove_term(db, term=row, actor=user)
+        return {"removed_term_id": str(row.id), "term": row.term}
+
+
+# ---------------------------------------------------------------------------
 # Documents + generation
 # ---------------------------------------------------------------------------
 
@@ -915,6 +1006,39 @@ def run_validation(
             ValidationFinding.run_id == run.id).order_by(ValidationFinding.created_at)
         ).scalars().all()
         return {"run": run_to_dict(run, findings=list(findings))}
+
+
+@mcp.tool()
+def run_self_validation(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    engine: Annotated[str, Field(description="Engine: 'template' (deterministic local repair, default) or 'provider' (findings become the revision instruction; requires a configured AI provider).")] = "template",
+    provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+    max_iterations: Annotated[int, Field(description="Repair iterations before escalation (1-3, default 3; the roadmap hard bound).")] = 3,
+) -> dict:
+    """Run the self-validation loop (M4) on a document's current
+    revision (OWNER/ADMIN/EDITOR): generate → validate → revise, at
+    most 3 iterations, then escalate to a human with the exact
+    failing findings.
+
+    Outcome is ``CONVERGED`` (no blocking findings remain) or
+    ``ESCALATED`` (blocking findings remain after the iterations, or
+    no finding was repairable — e.g. a placeholder that needs
+    human-supplied information). The result carries the per-iteration
+    trace: revision id, validation run id, blocking findings, and
+    the repairs applied — the "diffs tried" a human needs to take
+    over. Every revision the loop creates is DRAFT; the loop never
+    approves, never waives, and never releases anything.
+    """
+    with _session("run_self_validation") as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        if max_iterations < 1 or max_iterations > 3:
+            raise ToolError("[validation_error] 'max_iterations' must be between 1 and 3")
+        result = self_validation.run_self_validation_loop(
+            db, document=doc, actor=user,
+            engine=_enum(engine, GenerationEngine, "engine").value,
+            provider_name=provider_name, max_iterations=max_iterations,
+        )
+        return {"self_validation": result}
 
 
 @mcp.tool()

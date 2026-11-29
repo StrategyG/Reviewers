@@ -1170,3 +1170,201 @@ sources). Dikerjakan setelah P1+P2 (PR #9, sudah merge di main
   saja.
 - `docs/MCP_ROADMAP.md` TIDAK disentuh (hanya ada di branch PR
   #7) — penanda P4/P5 DONE dicatat di deskripsi PR.
+
+## Addendum — M4+M5: self-validation loop + cross-document consistency — 29 Nov 2026 (branch `mcp/self-validation-consistency`)
+
+### Desain (temuan audit)
+
+- Layer C validation SUDAH punya cek lintas-dokumen
+  (`VAL-TERM-CONFLICT`, `VAL-DATE-CONFLICT`, `VAL-REF-RESOLVES`,
+  `VAL-DUP-DOC`, `VAL-DEP-RESOLVES`, `VAL-STALE-DEP`) — yang
+  kurang untuk M5: (a) tidak ada entitas glosarium per-plan
+  (kanonik); (b) angka generik yang harus sama (selain tanggal)
+  tidak dicek.
+- Blocking findings (definisi kesiapan): `status == FAIL and level
+  == "error" and severity in {CRITICAL, MAJOR}` dan tidak di-waive
+  (`_unwaived_blocking_findings`). `VAL-UNSUPPORTED-CLAIM`
+  (MODERATE, NOT_VERIFIED) dan semua SEM-* (layer E, advisory)
+  TIDAK blocking.
+- Template REVISE tidak bisa memperbaiki temuan konten secara
+  deterministik (hanya regenerate section yang disebut instruction,
+  selebihnya append "Revision Notes") → M4 butuh langkah repair
+  deterministik tersendiri (operasi teks berbasis rule) untuk
+  engine template; engine provider menerima findings sebagai
+  instruction.
+- MCP mirrors the service layer (roadmap §7): kapabilitas hidup di
+  service layer, tool MCP hanya wrapper tipis. R2.1/R2.2 di roadmap
+  ditandai MCP DONE di PR ini; bagian provider tetap stub-only
+  (gate §6).
+
+### Yang diimplementasi
+
+**M4 — `app/services/self_validation.py` (baru).**
+`run_self_validation_loop(db, *, document, actor,
+engine="template", provider_name=None, max_iterations=3)`:
+validasi revisi current (semantic advisory) → blocking via
+wrapper publik baru `validation_service.list_blocking_findings`
+→ per attempt pisahkan repairable/unrepairable; tak ada repairable
+→ ESCALATED; template → `_apply_template_repairs` + simpan revisi
+baru via `_save_revision(job=None, ...)` (parameter `job` kini
+opsional di `generation_service._save_revision`); provider →
+`generate_single(mode=REVISE, engine=PROVIDER, instruction=
+_findings_instruction(blocking))` — error dari generate_single
+di-re-raise sebagai DomainError (provider_not_configured dsb.
+adalah caller error, bukan eskalasi). Repair tanpa perubahan
+konten → ESCALATED segera (anti loop tak berujung). Hasil:
+`{outcome: CONVERGED|ESCALATED, document_id,
+final_revision_id, final_revision_version, iterations:
+[{attempt, revision_id, revision_version, validation_run_id,
+blocking_findings, repairs_applied}], escalated_findings,
+escalation_reason}`. Audit akhir `SELF_VALIDATION_CONVERGED` /
+`SELF_VALIDATION_ESCALATED`. Loop tidak pernah approve, tidak
+pernah waive. Guard: plan/node None → ESCALATED dengan alasan
+eksplisit; max_iterations di luar 1..3 → ValidationError; dokumen
+tanpa revisi → ConflictError. `MAX_SELF_VALIDATION_ITERATIONS = 3`;
+`REPAIRABLE_RULES = {VAL-REQUIRED-SECTIONS, VAL-SECTION-ORDER,
+VAL-TERM-CONFLICT, VAL-DATE-CONFLICT, VAL-NUMBER-CONFLICT,
+VAL-CLAIM-SOURCE-UNKNOWN}` — `VAL-PLACEHOLDER` sengaja TIDAK
+repairable (butuh informasi dari manusia).
+Repair deterministik: prefix mentah (front matter + judul + notice)
+dipertahankan byte-identik; section dipecah via
+`local_draft.split_sections`. Missing section → body dari
+`local_draft._section_body(title, context)`, disisipkan pada posisi
+urutan-required yang benar; reorder required sections menangani
+VAL-SECTION-ORDER + insertion dalam satu rebuild. Term conflict →
+tulis ulang baris definisi dengan definisi kanonik (glosarium plan
+dulu, else evidence `other_definition`). Date conflict →
+substitusi nilai kanonik. Number conflict →
+`_replace_number_near_term` (aturan nearest-after-term else
+nearest-before, sama seperti validasi). Claim source unknown →
+hitung ulang UNRESOLVED claims dari konten INTERMEDIATE (setelah
+repair lain), tulis ulang barisnya dengan prefix `[NOT_VERIFIED]`.
+
+**M5 — glosarium plan + 2 aturan layer C.**
+Model baru `app/models/glossary.py`: `GlossaryTerm` (plan_id FK,
+term, term_norm, definition, canonical_value nullable,
+created_by_id, timestamps; UniqueConstraint(plan_id, term_norm)).
+Migrasi `f4a5b6c7d8e9` (down_revision `e3f4a5b6c7d8`): 5× ADD
+VALUE enum audit (`SELF_VALIDATION_CONVERGED`,
+`SELF_VALIDATION_ESCALATED`, `GLOSSARY_TERM_ADDED`,
+`GLOSSARY_TERM_UPDATED`, `GLOSSARY_TERM_REMOVED`) + tabel
+glossary_terms + index. Service baru
+`app/services/glossary_service.py`: `list_terms`, `get_term`,
+`add_term` (duplikat norm → ConflictError), `update_term` (hanya
+definition/canonical_value; term immutable — rename = remove+add;
+canonical_value "" = clear, None = untouched; tanpa perubahan →
+return tanpa audit), `remove_term`; semua tulis diaudit.
+`validation_service.py`: `run_validation` memuat glossary_terms
+plan ke `_layer_c`; cek definisi dokumen vs glosarium →
+VAL-TERM-CONFLICT (evidence `glossary_term_id`, message menyebut
+"the plan glossary"); aturan BARU `VAL-NUMBER-CONFLICT` (MAJOR)
+untuk tiap glossary term yang canonical_value-nya mengandung
+angka — angka dokumen vs angka kanonik dan vs tiap sibling
+(evidence `other_document` + `other_value`); helper
+`_number_near_term` (aturan final: angka terdekat SETELAH mention
+term pertama dalam kalimat pertama yang menyebut term; bila tidak
+ada, terdekat sebelum; perbandingan numerik float, "100" ==
+"100.0"; heuristik didokumentasikan di docstring). Wrapper publik
+`list_blocking_findings(db, *, run)`.
+
+**MCP — 35 → 40 tool** (`app/mcp/server.py` +
+`app/mcp/serialize.py`): `run_self_validation(document_id,
+engine="template", provider_name=None, max_iterations=3)`
+(WRITE_ROLES; mengembalikan `{"self_validation": result}`),
+`list_glossary_terms(plan_id)` (READ_ROLES),
+`add_glossary_term(plan_id, term, definition,
+canonical_value=None)`, `update_glossary_term(term_id,
+definition=None, canonical_value=None)` (WRITE_ROLES; keduanya
+None → ToolError), `remove_glossary_term(term_id)` (WRITE_ROLES).
+Helper `_plan_for` + `_glossary_term_for` (via plan → project
+membership). Serializer baru `glossary_term_to_dict`.
+
+### Verifikasi
+
+- Tes baru 18/18 PASS: `tests/test_self_validation.py` (9, unit
+  murni repair + heuristik angka) + `tests/test_mcp_m4_m5.py` (9,
+  in-memory FastMCP client). Regresi targeted 69 passed, 0 gagal
+  (test_mcp_m4_m5, test_self_validation, test_mcp_server,
+  test_mcp_batch, test_mcp_long_document, test_mcp_rate_limits,
+  test_phase4_validation).
+- Live smoke 44/44 PASS (`/tmp/gde-m4m5-live-smoke.py`, uvicorn
+  asli :8127 + DB dev + Redis asli + MCP stdio asli via client.py):
+  list-tools 40 tool (5 baru, tanpa dead-letter); glossary CRUD;
+  run_validation flags VAL-TERM-CONFLICT (plan glossary) +
+  VAL-NUMBER-CONFLICT (menamai kedua dokumen); loop converge pada
+  dokumen kontradiksi (2 iterasi, kedua rule ter-repair, v2 bersih,
+  status DRAFT, 0 approval, audit SELF_VALIDATION_CONVERGED,
+  re-validasi tanpa blocking); loop escalate pada placeholder
+  (1 iterasi, tanpa repair, v1 utuh, audit
+  SELF_VALIDATION_ESCALATED); loop converge pada section order
+  (v2 Purpose/Content/Summary); max_iterations=4 ditolak; reviewer
+  write forbidden, read allowed. Migrasi diterapkan ke DB dev
+  (head `f4a5b6c7d8e9`; tabel glossary_terms + 5 nilai enum
+  terverifikasi).
+- Full suite branch: **246 passed, 1 skipped, 2 warnings, 333,01 dtk**
+  (baseline main 228 + 18 baru, 0 regresi).
+- Konektor `custom.gde` diperbarui ke 40 tool (tools.json dari
+  list-tools live di branch + ALLOWED_TOOLS + CONNECTOR.md).
+
+### Diagnosis yang tercatat (bukan bug aplikasi)
+
+- **Tes MCP tampak lolos padahal body tidak pernah jalan.**
+  `assert _mcp(body)` di `tests/test_mcp_m4_m5.py` awalnya
+  memanggil helper yang didefinisikan `async def _mcp` — memanggil
+  fungsi async tanpa await mengembalikan objek coroutine, yang
+  selalu truthy, sehingga body (dan semua assertion di dalamnya)
+  tidak pernah dieksekusi dan 8 tes "lolos" secara vakum. Gejala
+  yang membongkarnya: loop mengembalikan CONVERGED di dalam body
+  yang tak pernah jalan, sementara DB setelahnya hanya berisi v1
+  dan 0 validation run — padahal `run_validation` via MCP di file
+  debug terpisah TERBUKTI persist (1 run). Perbaikan: `_mcp`
+  dijadikan fungsi sinkron (`return _run(_session_body(coro_fn))`)
+  dan seluruh file tes ditulis ulang; setelah itu 5 tes loop
+  gagal secara nyata (VAL-DEP-RESOLVES dari fixture) dan
+  diperbaiki dengan benar. Pelajaran: helper async yang dipanggil
+  dari tes sinkron harus dibungkus sinkron — dan tes yang hanya
+  assert nilai kembalian helper tanpa efek samping yang
+  terverifikasi di luar body adalah tes vakum; assertion
+  pasca-panggilan yang membaca state dari DB (isi revisi, jumlah
+  validation run, audit event) adalah yang menangkapnya.
+- **VAL-DEP-RESOLVES ikut blocking di fixture loop.** Node N002
+  pada plan fixture punya mandatory dependency ke node yang belum
+  punya dokumen/revisi — temuan fixture yang sah, bukan bug loop.
+  Perbaikan di tes (bukan aplikasi): seed dokumen sibling bersih
+  (N001, N003) di semua tes loop agar dependency resolve; helper
+  `_seed_clean_doc` (konten tanpa term/tanggal/angka agar tidak
+  berkonflik dengan dokumen target).
+- **Dua bug nyata di unit repair, diperbaiki sebelum merge:**
+  (1) perbandingan `sections != before` selalu True karena
+  list-of-lists vs list-of-tuples → membandingkan list tuple
+  sebelum/sesudah; (2) `_number_near_term` awalnya "terdekat
+  absolut" memilih tahun 2025 dalam kalimat "In 2025 the API rate
+  limit was 50, now it is 100." → diganti aturan nearest-after
+  else nearest-before.
+- **Koreksi skrip smoke (bukan aplikasi):** (1) `list-tools`
+  harus dipanggil SETELAH user smoke terdaftar — server MCP
+  fail-fast bila user tidak ada; (2) `document_revisions` tidak
+  punya kolom `updated_at` (hanya `created_at`) — INSERT seed
+  diperbaiki; (3) output `call-tool` client.py adalah
+  CallToolResult — payload JSON ada di `content[0].text`, bukan
+  objek luarnya; (4) output `list-tools` adalah objek
+  `{"tools": [...]}` bukan array telanjang.
+- **Konektor memblokir tool baru sampai allowlist diperbarui**
+  (by design): `client.py` menolak `add_glossary_term` dengan
+  "add its exact name to ALLOWED_TOOLS" — diperbaiki dengan
+  memperbarui tools.json (dari list-tools live di branch) +
+  ALLOWED_TOOLS + CONNECTOR.md ke 40 tool.
+
+### Keterbatasan (jujur)
+
+- Jalur provider M4 HANYA diuji dengan stub test-only
+  (NOT_VERIFIED live); butuh kunci provider + persetujuan biaya
+  user sebelum klaim live.
+- Heuristik "angka di dekat term" tidak sempurna untuk kalimat
+  dengan banyak angka atau term yang muncul berkali-kali;
+  didokumentasikan di docstring `_number_near_term`.
+- Repair template hanya menangani 6 rule repairable; temuan lain
+  (termasuk VAL-PLACEHOLDER) eskalasi ke manusia — sesuai desain.
+- R2.1/R2.2 di ROADMAP.md ditandai MCP DONE di PR ini; bagian
+  provider (R2.4, semantic check lintas-dokumen) tetap advisory
+  dan belum terverifikasi live.

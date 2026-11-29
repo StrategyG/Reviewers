@@ -78,6 +78,21 @@ def source_to_dict(source) -> dict:
     return SourceResponse.model_validate(source).model_dump(mode="json")
 
 
+def glossary_term_to_dict(term) -> dict:
+    """One plan-glossary term (M5). Plain dict — no Pydantic schema
+    exists for glossary terms (no REST surface for them)."""
+    return {
+        "id": str(term.id),
+        "plan_id": str(term.plan_id),
+        "term": term.term,
+        "definition": term.definition,
+        "canonical_value": term.canonical_value,
+        "created_by_id": str(term.created_by_id) if term.created_by_id else None,
+        "created_at": term.created_at.isoformat() if term.created_at else None,
+        "updated_at": term.updated_at.isoformat() if term.updated_at else None,
+    }
+
+
 def plan_to_dict(plan: DocumentPlan, *, include_validation: bool = False) -> dict:
     nodes = sorted(plan.nodes, key=lambda n: n.sort_order)
     required = sum(1 for n in nodes if n.required)

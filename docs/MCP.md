@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (35)
+## Tools (40)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -177,6 +177,11 @@ form `[code] message`, using the same codes as the REST API
 | `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan` |
 | `resume_job` | OWNER/ADMIN/EDITOR | Resume a PAUSED or FAILED batch / long-document job. SUCCEEDED documents — and, for a long-document job, SUCCEEDED sections — are never regenerated; only failed, skipped, or not-yet-attempted work runs again. A dead-lettered job cannot be resumed this way (requeue it from the dead-letter queue instead). With a Redis queue available the resumed job is re-enqueued for the worker; otherwise it runs synchronously in-process |
 | `run_validation` | OWNER/ADMIN/EDITOR | Deterministic validation (layers A–D) + advisory layer E; `semantic_mode="advisory"` (default) / `"provider"` (provider-backed JSON review; findings `E-PROVIDER-*`, always `NOT_VERIFIED`) |
+| `run_self_validation` | OWNER/ADMIN/EDITOR | Self-validation loop (M4): validate the document's current revision, deterministically repair the repairable blocking findings (template engine) or re-generate via the provider with the findings as instruction (provider engine), re-validate — at most 3 iterations, then escalate to a human with the exact failing findings attached. The loop never approves anything and never waives anything; every new revision is DRAFT. `engine` (`"template"` default / `"provider"`), `provider_name`, `max_iterations` (1–3) |
+| `list_glossary_terms` | any member | The plan's glossary terms, ordered by term |
+| `add_glossary_term` | OWNER/ADMIN/EDITOR | Add one term to a plan's glossary (`term`, `definition`, optional `canonical_value` — a number the term must agree with, e.g. "100 requests per minute"); a term that already exists (case/whitespace-insensitive) is rejected (409) |
+| `update_glossary_term` | OWNER/ADMIN/EDITOR | Change a term's `definition` and/or `canonical_value` (the term text itself is immutable — rename by remove + add); clearing `canonical_value` with `""` removes the number rule |
+| `remove_glossary_term` | OWNER/ADMIN/EDITOR | Remove one glossary term from the plan |
 | `list_findings` | any member | Findings of the latest validation run (empty before the first run) |
 | `mark_ready_for_export` | OWNER/ADMIN/EDITOR | READY_FOR_EXPORT when the release threshold passes, else 409-style error listing blockers |
 | `submit_review` | OWNER/ADMIN/EDITOR | Submit one exact revision for review, assign a reviewer |
@@ -322,9 +327,81 @@ Invariants (identical to the REST API):
   and never PASS.
 - Nothing here invents facts, IDs, timestamps, or hashes.
 
+## Self-validation loop (M4) + cross-document consistency (M5)
+
+`run_self_validation` closes the generate → validate → repair loop
+inside one tool call (ROADMAP R2.1, implemented in the service layer
+— `app/services/self_validation.py` — with the MCP tool as a thin
+wrapper):
+
+- **One attempt = one validation run + one repair.** The loop
+  validates the document's current revision (semantic mode
+  advisory), takes the *blocking* findings only (FAIL, level
+  `error`, severity CRITICAL/MAJOR, not waived), and repairs the
+  repairable ones. Repairable rules: `VAL-REQUIRED-SECTIONS`
+  (missing section is generated and inserted in the right
+  required-section position), `VAL-SECTION-ORDER` (required
+  sections are reordered), `VAL-TERM-CONFLICT` (the conflicting
+  definition line is rewritten to the plan-glossary definition,
+  else the sibling's), `VAL-DATE-CONFLICT` (the date value is
+  replaced with the canonical one), `VAL-NUMBER-CONFLICT` (the
+  number near the term is replaced with the canonical one),
+  `VAL-CLAIM-SOURCE-UNKNOWN` (the unsupported citation is
+  relabelled `[NOT_VERIFIED]`). `VAL-PLACEHOLDER` is deliberately
+  **not** repairable — it needs information from a human.
+- **Bounded: at most 3 iterations.** Each repair saves a new DRAFT
+  revision (template engine: deterministic text operations on the
+  current content; provider engine: a REVISE generation with the
+  blocking findings as the instruction, one provider call per
+  attempt). A repair that changes nothing escalates immediately
+  (no infinite loop). After the third failed attempt the loop
+  escalates: outcome `ESCALATED`, the exact failing findings
+  attached, the reason naming the bound. The result carries the
+  full per-iteration trace (`attempt`, `revision_version`,
+  `validation_run_id`, blocking findings, repairs applied) and the
+  final revision.
+- **The loop never approves anything.** Every revision it writes is
+  DRAFT, no approval row is ever created, and it never waives a
+  finding. Convergence is recorded as the audit event
+  `self_validation.converged`, escalation as
+  `self_validation.escalated`. A document with no revision, a
+  `max_iterations` outside 1–3, or an unknown engine is rejected
+  before the loop starts; a provider error (e.g. no provider
+  configured) is a caller error, not an escalation.
+
+Cross-document consistency (M5) is the glossary plus two new
+validation rules:
+
+- **Plan glossary.** One canonical term list per plan
+  (`glossary_terms` table, unique per plan on the normalized term;
+  migration `f4a5b6c7d8e9`). A term has a `definition` and an
+  optional `canonical_value` — a value the term must agree with,
+  typically a number ("100 requests per minute"). Terms are managed
+  through the four glossary tools; every write is audited
+  (`glossary.term.added` / `.updated` / `.removed`).
+- **Layer C checks against the glossary and across siblings.**
+  `VAL-TERM-CONFLICT` now also fires when a document's definition
+  differs from the plan glossary (the finding names the glossary
+  and carries `glossary_term_id`). New rule `VAL-NUMBER-CONFLICT`
+  (MAJOR): for every glossary term whose canonical value contains
+  a number, the number near the term in the document must agree
+  with the canonical number — and with every sibling document's
+  number for the same term (the finding names the sibling by title
+  and carries `other_document` + `other_value`). The "number near
+  a term" heuristic is documented in the code: the nearest number
+  after the term's first mention in the sentence that mentions it,
+  else the nearest before it; numeric comparison, so "100" equals
+  "100.0". A document with no glossary terms, labelled dates, or
+  checked numbers still reports the layer-C pass finding.
+- **Provider gate (honest).** No live provider is configured in
+  this deployment, so the provider path of the loop is designed
+  and tested against a test-only stub adapter only and remains
+  `NOT_VERIFIED (live)` until a real provider call is observed
+  with a configured key and the user's approval of the spend.
+
 ## Rate limits, quotas, health, metrics, logs (P4/P5)
 
-No new MCP tool was added for this (still 35 tools). The limits
+No new MCP tool was added for this (still 35 tools at that time; M4/M5 later added 5 more, total 40). The limits
 apply to every tool / prompt / resource call through the one choke
 point (`_session()`), on both transports, because both share one
 Redis counter per user / per project.
@@ -589,8 +666,37 @@ carries the request id; the extended `/health` shape; `/metrics`
 provider series from a stub generation; `x-request-id` echoed
 when sent and generated when absent.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (228 passed, 1 skipped).
+`tests/test_self_validation.py` (9 tests, pure unit — no DB, no
+MCP): the deterministic template repairs on crafted findings —
+missing section inserted at the right required-section position,
+out-of-order sections reordered, a term line rewritten to the
+canonical definition, a date value replaced with the canonical
+one, a number near a term replaced with the canonical one, an
+unresolved claim relabelled `[NOT_VERIFIED]`; the number-near-term
+heuristic (nearest after the term's first mention, else nearest
+before); a repair that changes nothing reports no change; an
+unrepairable finding is left alone.
+
+`tests/test_mcp_m4_m5.py` (9 tests, in-memory FastMCP client):
+glossary CRUD through the tools (add / list / duplicate rejected /
+update / remove, reviewer write forbidden, reviewer read allowed);
+`run_validation` flags a glossary term conflict (finding names the
+plan glossary, evidence carries `glossary_term_id`) and a number
+conflict naming both documents (`other_document` + `this_value` /
+`other_value`); the loop converges on a section-order draft in 2
+iterations with the sections reordered and the document still
+DRAFT (no approval row, `SELF_VALIDATION_CONVERGED` audited);
+converges on a missing section (generated, no `[NEEDS_INPUT]`);
+converges on both glossary contradictions (term + number repaired,
+sibling untouched, re-validation clean); escalates on a
+placeholder after 1 iteration with no repair and the escalation
+audit event; escalates after exactly 3 provider attempts against
+a stub that always returns out-of-order content (3 provider
+calls, never more); bad parameters and a document with no revision
+are rejected.
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (246 passed, 1 skipped).
 
 ## Verifikasi live
 
