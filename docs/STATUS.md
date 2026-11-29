@@ -7,7 +7,8 @@
 - Release/export integration tests: added.
 - MCP SDK compatibility: dependency constrained to mcp>=1.30.0,<2.0.0 because this branch uses the FastMCP v1 API.
 - GitHub Actions now checks MCP server import before running tests; latest result must be read from Actions.
-- Server-side model provider gateway: NOT IMPLEMENTED.
+- Phase 4 generation engine: PARTIALLY IMPLEMENTED. Persisted generation runs, HOST_ASSISTED submission, DETERMINISTIC_ONLY template/JSON/CSV rendering, provider-neutral SERVER_MODEL adapter contract, validation before DRAFT persistence, batch dependency gating, idempotency, bounded retry/cancel and explicit interrupted-run recovery are implemented and covered by focused tests.
+- No production provider adapter or secure provider credential/configuration service is registered by default. SERVER_MODEL returns `PROVIDER_NOT_CONFIGURED` until an adapter is registered programmatically; production provider gateway remains NOT COMPLETE.
 - Full semantic planning/validation: NOT IMPLEMENTED.
 - Document-generation MCP authentication/RBAC and multi-tenant isolation: NOT IMPLEMENTED. The separate browser-only MCP validates OAuth bearer JWTs, but broad application RBAC and tenant/project authorization remain NOT IMPLEMENTED.
 - Remote HTTP transport for the document-generation MCP: NOT IMPLEMENTED. A separate browser-only MCP entry point supports OAuth-protected Streamable HTTP, but no live identity provider or cloud deployment is configured.
@@ -101,3 +102,17 @@
 - Source and test mappings were inspected; mapped tests were **not freshly executed** in this audit.
 - Atomization of all requirements across specs 02–27 and supplemental schemas/contracts remains OPEN.
 - Candidate-commit execution evidence remains OPEN; do not treat mapping-only PASS entries as fresh CI PASS.
+
+
+## Phase 4 — Generation engine implementation (2026-11-29)
+- Added `src/reviewers/generation_engine.py` and persistent `generation_runs` / `generation_batches` storage.
+- Added explicit modes `SERVER_MODEL`, `HOST_ASSISTED`, `DETERMINISTIC_ONLY` without silent fallback.
+- Added document operations `GENERATE`, `REVISE`, `EXPAND`, `SUMMARIZE`, `TRANSFORM`, `AUDIT` for model/host modes; deterministic template, JSON and CSV operations for deterministic mode.
+- Added provider-neutral async adapter request/response contracts and explicit provider registry. No production provider is configured by default.
+- Added frozen context/output hashes, run ID, task state, checkpoint, attempt budget, typed failures, idempotency, output validation, DRAFT persistence and exact base-revision CAS.
+- Added explicit host output submit/get/resume/cancel tools; bounded provider retry and interruption recovery; deterministic-only resume; explicit retry tool for retryable server-model runs.
+- Added dependency-aware batch start/advance/get/cancel tools. Downstream nodes require upstream exact revisions to be validated and approved before they start. Batch success means generation drafts are persisted, not approved.
+- Added `tests/test_generation_engine.py` covering host, deterministic, fake provider, missing provider, retry, cancellation, context/output limits, idempotency, revision conflict, batch dependency gates and recovery.
+- GitHub Actions test run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) passed **50 tests** on commit `6d7c74bef1a013aa54fef238c0f03453e6daa5bc`; MCP server import passed.
+- Full Phase 4 exit gate remains OPEN: production provider and credential management, durable worker queue/leases, multi-process recovery, long-document section assembly/canonical fact registry, concurrent batch scheduling, pinned schema/template registry, full provider-enforced token/cost accounting, golden corpus/load benchmarks and real-provider E2E are NOT VERIFIED.
+- Phase 4 status: **PARTIAL / NOT PRODUCTION-QUALIFIED**.
