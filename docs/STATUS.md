@@ -30,3 +30,13 @@
 - Added preliminary `docs/SECURITY_BASELINE.md` threat model and proposed role-permission matrix.
 - Security baseline is design-only. Authentication/RBAC, isolation, and other listed controls are not asserted as implemented.
 - Production readiness remains **NOT VERIFIED**.
+
+
+## V12 roadmap continuation — Batch 0
+- Added `docs/V12_ROADMAP.md` defining autonomous workstreams, gates, autonomy modes, sequence, and production gate.
+- Added `docs/V12_EXECUTION_PLAN.md` with batch order and guardrails.
+- Added `docs/V12_BATCH0_TRACEABILITY.md` mapping 27 numbered spec areas and supplemental schemas/contracts to implementation surfaces, evidence expectations, conservative status, and next actions.
+- B0 documentation deliverables: **COMPLETE**.
+- Atomic requirement mapping and code/test verification: **IN PROGRESS / NOT VERIFIED**.
+- Test suite not executed during this documentation batch; no new code implementation is claimed.
+- Autonomous execution and production readiness: **NOT VERIFIED**.
