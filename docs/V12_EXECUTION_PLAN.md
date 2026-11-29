@@ -124,3 +124,20 @@ No item is marked complete solely because its schema or documentation exists.
 - UUAB-09: End-to-end qualification for specific site/workflows; site-specific qualification only.
 
 Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md) for full contracts and acceptance criteria. No implementation completion is implied.
+
+## UACE / UUAB implementation batches
+
+- [ ] UACE-00: feasibility, client/account support assumptions, site policy review, threat model and browser isolation design.
+- [ ] UACE-01: connection registry, profile schema, ownership, capability metadata and revocation.
+- [ ] UACE-02: native API/A2A/MCP adapter contract and capability/health discovery.
+- [ ] UACE-03: Reviewers-owned isolated cloud browser runtime and worker pool.
+- [ ] UACE-04: encrypted sessions, explicit user login handoff, expiry and revocation.
+- [ ] UACE-05: site adapter framework, UI state detector and allowlisted action contracts.
+- [ ] UACE-06: async browser task lifecycle, cancellation, timeout, checkpoint and recovery.
+- [ ] UACE-07: artifact collection, file verification, evidence and status return to MCP client.
+- [ ] UACE-08: RBAC, domain/action policy, prompt-injection defenses, approval and audit.
+- [ ] UACE-09: qualify one site/workflow individually (Google Flow only if technically feasible and permitted).
+- [ ] UACE-10: operations, metrics, backpressure, resource limits, retention and runbooks.
+- [ ] UACE-11: compatible MCP client and adapter interoperability qualification.
+
+Depends on the general executable planning, real worker, retry/recovery, evidence/audit, authorization and completion engines. Detailed contracts: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md).
