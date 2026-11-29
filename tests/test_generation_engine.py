@@ -16,6 +16,9 @@ from reviewers.generation_engine import (
     resume_generation_run,
     start_generation,
     submit_generation_output,
+    start_generation_batch,
+    advance_generation_batch,
+    get_generation_batch,
     unregister_provider,
 )
 
@@ -297,3 +300,92 @@ async def test_generation_output_limits_are_enforced_before_revision_persistence
     assert failed["status"] == "FAILED"
     assert failed["error_code"] == "OUTPUT_LIMIT_EXCEEDED"
     assert core.get_documents(project["project_id"]) == []
+
+
+
+@pytest.mark.asyncio
+async def test_multi_document_batch_waits_for_exact_upstream_approval_before_downstream_generation():
+    project = core.create_project("Batch test", "Generate two dependent documents.")
+    plan_json = json.dumps({
+        "nodes": [
+            {
+                "code": "A_OVERVIEW", "title": "Overview", "purpose": "Define project purpose.",
+                "format": "md", "path": "01/OVERVIEW.md", "dependencies": [],
+                "required_sections": ["Purpose"], "acceptance": ["Purpose is present."],
+                "requirement_ids": [],
+            },
+            {
+                "code": "B_DETAILS", "title": "Details", "purpose": "Expand the approved overview.",
+                "format": "md", "path": "02/DETAILS.md", "dependencies": ["A_OVERVIEW"],
+                "required_sections": ["Details"], "acceptance": ["Details are present."],
+                "requirement_ids": [],
+            },
+        ]
+    })
+    plan = plan_engine.submit_document_plan(project["project_id"], plan_json)
+    plan_engine.approve_plan(project["project_id"], plan["plan_id"], "owner")
+
+    batch = await start_generation_batch(project["project_id"], plan["plan_id"], mode="HOST_ASSISTED")
+    assert batch["status"] == "AWAITING_OUTPUT"
+    item_a = next(item for item in batch["items"] if item["document_code"] == "A_OVERVIEW")
+    item_b = next(item for item in batch["items"] if item["document_code"] == "B_DETAILS")
+    assert item_a["state"] == "AWAITING_OUTPUT"
+    assert item_a["run_id"]
+    assert item_b["state"] == "WAITING_DEPENDENCIES"
+    assert item_b["run_id"] is None
+
+    a_content = "# Purpose\n\nThe project objective is defined.\n"
+    a_done = submit_generation_output(project["project_id"], item_a["run_id"], "Overview", a_content)
+    assert a_done["status"] == "SUCCEEDED"
+
+    waiting = await advance_generation_batch(project["project_id"], batch["id"])
+    assert waiting["status"] == "WAITING_DEPENDENCIES"
+    item_b = next(item for item in waiting["items"] if item["document_code"] == "B_DETAILS")
+    assert item_b["run_id"] is None
+
+    overview = next(d for d in core.get_documents(project["project_id"]) if d["code"] == "A_OVERVIEW")
+    checked = core.validate_document(project["project_id"], overview["document_id"], overview["revision_id"])
+    assert checked["status"] == "PASS"
+    core.approve_document_revision(
+        project["project_id"], overview["document_id"], overview["revision_id"], "reviewer", "Approved dependency",
+    )
+
+    advanced = await advance_generation_batch(project["project_id"], batch["id"])
+    assert advanced["status"] == "AWAITING_OUTPUT"
+    item_b = next(item for item in advanced["items"] if item["document_code"] == "B_DETAILS")
+    assert item_b["run_id"]
+    b_done = submit_generation_output(
+        project["project_id"], item_b["run_id"], "Details", "# Details\n\nDetails derived from approved overview.\n"
+    )
+    assert b_done["status"] == "SUCCEEDED"
+
+    final = get_generation_batch(project["project_id"], batch["id"])
+    assert final["status"] == "SUCCEEDED"
+    assert all(item["state"] == "SUCCEEDED" for item in final["items"])
+    # Batch generation creates drafts; it does not approve the final downstream artifact.
+    details = next(d for d in core.get_documents(project["project_id"]) if d["code"] == "B_DETAILS")
+    assert details["status"] == "DRAFT"
+
+
+@pytest.mark.asyncio
+async def test_multi_document_batch_marks_downstream_blocked_when_dependency_generation_fails():
+    project = core.create_project("Batch failure", "Generate two dependent documents.")
+    plan_json = json.dumps({
+        "nodes": [
+            {"code": "ROOT", "title": "Root", "purpose": "Root document.", "format": "md",
+             "path": "ROOT.md", "dependencies": [], "required_sections": ["Purpose"],
+             "acceptance": ["Root purpose exists."], "requirement_ids": []},
+            {"code": "CHILD", "title": "Child", "purpose": "Dependent document.", "format": "md",
+             "path": "CHILD.md", "dependencies": ["ROOT"], "required_sections": ["Details"],
+             "acceptance": ["Child details exist."], "requirement_ids": []},
+        ]
+    })
+    plan = plan_engine.submit_document_plan(project["project_id"], plan_json)
+    plan_engine.approve_plan(project["project_id"], plan["plan_id"], "owner")
+    batch = await start_generation_batch(project["project_id"], plan["plan_id"])
+    root = next(item for item in batch["items"] if item["document_code"] == "ROOT")
+    submit_generation_output(project["project_id"], root["run_id"], "Root", "# Wrong Section\n\nNo purpose section.\n")
+    final = await advance_generation_batch(project["project_id"], batch["id"])
+    assert final["status"] == "FAILED"
+    child = next(item for item in final["items"] if item["document_code"] == "CHILD")
+    assert child["state"] == "BLOCKED_DEPENDENCY"
