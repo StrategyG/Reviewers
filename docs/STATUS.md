@@ -113,6 +113,6 @@
 - Added explicit host output submit/get/resume/cancel tools; bounded provider retry and interruption recovery; deterministic-only resume; explicit retry tool for retryable server-model runs.
 - Added dependency-aware batch start/advance/get/cancel tools. Downstream nodes require upstream exact revisions to be validated and approved before they start. Batch success means generation drafts are persisted, not approved.
 - Added `tests/test_generation_engine.py` covering host, deterministic, fake provider, missing provider, retry, cancellation, context/output limits, idempotency, revision conflict, batch dependency gates and recovery.
-- GitHub Actions test run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) passed **50 tests** on commit `6d7c74bef1a013aa54fef238c0f03453e6daa5bc`; MCP server import passed.
+- GitHub Actions test run [46271026995](https://github.com/StrategyG/Reviewers/actions/runs/46271026995) passed **50 tests** on final HEAD `3e43e11adf37cdd975ba7cf0a858e88180806de4`; MCP server import passed.
 - Full Phase 4 exit gate remains OPEN: production provider and credential management, durable worker queue/leases, multi-process recovery, long-document section assembly/canonical fact registry, concurrent batch scheduling, pinned schema/template registry, full provider-enforced token/cost accounting, golden corpus/load benchmarks and real-provider E2E are NOT VERIFIED.
 - Phase 4 status: **PARTIAL / NOT PRODUCTION-QUALIFIED**.
