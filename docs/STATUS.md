@@ -93,3 +93,11 @@
 - Reviewers does not provide an Authorization Server or sign users in; a separately configured external identity provider must issue access tokens. The OAuth provider, public endpoint, TLS proxy, container egress firewall, JWKS rotation, token revocation policy and site-specific adapter remain NOT CONFIGURED / NOT VERIFIED.
 - Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch and isolated context startup have passed in the hardened non-root/read-only CI container smoke test (run 46245421308). Cloud deployment, live identity-provider integration, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility remain **NOT VERIFIED**.
 - UACE overall remains PARTIAL / NOT PRODUCTION READY.
+
+
+## V12 B0 — initial atomic traceability audit (2026-11-29)
+- Added `docs/V12_ATOMIC_TRACEABILITY.md`, mapping an initial set of atomic MUST/SHOULD and roadmap acceptance requirements to inspected code and test names.
+- Initial slice includes project/source/requirements, plan validation/approval, generation/revision/validation, export/release, MCP interface, and UUAB runtime/security mappings.
+- Source and test mappings were inspected; mapped tests were **not freshly executed** in this audit.
+- Atomization of all requirements across specs 02–27 and supplemental schemas/contracts remains OPEN.
+- Candidate-commit execution evidence remains OPEN; do not treat mapping-only PASS entries as fresh CI PASS.
