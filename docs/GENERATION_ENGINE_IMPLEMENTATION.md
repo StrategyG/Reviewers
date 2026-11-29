@@ -168,7 +168,7 @@ Coverage includes:
 - cleanup of task/context rows when a context budget is rejected;
 - interrupted SERVER_MODEL run recovery and attempt budget.
 
-GitHub Actions run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) reports **50 passed** on commit `6d7c74bef1a013aa54fef238c0f03453e6daa5bc`, including the context-budget cleanup regression. The test suite imported the MCP server successfully.
+GitHub Actions run [46271026995](https://github.com/StrategyG/Reviewers/actions/runs/46271026995) reports **50 passed** on final documentation/code HEAD `3e43e11adf37cdd975ba7cf0a858e88180806de4`; MCP server import also passed.
 
 ## 10. Remaining Phase 4 gaps
 
