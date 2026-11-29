@@ -9,6 +9,28 @@
 
 **Evidence files:** `docs/V12_BATCH0_TRACEABILITY.md`; initial atomic slice `docs/V12_ATOMIC_TRACEABILITY.md` (partial coverage; mapped test names/code inspected but not freshly executed).
 
+
+## Phase 4 — Generation engine implementation progress (2026-11-29)
+
+Implemented baseline in `src/reviewers/generation_engine.py`, `src/reviewers/core.py`, `src/reviewers/db.py`, and `src/reviewers/server.py`:
+- [x] Persisted generation-run and generation-batch records, exact mode/operation, context/output hashes, attempt state, checkpoint, error and output revision references.
+- [x] HOST_ASSISTED lifecycle with explicit frozen context and explicit submit tool.
+- [x] DETERMINISTIC_ONLY template, JSON and CSV rendering without an LLM.
+- [x] SERVER_MODEL provider-neutral async contract and explicit `PROVIDER_NOT_CONFIGURED` failure; no production provider registered by default.
+- [x] Output parser/format checks, required Markdown sections, output limits, source/context provenance and DRAFT-only persistence.
+- [x] Base-revision compare-and-swap for revision operations, idempotency, cancellation, bounded transient retries and interrupted-run recovery/retry.
+- [x] Dependency-aware multi-document batch state machine; downstream generation waits for approved upstream revisions.
+- [x] MCP tools for start/submit/get/resume/retry/cancel run and start/advance/get/cancel batch.
+
+Still open:
+- [ ] Register and qualify at least one real provider adapter with secure credential configuration and live provider integration tests.
+- [ ] Move provider execution to a durable worker queue/process with leases, heartbeats, in-flight cancellation and multi-process recovery.
+- [ ] Full canonical fact registry, long-document outline/section assembly, selective regeneration, concurrent independent batch scheduling.
+- [ ] Pinned schema/template registry, reference resolution, post-validation queue and complete format policy.
+- [ ] Provider-enforced token/cost ceilings, real usage/cost accounting and load/golden-corpus benchmarks.
+
+Evidence: `tests/test_generation_engine.py`; candidate CI run [46270597117](https://github.com/StrategyG/Reviewers/actions/runs/46270597117) passed 49 tests on commit `6499f522a6b0e9c58db5155078ec1b5fbf086838`. A context-budget cleanup test was added after that run; the newest candidate must pass CI before this slice is considered freshly verified. Phase 4 remains **PARTIAL / NOT PRODUCTION-QUALIFIED**.
+
 ## Subsequent batches
 - **B1:** atomic requirements, architecture decisions, scope and risk register.
 - **B2:** security architecture, identity assumptions, permission matrix, isolation model.
