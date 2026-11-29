@@ -54,6 +54,16 @@ class ExportResponse(BaseModel):
     waivers: list[dict]
     created_by_id: uuid.UUID
     created_at: datetime
+    # Google Drive copy of this package (null when Drive is not
+    # configured or the upload failed — the local ZIP is the source
+    # of truth either way).
+    drive_file_id: str | None = None
+    drive_web_link: str | None = None
+    drive_uploaded_at: datetime | None = None
+    # Outcome of the Drive step for the call that just created this
+    # package (uploaded / failed / disabled / skipped /
+    # already_uploaded / not_uploaded). None on plain reads.
+    drive_upload: dict | None = None
     # Full manifest snapshot (detail endpoint only; the list endpoint
     # uses the same shape with manifest=None to keep payloads small).
     manifest: dict | None = None

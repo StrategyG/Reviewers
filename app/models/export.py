@@ -75,6 +75,14 @@ class ExportPackage(Base):
     size_bytes: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # SHA-256 of the ZIP file bytes.
     sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Google Drive copy of this package (set by the Drive upload step;
+    # null when Drive is not configured or the upload failed — the
+    # local ZIP above stays the source of truth either way).
+    drive_file_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    drive_web_link: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    drive_uploaded_at: Mapped[object] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     app_version: Mapped[str] = mapped_column(String(30), nullable=False)
     # Overall validation status of the included documents at export
     # time: PASS when every included document's latest run passed (or

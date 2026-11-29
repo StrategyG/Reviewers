@@ -52,7 +52,7 @@ EXPECTED_TOOLS = {
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "list_findings", "mark_ready_for_export",
     "submit_review", "decide_review", "create_waiver",
-    "create_export", "get_export", "get_job",
+    "create_export", "get_export", "upload_export_to_drive", "get_job",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
 }
