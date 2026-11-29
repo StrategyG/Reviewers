@@ -62,3 +62,11 @@
 - Added UACE and UUAB roadmap targets for native protocol and browser UI connection pathways.
 - Includes scoped browser sessions, session revocation, policy checks, UI-state detection, task handoff, evidence, artifact verification, recovery, security/privacy, human intervention and site-specific qualification.
 - Documentation update only; UACE/UUAB implementation status is NOT VERIFIED.
+
+## UACE / UUAB roadmap addition
+- Added `docs/UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md` covering native API/A2A/MCP adapters and a Reviewers-owned cloud browser / UI agent bridge.
+- Scope includes connection registry, capability discovery, isolated browser runtime, session/login handoff, site adapters, UI state detection, task lifecycle, artifact capture/verification, security, evidence, and site-specific qualification.
+- ChatGPT Free is considered only as a compatible MCP client where the actual client/account supports the connection. This does not grant access to ChatGPT's internal Cloud Browser.
+- Google Flow is a candidate site workflow only; no live connection or compatibility is claimed. Site automation remains conditional on technical feasibility, authorization and applicable site policy.
+- Feature status: **PLANNED / NOT IMPLEMENTED / NOT SITE-QUALIFIED**.
+- Production readiness remains **NOT VERIFIED / NO-GO**.
