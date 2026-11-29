@@ -49,7 +49,19 @@ Each resource reads persistent state using explicit IDs and returns a bounded JS
 Prompts supply reusable task framing to a compatible MCP host. They do not bypass tool authorization, server-side validation, or approval gates.
 
 
-## Proposed UACE / UUAB interface (NOT IMPLEMENTED)
+## Implemented UUAB read-only browser tools (opt-in, initial slice)
+
+These MCP tools are implemented behind `REVIEWERS_BROWSER_ENABLED=1` and a non-empty exact-host `REVIEWERS_BROWSER_ALLOWED_DOMAINS` allowlist:
+- `uuab_create_browser_session(project_id)` — allocate an ephemeral browser process/context scoped to a project.
+- `uuab_browser_navigate(project_id, session_id, url)` — navigate to an HTTPS URL whose hostname is explicitly allowlisted.
+- `uuab_browser_snapshot(project_id, session_id)` — return bounded page text marked `UNTRUSTED_WEB_CONTENT`.
+- `uuab_browser_screenshot(project_id, session_id)` — return bounded PNG/base64 and SHA-256 metadata.
+- `uuab_close_browser_session(project_id, session_id)` — destroy the session.
+
+This is a **read-only, trusted single-user stdio** surface. It does not implement authenticated principals, RBAC, tenant isolation, remote HTTP deployment, persistent browser storage, login handoff, clicks/forms, downloads, task queue/recovery or artifact verification. Project ID scoping is not authorization. Do not expose the server publicly until the identity and authorization requirements are implemented and tested. See [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+
+
+## Proposed UACE / UUAB capabilities (remaining work NOT IMPLEMENTED)
 
 These tool contracts are proposed for the Universal Agent Connection Engine and Universal UI Agent Bridge. They must be implemented with service-layer authentication, authorization, tenant/project isolation, audit and evidence checks before being exposed to clients.
 
