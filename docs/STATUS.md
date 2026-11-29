@@ -83,7 +83,8 @@
 
 ## UUAB browser runtime — initial code delivery (2026-11-29)
 - Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, GET/HEAD-only HTTP methods, blocked WebSocket upgrades, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
-- Added read-only MCP tools: `uuab_create_browser_session`, `uuab_browser_navigate`, `uuab_browser_snapshot`, `uuab_browser_screenshot`, `uuab_close_browser_session`.
+- Added read-only MCP tools: `uuab_create_browser_session`, `uuab_browser_navigate`, `uuab_browser_snapshot`, `uuab_browser_detect_state`, `uuab_browser_screenshot`, `uuab_close_browser_session`.
+- Added fail-closed UI state detection for `READY`, `NEEDS_USER_AUTH`, `NEEDS_USER_MFA`, `BLOCKED_CAPTCHA`, `BLOCKED_ACCESS_DENIED` and `UNKNOWN_BLOCKED`; challenges are surfaced, not bypassed.
 - Added optional `browser` dependency group and `docs/CLOUD_BROWSER_RUNTIME.md` deployment/configuration notes.
 - Added fake-Playwright unit tests for domain policy, navigation, session ownership, snapshots, screenshot hash, network route blocking, capacity and action limits.
 - Browser is disabled by default. Exact domains must be set in `REVIEWERS_BROWSER_ALLOWED_DOMAINS`.
