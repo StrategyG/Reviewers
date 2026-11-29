@@ -35,6 +35,7 @@ Rules enforced here (not in routes):
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -176,12 +177,17 @@ def topological_order(nodes: list[DocumentNode], deps: list[Dependency]) -> list
 # ---------------------------------------------------------------------------
 
 def run_post_generation_checks(content: str, *, node: DocumentNode, fmt: str,
-                               mode: GenerationMode | None = None) -> list[dict]:
+                               mode: GenerationMode | None = None,
+                               partial: bool = False) -> list[dict]:
     """Deterministic checks on generated content. Returns findings;
     a finding with status FAIL blocks saving the revision.
     A SUMMARIZE result is a derived digest by definition, so the
     full required-section set is not applied to it (front matter and
-    parse checks still are)."""
+    parse checks still are). ``partial=True`` (M2 intermediate
+    revisions of a long document) likewise skips the
+    required-section check — later sections do not exist yet — while
+    front-matter and duplicate-section checks still apply."""
+
     findings: list[dict] = []
     if fmt == "markdown":
         fm, body = local_draft.split_front_matter(content)
@@ -199,7 +205,7 @@ def run_post_generation_checks(content: str, *, node: DocumentNode, fmt: str,
                                  "message": "front matter generation_mode is missing or unrecognised"})
         sections = local_draft.split_sections(body)
         titles = [t.lower() for t, _ in sections]
-        if mode != GenerationMode.SUMMARIZE:
+        if mode != GenerationMode.SUMMARIZE and not partial:
             for required in node.required_sections or []:
                 if required.lower() not in titles:
                     findings.append({"rule_id": "GEN-REQUIRED-SECTIONS", "status": "FAIL", "severity": "MAJOR",
@@ -247,7 +253,93 @@ def _provider_prompt(context: dict) -> str:
                  "created_at, updated_at, source_refs, depends_on, provenance, "
                  "generation_mode PROVIDER_DRAFT). Mark missing information "
                  "NEEDS_INPUT; never invent facts, citations, dates, or people.")
+    # M3: the provider must cite its sources per claim, in a
+    # machine-readable form, so generation produces the links the
+    # validator checks. A claim with no supporting source in the
+    # list above must be marked [NOT_VERIFIED], never backed by an
+    # invented citation.
+    lines.append(
+        "Citation rule (M3): attach every factual claim to one of the "
+        "sources listed above as `[SOURCE_FACT: <source_id> @ <locator>]` "
+        "using that source's exact id and locator. A claim you cannot "
+        "support from a listed source must be written as `[NOT_VERIFIED] "
+        "<claim>` instead. Never cite a source id or locator that is "
+        "not listed above."
+    )
     return "\n".join(lines)
+
+
+def _provider_section_prompt(context: dict, title: str, preceding: list[tuple[str, str]]) -> str:
+    """Section-scoped provider prompt (M2): the same context as
+    ``_provider_prompt`` but asking for ONE section only, with the
+    already-finished sections attached as surrounding context so
+    the new section continues them instead of restarting the
+    document. The citation rule (M3) is identical."""
+
+    node = context["node"]
+    lines = [
+        f"Document: {node['title']} ({node['document_id']})",
+        f"Purpose: {node['purpose']}",
+        f"Intended reader: {node['intended_reader']}",
+        f"SECTION: {title}",
+        "Acceptance criteria: " + "; ".join(node["acceptance_criteria"]),
+        "",
+        "Brief:",
+        str(context["brief"]["snapshot"]),
+        "",
+        "Sources (quoted with locators):",
+    ]
+    for src in context["sources"]:
+        lines.append(f"- [{src['authority']}] {src['title']} ({src['locator']}): {src['text']}")
+    if preceding:
+        lines.append("")
+        lines.append("Already-finished sections of this document (surrounding context — "
+                     "continue from them, do not repeat them):")
+        for t, b in preceding:
+            lines.append(f"## {t}\n\n{b}")
+    lines.append("")
+    lines.append("Upstream documents:")
+    for up in context["upstream"]:
+        lines.append(f"- {up['document_id']} v{up['revision_version']}: {up['excerpt']}")
+    lines.append("")
+    lines.append(
+        f"Instructions: write ONLY the section '{title}' as Markdown body "
+        "(no YAML front matter, no document title, no other sections). "
+        "Mark missing information NEEDS_INPUT; never invent facts, "
+        "citations, dates, or people."
+    )
+    lines.append(
+        "Citation rule (M3): attach every factual claim to one of the "
+        "sources listed above as `[SOURCE_FACT: <source_id> @ <locator>]` "
+        "using that source's exact id and locator. A claim you cannot "
+        "support from a listed source must be written as `[NOT_VERIFIED] "
+        "<claim>` instead. Never cite a source id or locator that is "
+        "not listed above."
+    )
+    return "\n".join(lines)
+
+
+def _extract_provider_section_body(content: str, title: str) -> str:
+    """Take the section body out of a provider's section response:
+    strip front matter if the adapter returned a full document, drop
+    a leading ``## <title>`` heading (the assembler adds its own),
+    and demote any other ``##`` heading the provider smuggled in to
+    ``###`` so resume-time section parsing still sees exactly one
+    section per ``##`` heading. Returns the body text (may be empty
+    when the provider returned nothing usable — the caller treats an
+    empty body as a generation failure, not as a blank section)."""
+
+    _fm, body = local_draft.split_front_matter(content or "")
+    lines: list[str] = []
+    seen_title_heading = False
+    for line in body.splitlines():
+        if re.match(r"^##\s+", line):
+            if not seen_title_heading and line[3:].strip().lower() == title.lower():
+                seen_title_heading = True
+                continue
+            line = "### " + line[3:]
+        lines.append(line)
+    return "\n".join(lines).strip()
 
 
 def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: GenerationJob,
@@ -278,6 +370,7 @@ def _save_revision(
     mode: GenerationMode, engine: GenerationEngine, content: str, fmt: str,
     instruction: str | None, actor: User, provider: object = None,
     markers: dict | None = None, notes: list | None = None,
+    claims: list | None = None,
 ) -> DocumentRevision:
     version = (max((r.version for r in document.revisions), default=0) + 1)
     tpl = context.get("template") or {}
@@ -303,6 +396,9 @@ def _save_revision(
             "notes": notes or [],
             "context_log": context.get("context_log") or {},
             "derived_from_revision_id": context.get("derived_from_revision_id"),
+            # M3: structured per-claim source record (extract_claims);
+            # [] for revisions generated before M3 existed.
+            "claims": claims or [],
         },
         instruction=instruction,
         created_by_id=actor.id,
@@ -442,10 +538,13 @@ def _generate_one(
             "generated content failed post-generation checks: "
             + "; ".join(f"{f['rule_id']}: {f['message']}" for f in failures)
         )
+    # M3: every revision carries the structured per-claim source
+    # record extracted from what was actually generated.
+    claims = local_draft.extract_claims(content, source_refs=context["source_refs"])
     revision = _save_revision(
         db, document=document, context=context, job=job, mode=mode, engine=engine,
         content=content, fmt=fmt, instruction=instruction, actor=actor,
-        provider=provider_response, markers=markers, notes=notes,
+        provider=provider_response, markers=markers, notes=notes, claims=claims,
     )
     job.result_revision_id = revision.id
     return revision
@@ -730,7 +829,16 @@ def _run_batch_items(
     Commits after every document (checkpoint). A failed document's
     dependents are SKIPPED. Stops (PAUSED) when the caller asked to
     stop, when pause/cancel was requested, or after ``stop_after``
-    documents."""
+    documents. Sectional (M2) jobs dispatch to the section runner
+    instead — same job row, per-section checkpoints."""
+    if (job.parameters or {}).get("sectional"):
+        return _run_sectional_items(
+            db, job=job, project=project, plan=plan, actor=actor,
+            engine=engine, provider_name=provider_name, instruction=instruction,
+            template_id=template_id, template_version=template_version,
+            allow_unapproved_plan=allow_unapproved_plan,
+            previous_state=previous_state,
+        )
     nodes_by_id = {n.node_id: n for n in plan.nodes}
     # ONE canonical items list for the whole run. It is mutated in
     # place and assigned back to job.items before every commit; it is
@@ -853,6 +961,355 @@ def _run_batch_items(
 
 
 # ---------------------------------------------------------------------------
+# M2: long-document generation (section-by-section, checkpointed)
+# ---------------------------------------------------------------------------
+
+def _resolve_generation_context(
+    db: Session, *, project: Project, plan: DocumentPlan, node: DocumentNode,
+    actor: User, instruction: str | None,
+    template_id: uuid.UUID | None, template_version: int | None,
+    schema_id: uuid.UUID | None, schema_version: int | None,
+):
+    """Resolve template + schema and assemble the generation context
+    for one node — the same resolution ``_generate_one`` performs,
+    factored out so the sectional path can reuse it without
+    duplicating the pinning rules. Returns
+    ``(context, template, template_revision, schema_revision)``."""
+
+    template, template_rev = template_service.resolve_template(
+        db, project=project, document_type=node.node_type.value,
+        template_id=template_id, version=template_version, caller=actor,
+    )
+    schema_rev = template_service.resolve_schema(
+        db, project=project, schema_id=schema_id, version=schema_version,
+        name=((template_rev.content or {}).get("schema_name")), caller=actor,
+    )
+    context = assemble_context(
+        db, project_id=project.id, plan=plan, node=node,
+        template_revision=template_rev, schema_revision=schema_rev, instruction=instruction,
+    )
+    context["plan_id"] = plan.id
+    context["plan_version"] = plan.version
+    context["brief_revision_id"] = plan.brief_revision_id
+    return context, template, template_rev, schema_rev
+
+
+def _section_titles(context: dict) -> list[str]:
+    """Ordered section titles for a long-document run: template
+    sections first, then node required sections the template does
+    not already define — exactly the sequence a whole-document
+    CREATE would render."""
+
+    return [s["title"] for s in local_draft._template_sections(context)]
+
+
+def _completed_sections(db: Session, *, document: Document) -> list[tuple[str, str]]:
+    """Sections present in the document's current revision, in order
+    (Provenance section excluded). The revision content is the source
+    of truth for what is done — the job checkpoint list only records
+    statuses, so a crash between the revision commit and the
+    checkpoint commit is reconciled by trusting the revision."""
+
+    if document.current_revision_id is None:
+        return []
+    rev = db.get(DocumentRevision, document.current_revision_id)
+    if rev is None:
+        return []
+    _fm, body = local_draft.split_front_matter(rev.content or "")
+    return local_draft._without_provenance(local_draft.split_sections(body))
+
+
+def _generate_section(
+    db: Session, *, project: Project, plan: DocumentPlan, node: DocumentNode,
+    actor: User, job: GenerationJob, context: dict, title: str,
+    preceding: list[tuple[str, str]], engine: GenerationEngine,
+    provider_name: str | None,
+) -> str:
+    """Generate ONE section body. Template engine: the deterministic
+    section body with the preceding sections attached as surrounding
+    context. Provider engine: one section-scoped provider call
+    (bounded retry, same as ``_call_provider_with_retry``). Returns
+    ``(body, provider_response_or_None)``. Raises DomainError on
+    failure; an empty provider body is a ValidationError — a blank
+    section is never stored."""
+
+    if engine == GenerationEngine.PROVIDER:
+        adapter = resolve_adapter(provider_name)
+        response = _call_provider_with_retry(
+            adapter, _provider_section_prompt(context, title, preceding),
+            parameters={"mode": GenerationMode.CREATE.value, "section": title},
+            job=job, db=db,
+        )
+        body = _extract_provider_section_body(response.content, title)
+        if not body:
+            raise ValidationError(f"provider returned an empty body for section '{title}'")
+        return body, response
+    ctx = dict(context)
+    ctx["preceding_sections"] = list(preceding)
+    return local_draft.render_section_body(title, ctx), None
+
+
+def _save_sectional_revision(
+    db: Session, *, document: Document, node: DocumentNode, context: dict,
+    job: GenerationJob, engine: GenerationEngine, sections: list[tuple[str, str]],
+    instruction: str | None, actor: User, partial: bool,
+    provider: object = None,
+) -> DocumentRevision:
+    """Save a revision whose content is the sections completed so far
+    (plus a fresh Provenance section). ``partial`` skips the
+    required-section post-generation check; the final section's save
+    runs the full check. The revision's provenance carries the
+    structured claims (M3) and the sectional marker."""
+
+    body = local_draft.assemble_sections_document(context, sections, job_id=str(job.id))
+    fm = local_draft.build_front_matter(
+        document_id=document.document_id, project_id=str(document.project_id),
+        title=document.title,
+        version=(max((r.version for r in document.revisions), default=0) + 1),
+        language=(context.get("terminology") or {}).get("language") or "en",
+        template_id=((context.get("template") or {}).get("template_id")),
+        schema_version=((context.get("schema") or {}).get("schema_version")),
+        source_refs=[r["source_id"] for r in context["source_refs"]],
+        depends_on=[d["document_id"] for d in context["depends_on"]],
+        generation_mode="TEMPLATE_DRAFT" if engine == GenerationEngine.TEMPLATE else "PROVIDER_DRAFT",
+    )
+    content = fm + "\n" + body
+    findings = run_post_generation_checks(
+        content, node=node, fmt="markdown", mode=GenerationMode.CREATE, partial=partial)
+    failures = [f for f in findings if f["status"] == "FAIL"]
+    if failures:
+        raise ValidationError(
+            "sectional content failed post-generation checks: "
+            + "; ".join(f"{f['rule_id']}: {f['message']}" for f in failures)
+        )
+    claims = local_draft.extract_claims(content, source_refs=context["source_refs"])
+    revision = _save_revision(
+        db, document=document, context=context, job=job, mode=GenerationMode.CREATE,
+        engine=engine, content=content, fmt="markdown", instruction=instruction,
+        actor=actor, provider=provider, markers=local_draft._count_markers(content),
+        notes=[f"sectional generation (M2): {len(sections)} section(s) completed; "
+               f"{'partial' if partial else 'complete'}"],
+        claims=claims,
+    )
+    return revision
+
+
+def _run_sectional_items(
+    db: Session, *, job: GenerationJob, project: Project, plan: DocumentPlan,
+    actor: User, engine: GenerationEngine, provider_name: str | None,
+    instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
+    allow_unapproved_plan: bool, previous_state: ProjectState,
+) -> None:
+    """Run one long document section by section. Commits after every
+    section (checkpoint). SUCCEEDED sections are never regenerated:
+    their bodies are recovered from the document's current revision.
+    A failed section stops the run (later sections stay PENDING for
+    the next resume — sections build on each other, so continuing
+    past a failed one would produce a document with a hole in it).
+    Pause / cancel and ``stop_after_sections`` stop between sections,
+    exactly like the batch runner stops between documents."""
+
+    params = dict(job.parameters or {})
+    checkpoints: list[dict] = [dict(c) for c in (params.get("sections") or [])]
+    stop_after_sections = params.get("stop_after_sections")
+    schema_id = uuid.UUID(params["schema_id"]) if params.get("schema_id") else None
+    schema_version = params.get("schema_version")
+    node = next(n for n in plan.nodes if n.node_id == job.node_ids[0])
+    document, _created = get_or_create_document(db, project=project, plan=plan, node=node, actor=actor)
+    # Reconcile checkpoints against the revision (source of truth).
+    done_titles = {t.lower() for t, _b in _completed_sections(db, document=document)}
+    for cp in checkpoints:
+        if cp["title"].lower() in done_titles and cp.get("status") != "SUCCEEDED":
+            cp["status"] = "SUCCEEDED"
+            cp["error"] = None
+    context, _tpl, _tpl_rev, _schema_rev = _resolve_generation_context(
+        db, project=project, plan=plan, node=node, actor=actor, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        schema_id=schema_id, schema_version=schema_version,
+    )
+    job.context_log = context["context_log"]
+    job.parameters = {**params, "sections": checkpoints}
+    db.commit()
+
+    processed = sum(1 for cp in checkpoints if cp.get("status") == "SUCCEEDED")
+    idx = 0
+    while idx < len(checkpoints):
+        cp = checkpoints[idx]
+        if cp.get("status") == "SUCCEEDED":
+            idx += 1
+            continue
+        # Pause / cancel requested between sections.
+        db.refresh(job)
+        if job.cancel_requested or job.status == GenerationJobStatus.CANCELLED:
+            job.status = GenerationJobStatus.CANCELLED
+            job.finished_at = _utcnow()
+            job.parameters = {**params, "sections": checkpoints}
+            _audit(db, event_type=AuditEventType.GENERATION_CANCELLED, actor=actor,
+                   project_id=project.id, entity_type="generation_job", entity_id=job.id,
+                   detail={"processed_sections": processed})
+            db.commit()
+            if project.state == ProjectState.GENERATING:
+                project.state = previous_state
+                db.commit()
+            return
+        if job.status == GenerationJobStatus.PAUSED:
+            job.parameters = {**params, "sections": checkpoints}
+            db.commit()
+            if project.state == ProjectState.GENERATING:
+                project.state = previous_state
+                db.commit()
+            return
+        if stop_after_sections is not None and processed >= stop_after_sections:
+            job.status = GenerationJobStatus.PAUSED
+            job.parameters = {**params, "sections": checkpoints}
+            _audit(db, event_type=AuditEventType.JOB_PAUSED, actor=actor,
+                   project_id=project.id, entity_type="generation_job", entity_id=job.id,
+                   detail={"reason": "stop_after_sections limit reached",
+                           "processed_sections": processed})
+            db.commit()
+            if project.state == ProjectState.GENERATING:
+                project.state = previous_state
+                db.commit()
+            return
+        title = cp["title"]
+        cp["status"] = "RUNNING"
+        cp["attempts"] = (cp.get("attempts") or 0) + 1
+        job.parameters = {**params, "sections": checkpoints}
+        job.items = [{**job.items[0], "status": "RUNNING"}]
+        job.status = GenerationJobStatus.RUNNING
+        db.commit()
+        try:
+            preceding = _completed_sections(db, document=document)
+            body, provider_response = _generate_section(
+                db, project=project, plan=plan, node=node, actor=actor, job=job,
+                context=context, title=title, preceding=preceding,
+                engine=engine, provider_name=provider_name,
+            )
+            sections_so_far = [*preceding, (title, body)]
+            revision = _save_sectional_revision(
+                db, document=document, node=node, context=context, job=job,
+                engine=engine, sections=sections_so_far,
+                instruction=instruction, actor=actor,
+                partial=(idx < len(checkpoints) - 1),
+                provider=provider_response,
+            )
+        except DomainError as exc:
+            db.rollback()
+            job = db.get(GenerationJob, job.id)
+            params = dict(job.parameters or {})
+            checkpoints = [dict(c) for c in (params.get("sections") or [])]
+            cp = checkpoints[idx]
+            cp["status"] = "FAILED"
+            cp["error"] = f"{exc.code}: {exc.message}"
+            job.parameters = {**params, "sections": checkpoints}
+            job.status = GenerationJobStatus.FAILED
+            job.error_code = "long_document_partial_failure"
+            job.error_message = f"section '{cp['title']}': {exc.code}: {exc.message}"
+            job.finished_at = _utcnow()
+            _audit(db, event_type=AuditEventType.GENERATION_FAILED, actor=actor,
+                   project_id=project.id, entity_type="generation_job", entity_id=job.id,
+                   detail={"kind": "LONG_DOCUMENT", "failed_section": cp["title"],
+                           "error_code": exc.code,
+                           "completed_sections": sum(1 for c in checkpoints if c.get("status") == "SUCCEEDED")})
+            db.commit()
+            if project.state == ProjectState.GENERATING:
+                project.state = previous_state
+                db.commit()
+            return
+        cp["status"] = "SUCCEEDED"
+        cp["revision_id"] = str(revision.id)
+        cp["revision_version"] = revision.version
+        cp["error"] = None
+        job.parameters = {**params, "sections": checkpoints}
+        job.items = [{**job.items[0], "status": "RUNNING",
+                      "revision_id": str(revision.id), "revision_version": revision.version,
+                      "error": None, "attempts": job.attempts}]
+        job.result_revision_id = revision.id
+        processed += 1
+        db.commit()  # checkpoint after every section
+        idx += 1
+    # All sections reached SUCCEEDED.
+    job.status = GenerationJobStatus.SUCCEEDED
+    job.items = [{**job.items[0], "status": "SUCCEEDED",
+                  "revision_id": str(job.result_revision_id) if job.result_revision_id else None,
+                  "revision_version": checkpoints[-1].get("revision_version") if checkpoints else None,
+                  "error": None, "attempts": job.attempts}]
+    job.finished_at = _utcnow()
+    _audit(db, event_type=AuditEventType.GENERATION_SUCCEEDED, actor=actor,
+           project_id=project.id, entity_type="generation_job", entity_id=job.id,
+           detail={"kind": "LONG_DOCUMENT", "sections": len(checkpoints),
+                   "result_revision_id": str(job.result_revision_id) if job.result_revision_id else None})
+    db.commit()
+    if project.state == ProjectState.GENERATING:
+        project.state = previous_state
+        db.commit()
+
+
+def generate_long_document(
+    db: Session, *, project: Project, plan: DocumentPlan, actor: User,
+    node_id: str, engine: GenerationEngine = GenerationEngine.TEMPLATE,
+    provider_name: str | None = None, instruction: str | None = None,
+    template_id: uuid.UUID | None = None, template_version: int | None = None,
+    schema_id: uuid.UUID | None = None, schema_version: int | None = None,
+    stop_after_sections: int | None = None, allow_unapproved_plan: bool = False,
+    run_async: bool | None = None,
+) -> GenerationJob:
+    """Create a long-document job for ONE plan node and run it
+    section by section (M2). The job is a BATCH job with one document
+    item and ``parameters.sectional=true`` — no new job kind (and no
+    migration): the batch runner dispatches to the sectional runner,
+    the worker entry point and ``resume_job`` work unchanged, and
+    ``get_job`` exposes the section checkpoints through
+    ``parameters.sections``. With a Redis queue available the job is
+    left QUEUED for the worker; otherwise it runs synchronously
+    in-process. Validation errors (unapproved plan, unknown node,
+    ``stop_after_sections`` < 1) raise before any job row is created."""
+
+    if stop_after_sections is not None and stop_after_sections < 1:
+        raise ValidationError("'stop_after_sections' must be >= 1")
+    node = next((n for n in plan.nodes if n.node_id == node_id), None)
+    if node is None:
+        raise NotFoundError(f"node '{node_id}' not found in plan v{plan.version}")
+    # Resolve the section list BEFORE creating the job row, so a
+    # template/context failure leaves no dangling QUEUED job behind.
+    context, _tpl, _tpl_rev, _schema_rev = _resolve_generation_context(
+        db, project=project, plan=plan, node=node, actor=actor, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        schema_id=schema_id, schema_version=schema_version,
+    )
+    titles = _section_titles(context)
+    job, previous_state = _create_batch_job(
+        db, project=project, plan=plan, actor=actor, node_ids=[node_id],
+        engine=engine, provider_name=provider_name, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        stop_after=None, allow_unapproved_plan=allow_unapproved_plan,
+    )
+    params = dict(job.parameters or {})
+    params["sectional"] = True
+    params["stop_after_sections"] = stop_after_sections
+    params["schema_id"] = str(schema_id) if schema_id else None
+    params["schema_version"] = schema_version
+    params["sections"] = [
+        {"title": t, "status": "PENDING", "revision_id": None,
+         "revision_version": None, "error": None, "attempts": 0}
+        for t in titles
+    ]
+    job.parameters = params
+    db.commit()
+    async_mode = run_async if run_async is not None else job_queue.queue_available()
+    if async_mode and job_queue.enqueue_job(job.id):
+        db.refresh(job)
+        return job
+    return _run_batch_sync(
+        db, job=job, project=project, plan=plan, actor=actor,
+        engine=engine, provider_name=provider_name, instruction=instruction,
+        template_id=template_id, template_version=template_version,
+        stop_after=None, allow_unapproved_plan=allow_unapproved_plan,
+        previous_state=previous_state,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Job controls: pause / resume / cancel
 # ---------------------------------------------------------------------------
 
@@ -927,9 +1384,11 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     # A resume is a fresh run to completion: the original run's
     # stop_after limit is consumed (otherwise a worker re-run would
     # pause again immediately — processed already counts the
-    # SUCCEEDED items — and the job could never finish).
+    # SUCCEEDED items — and the job could never finish). The same
+    # applies to a sectional job's stop_after_sections limit.
     params = dict(job.parameters or {})
     params["stop_after"] = None
+    params["stop_after_sections"] = None
     job.parameters = params
     _audit(db, event_type=AuditEventType.JOB_RESUMED, actor=actor, project_id=job.project_id,
            entity_type="generation_job", entity_id=job.id, detail={})

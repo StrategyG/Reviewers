@@ -101,6 +101,18 @@ def _section_body(title: str, context: dict) -> str:
     """Draft one section body from the assembled context."""
     node = context["node"]
     lines: list[str] = []
+    # M2: when a section is generated after earlier sections of the
+    # same document, name them so the section is written against its
+    # surrounding context instead of in isolation. The key is absent
+    # for whole-document renders (CREATE), so existing output is
+    # unchanged.
+    preceding = context.get("preceding_sections") or []
+    if preceding:
+        lines.append(
+            "[GENERATED_PROPOSAL] This section follows: "
+            + "; ".join(t for t, _b in preceding)
+            + "."
+        )
     lines.append(f"[USER_REQUIREMENT] Purpose of this document: {node['purpose'] or 'not stated in the plan.'}")
     if node["intended_reader"]:
         lines.append(f"[USER_REQUIREMENT] Intended reader: {node['intended_reader']}.")
@@ -244,6 +256,111 @@ def _assemble_full(context: dict, *, job_id: str | None) -> str:
         parts.append("")
     parts.append(_provenance_section(context, mode="CREATE", job_id=job_id))
     return "\n".join(parts).strip() + "\n"
+
+
+def render_section_body(title: str, context: dict) -> str:
+    """Render ONE section body for M2 long-document generation:
+    the same deterministic body ``_assemble_full`` would produce for
+    this section, with ``context["preceding_sections"]`` (a list of
+    ``(title, body)`` pairs for already-finished sections) attached
+    as surrounding context. Returns the body text only (no heading,
+    no front matter) — the caller assembles the document."""
+
+    return _section_body(title, context)
+
+
+def assemble_sections_document(context: dict, sections: list[tuple[str, str]], *, job_id: str | None) -> str:
+    """Assemble a document body from completed ``(title, body)``
+    sections (M2): title + draft notice + each section + a fresh
+    Provenance section. Used for every intermediate revision of a
+    long-document run and for the final, complete revision."""
+
+    node = context["node"]
+    parts = [f"# {node['title']}", "", _DRAFT_NOTICE, ""]
+    for title, body in sections:
+        parts.append(f"## {title}")
+        parts.append("")
+        parts.append(body)
+        parts.append("")
+    parts.append(_provenance_section(context, mode="CREATE", job_id=job_id))
+    return "\n".join(parts).strip() + "\n"
+
+
+# ---------------------------------------------------------------------------
+# M3: structured per-claim source links (extract_claims)
+# ---------------------------------------------------------------------------
+
+# Template engine citation:
+#   [SOURCE_FACT] Source "TITLE" (AUTHORITY, locator <uuid>:chunk-N chars a-b): "quote"
+_TEMPLATE_CITE_RE = re.compile(
+    r'\[SOURCE_FACT\]\s+Source\s+"([^"]+)"\s+\([^,]+,\s+locator\s+([^)]+)\):\s+"([^"]*)"'
+)
+# Provider citation (instructed by _provider_prompt / the section
+# prompt): [SOURCE_FACT: <source_id> @ <locator>] claim text
+_PROVIDER_CITE_RE = re.compile(
+    r"\[SOURCE_FACT:\s*([0-9a-fA-F-]{36})\s*@\s*([^\]]+)\]\s*(.*)"
+)
+_NOT_VERIFIED_RE = re.compile(r"\[NOT_VERIFIED\]\s*(.*)")
+
+_MAX_CLAIMS = 200
+
+
+def extract_claims(content: str, *, source_refs: list[dict]) -> list[dict]:
+    """Extract the structured per-claim source record (M3) from
+    generated Markdown. Each entry is ``{claim, source_id, locator,
+    status}`` with status ``SUPPORTED`` (the cited source exists in
+    ``source_refs``), ``UNRESOLVED`` (the cited source id is unknown
+    to the project — the claim must not be trusted), or
+    ``NOT_VERIFIED`` (the generator itself labelled the line
+    unsupported). Lines with other labels ([USER_REQUIREMENT],
+    [ASSUMPTION], [GENERATED_PROPOSAL], ...) are not factual claims
+    and are not listed. The result is stored in the revision's
+    ``provenance["claims"]`` so validation can check it
+    (VAL-CLAIM-SOURCE-UNKNOWN) and a human can audit every claim
+    back to its source without re-reading the whole document.
+
+    This parses what the generator actually wrote — it never invents
+    a link. A factual-looking line with no citation at all is NOT
+    listed here; layer D (VAL-UNSUPPORTED-CLAIM) flags those from
+    the raw text instead.
+    """
+
+    known = {str(r.get("source_id")) for r in (source_refs or [])}
+    claims: list[dict] = []
+    for line in (content or "").splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = _PROVIDER_CITE_RE.search(stripped)
+        if m:
+            source_id, locator, claim = m.group(1), m.group(2).strip(), m.group(3).strip()
+            claims.append({
+                "claim": claim[:500],
+                "source_id": source_id,
+                "locator": locator,
+                "status": "SUPPORTED" if source_id in known else "UNRESOLVED",
+            })
+            continue
+        m = _TEMPLATE_CITE_RE.search(stripped)
+        if m:
+            _title, locator, quote = m.group(1), m.group(2).strip(), m.group(3).strip()
+            source_id = locator.split(":")[0]
+            claims.append({
+                "claim": quote[:500],
+                "source_id": source_id,
+                "locator": locator,
+                "status": "SUPPORTED" if source_id in known else "UNRESOLVED",
+            })
+            continue
+        m = _NOT_VERIFIED_RE.search(stripped)
+        if m:
+            claims.append({
+                "claim": m.group(1).strip()[:500],
+                "source_id": None,
+                "locator": None,
+                "status": "NOT_VERIFIED",
+            })
+    return claims[:_MAX_CLAIMS]
 
 
 def _without_provenance(sections: list[tuple[str, str]]) -> list[tuple[str, str]]:

@@ -46,6 +46,7 @@ EXPECTED_TOOLS = {
     "propose_plan", "get_plan", "approve_plan", "list_plan_validations",
     "create_document", "list_documents", "get_document",
     "generate_document", "revise_document", "generate_batch",
+    "generate_long_document", "resume_job",
     "run_validation", "list_findings", "mark_ready_for_export",
     "submit_review", "decide_review", "create_waiver",
     "create_export", "get_export", "get_job",

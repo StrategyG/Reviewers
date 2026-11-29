@@ -841,6 +841,24 @@ def _layer_d(c, *, document, revision, node, content, body, source_by_id):
             c.passed(layer="D", rule_id="VAL-SOURCE-EXISTS",
                      message=f"all {len(refs)} cited source(s) exist with recorded authority",
                      evidence={"cited": len(refs)})
+    # M3: structured claims (revision.provenance["claims"]) that cite
+    # a source id unknown to the project. A citation to a source that
+    # does not exist is a fabricated link, not a supported claim —
+    # the finding names the claim and the unknown source id.
+    unknown_claims = [
+        cl for cl in ((revision.provenance or {}).get("claims") or [])
+        if cl.get("status") == "UNRESOLVED"
+    ]
+    if unknown_claims:
+        c.fail(layer="D", rule_id="VAL-CLAIM-SOURCE-UNKNOWN", severity=ValidationSeverity.MAJOR,
+               message=f"{len(unknown_claims)} claim(s) cite source id(s) that do not exist in this project",
+               evidence={"claims": [
+                   {"claim": cl.get("claim"), "source_id": cl.get("source_id"),
+                    "locator": cl.get("locator")} for cl in unknown_claims[:3]
+               ], "count": len(unknown_claims)},
+               expected="Every cited source id is a source in this project, with a recorded version and authority.",
+               explanation="A claim linked to a nonexistent source cannot be verified; the link may be invented.",
+               action="Re-cite a current source for each flagged claim, or mark the claim [NOT_VERIFIED].")
     # Unsupported assertions: factual-looking lines with no claim label.
     if required_sources:
         unlabeled = []

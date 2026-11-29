@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (33)
+## Tools (35)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -174,6 +174,8 @@ form `[code] message`, using the same codes as the REST API
 | `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README) |
 | `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT |
 | `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process and returns the finished job. `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate) |
+| `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan` |
+| `resume_job` | OWNER/ADMIN/EDITOR | Resume a PAUSED or FAILED batch / long-document job. SUCCEEDED documents — and, for a long-document job, SUCCEEDED sections — are never regenerated; only failed, skipped, or not-yet-attempted work runs again. A dead-lettered job cannot be resumed this way (requeue it from the dead-letter queue instead). With a Redis queue available the resumed job is re-enqueued for the worker; otherwise it runs synchronously in-process |
 | `run_validation` | OWNER/ADMIN/EDITOR | Deterministic validation (layers A–D) + advisory layer E; `semantic_mode="advisory"` (default) / `"provider"` (provider-backed JSON review; findings `E-PROVIDER-*`, always `NOT_VERIFIED`) |
 | `list_findings` | any member | Findings of the latest validation run (empty before the first run) |
 | `mark_ready_for_export` | OWNER/ADMIN/EDITOR | READY_FOR_EXPORT when the release threshold passes, else 409-style error listing blockers |
@@ -234,6 +236,75 @@ Rules that matter:
   process with no GET stream: subscribing records the
   subscription, but nothing can be delivered to it. Use
   streamable-HTTP for notifications.
+
+## Long documents (M2) + source grounding (M3)
+
+`generate_long_document` generates ONE plan node as a long
+document, section by section, instead of all at once:
+
+- **Sections.** The section list is the template's sections first,
+  then the node's `required_sections` the template does not already
+  define — exactly the sequence a whole-document CREATE would
+  render. Each section is generated with the already-finished
+  sections attached as surrounding context (template engine: a
+  continuity line naming them; provider engine: their full text in
+  the section prompt), so a later section continues the document
+  instead of restarting it.
+- **Checkpoint after every section.** Each completed section saves
+  a new DRAFT revision whose content is the sections completed so
+  far (plus a fresh Provenance section); the job row checkpoints
+  the per-section statuses in `job.parameters.sections`
+  (`{title, status, revision_id, revision_version, attempts,
+  error}`), visible through `get_job`. Intermediate revisions run
+  the post-generation checks without the required-section rule
+  (later sections do not exist yet); the final section's save runs
+  the full check.
+- **Resume without regenerating finished sections.** A PAUSED
+  (via `stop_after_sections`, or a pause/cancel between sections)
+  or FAILED job resumes with `resume_job`. Finished sections are
+  recovered from the document's current revision — the revision
+  content is the source of truth, so even a crash between the
+  revision commit and the checkpoint commit cannot duplicate a
+  section. A failed section stops the run (later sections stay
+  PENDING); the resume retries from the failed section.
+- **Job shape.** A long-document job is a BATCH job with one
+  document item and `parameters.sectional=true` — no new job kind,
+  no migration. The worker entry point and `resume_job` work
+  unchanged, and P2 push events fire for its terminal states from
+  the same choke point.
+
+Source grounding (M3) applies to **every** generated revision, not
+only long documents:
+
+- Every revision's `provenance["claims"]` carries the structured
+  per-claim source record extracted from what was actually
+  generated: `{claim, source_id, locator, status}` with status
+  `SUPPORTED` (the cited source exists in the project),
+  `UNRESOLVED` (the cited source id is unknown — the claim must
+  not be trusted), or `NOT_VERIFIED` (the generator labelled the
+  line unsupported itself). Template citations (`[SOURCE_FACT]
+  Source "…" (…, locator …): "…"`) and provider citations
+  (`[SOURCE_FACT: <source_id> @ <locator>]`) are both parsed; a
+  factual-looking line with no citation at all is not listed here
+  — layer D (`VAL-UNSUPPORTED-CLAIM`) flags those from the raw
+  text instead.
+- The provider prompt (whole-document and section-scoped) instructs
+  the provider to cite every factual claim in the
+  `[SOURCE_FACT: <source_id> @ <locator>]` form using only the
+  listed sources, and to write unsupported claims as
+  `[NOT_VERIFIED] <claim>` instead of inventing a citation.
+- Validation layer D has a new rule, `VAL-CLAIM-SOURCE-UNKNOWN`
+  (MAJOR): any claim in `provenance["claims"]` with status
+  UNRESOLVED fails the run, and the finding names the claim and
+  the unknown source id. Together with `VAL-UNSUPPORTED-CLAIM`
+  (unlabeled factual lines → `NOT_VERIFIED` with the claim in
+  evidence), a provider draft with an unsupported claim is flagged
+  by `run_validation` with the claim and the missing source named.
+- **Provider gate (honest).** No live provider is configured in
+  this deployment, so the provider paths of M2/M3 are designed and
+  tested against test-only stub adapters only and remain
+  `NOT_VERIFIED (live)` until a real provider call is observed
+  with a configured key and the user's approval of the spend.
 
 Invariants (identical to the REST API):
 
@@ -351,7 +422,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (33 / 4 / 2);
+- exact tool/resource/prompt inventory (35 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -405,8 +476,28 @@ Note: the in-process ASGI transports (Starlette `TestClient`,
 stream — they cannot hold it open — so the GET stream itself is
 covered only by the live smoke below, not by pytest.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (205 passed, 1 skipped).
+`tests/test_mcp_long_document.py` (9 tests, in-memory FastMCP
+client): M2 end-to-end — a 17-section document (5 template + 12
+node-required) completes with one revision per section (versions
+1..17) and all sections in order; `stop_after_sections=2` →
+PAUSED with a partial revision holding exactly the first two
+sections → `resume_job` → SUCCEEDED without regenerating them;
+a provider stub failing on one section (transient timeout, 3
+bounded attempts) → job FAILED with earlier sections SUCCEEDED
+and later ones PENDING → resume with a healthy stub completes
+without calling the stub for the finished sections; unknown node
+/ `stop_after_sections` 0 rejected; `resume_job` on a SINGLE job
+rejected. M3 — template generation carries structured
+`provenance["claims"]` (SUPPORTED, source id + locator of the
+uploaded source); a provider draft with an unlabeled numeric claim
+→ `run_validation` flags `VAL-UNSUPPORTED-CLAIM` (NOT_VERIFIED,
+claim in evidence); a provider draft citing a nonexistent source
+id → claims UNRESOLVED → `VAL-CLAIM-SOURCE-UNKNOWN` names the
+claim and the unknown source id; section-scoped provider
+citations land in provenance as SUPPORTED.
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (214 passed, 1 skipped).
 
 ## Verifikasi live
 

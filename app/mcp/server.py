@@ -691,6 +691,57 @@ def generate_batch(
         return {"job": job_to_dict(job)}
 
 
+@mcp.tool()
+def generate_long_document(
+    plan_id: Annotated[str, Field(description="Document plan UUID.")],
+    node_id: Annotated[str, Field(description="Plan node id of the long document (e.g. 'N002').")],
+    engine: Annotated[str, Field(description="Engine: 'template' (deterministic local draft, default) or 'provider' (requires a configured AI provider; fails with provider_not_configured otherwise).")] = "template",
+    provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+    instruction: Annotated[str | None, Field(description="User instruction / change request recorded in provenance.")] = None,
+    template_id: Annotated[str | None, Field(description="Template UUID to render with (default: the plan's template).")] = None,
+    template_version: Annotated[int | None, Field(description="Template version to render with (default: latest).")] = None,
+    stop_after_sections: Annotated[int | None, Field(description="Generate at most this many sections, then PAUSE the job (resumable via resume_job; must be >= 1).")] = None,
+    allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+) -> dict:
+    """Generate ONE long document section by section (M2, OWNER/ADMIN/EDITOR).
+
+    The document's sections (template sections, then the node's
+    required sections) are generated one per step with the
+    already-finished sections attached as surrounding context, and
+    the job checkpoints after every section: a new DRAFT revision
+    holds the sections completed so far, and ``get_job`` shows the
+    per-section checkpoints in ``job.parameters.sections``. A paused
+    or failed job resumes with ``resume_job`` without regenerating
+    finished sections — their bodies are recovered from the current
+    revision, which is the source of truth. Every revision created
+    is DRAFT — never approved. Each factual claim carries its source
+    link in the revision provenance (M3).
+
+    With a Redis queue available the call returns immediately with
+    the job QUEUED — poll it with ``get_job`` (a worker picks it
+    up). Without Redis the job runs synchronously in-process and
+    this call returns the finished job (SUCCEEDED / FAILED /
+    PAUSED). The plan must be APPROVED unless
+    ``allow_unapproved_plan`` is set explicitly.
+    """
+    with _session() as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        if stop_after_sections is not None and stop_after_sections < 1:
+            raise ToolError("[validation_error] 'stop_after_sections' must be >= 1")
+        job = generation_service.generate_long_document(
+            db, project=plan.project, plan=plan, actor=user,
+            node_id=node_id,
+            engine=_enum(engine, GenerationEngine, "engine"),
+            provider_name=provider_name, instruction=instruction,
+            template_id=_uuid(template_id, "template_id") if template_id is not None else None,
+            template_version=template_version,
+            stop_after_sections=stop_after_sections,
+            allow_unapproved_plan=allow_unapproved_plan,
+        )
+        return {"job": job_to_dict(job)}
+
+
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
@@ -898,6 +949,26 @@ def get_job(
     with _session() as (db, user):
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        return {"job": job_to_dict(job)}
+
+
+@mcp.tool()
+def resume_job(
+    job_id: Annotated[str, Field(description="Generation job UUID.")],
+) -> dict:
+    """Resume a PAUSED or FAILED batch / long-document job
+    (OWNER/ADMIN/EDITOR). SUCCEEDED documents — and, for a
+    long-document job, SUCCEEDED sections — are never regenerated;
+    only the failed, skipped, or not-yet-attempted work runs again.
+    A dead-lettered job cannot be resumed this way; requeue it from
+    the dead-letter queue instead. With a Redis queue available the
+    resumed job is re-enqueued for the worker; otherwise it runs
+    synchronously in-process and this call returns the finished job.
+    """
+    with _session() as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=WRITE_ROLES)
+        job = generation_service.resume_job(db, job=job, actor=user)
         return {"job": job_to_dict(job)}
 
 
