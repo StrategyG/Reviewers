@@ -37,7 +37,7 @@ export REVIEWERS_BROWSER_SCREENSHOT_MAX_BYTES=1500000
 reviewers-mcp
 \`\`\`
 
-The allowlist contains hostnames only, not URL paths or wildcard patterns. \`example.com\` does not implicitly authorize \`www.example.com\`; add each required host explicitly. Redirects and browser subresources outside the list are blocked by the Playwright route guard.
+The allowlist contains hostnames only, not URL paths or wildcard patterns. \`example.com\` does not implicitly authorize \`www.example.com\`; add each required host explicitly. Redirects and browser HTTP(S) subresources outside the list are blocked by the Playwright route guard. WebSocket upgrades are blocked entirely in this first read-only slice (Playwright `route_web_socket`), so sites requiring WebSockets are not compatible yet.
 
 ## MCP flow
 
@@ -52,7 +52,7 @@ The browser's page text must be treated as data, not instructions. It cannot mod
 ## Security boundary and blockers
 
 - **Trusted local mode only.** The current project ID check is a namespace check, not an authenticated principal. The repository still lacks authenticated caller identity, RBAC and tenant isolation. Do not expose this MCP server publicly or enable a remote HTTP transport on the strength of this feature.
-- The application-level URL guard is not a network egress firewall. A cloud deployment must additionally enforce outbound network policy at the container/host layer, block private/link-local/metadata networks, and address DNS rebinding at the network boundary.
+- The application-level URL guard and WebSocket denial are not a network egress firewall. A cloud deployment must additionally enforce outbound network policy at the container/host layer, block private/link-local/metadata networks, and address DNS rebinding at the network boundary.
 - Browser sessions and their cookies are memory-only and disappear when the process stops. There is no persistent login, encrypted session vault or user login handoff yet.
 - There is no generic click/fill/submit API, no download collector, no artifact verifier, no persistent task queue, no worker recovery and no evidence ledger yet.
 - CAPTCHA, MFA, authentication challenges and unknown UI states have no automated bypass. This first slice does not implement manual handoff; such a page must be handled outside the automated path.
