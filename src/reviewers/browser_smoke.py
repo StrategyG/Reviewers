@@ -15,6 +15,10 @@ async def main() -> None:
         if not session.get("session_id"):
             raise RuntimeError("browser session did not return an ID")
         print("Chromium launch and isolated context creation: PASS")
+        state = await runtime.detect_state(session["session_id"], "container-smoke-test")
+        if state.get("state") != "UNKNOWN_BLOCKED":
+            raise RuntimeError(f"blank page should fail closed, got {state.get('state')}")
+        print("Playwright UI state selectors and fail-closed detection: PASS")
     finally:
         await runtime.close_session(session["session_id"], "container-smoke-test")
         await runtime.shutdown()
