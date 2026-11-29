@@ -159,7 +159,7 @@ The two checked items are initial implementation slices only; they do not comple
 - [x] Add a separate `reviewers-browser-mcp` entry point for the browser-only MCP surface.
 - [x] Add OAuth resource-server JWT verification using a configured RS256 JWKS endpoint, issuer, audience, expiry, stable `sub` and required browser scope.
 - [x] Validate the MCP access-token resource against the configured public resource URL.
-- [x] Build and launch the non-root browser image with Chromium in the hardened read-only CI container smoke test (run 46244784881).
+- [x] Build and launch the non-root browser image with Chromium in the hardened read-only CI container smoke test (run 46244909550).
 - [ ] Configure and integrate a real external authorization server and register an MCP client.
 - [ ] Prove OAuth discovery/authorization/token refresh and authenticated Streamable HTTP E2E against the selected provider.
 - [ ] Deploy behind TLS and egress filtering; test container isolation, revocation and JWKS rotation.
