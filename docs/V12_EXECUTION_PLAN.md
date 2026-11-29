@@ -29,7 +29,7 @@ Still open:
 - [ ] Pinned schema/template registry, reference resolution, post-validation queue and complete format policy.
 - [ ] Provider-enforced token/cost ceilings, real usage/cost accounting and load/golden-corpus benchmarks.
 
-Evidence: `tests/test_generation_engine.py`; candidate CI run [46270597117](https://github.com/StrategyG/Reviewers/actions/runs/46270597117) passed 49 tests on commit `6499f522a6b0e9c58db5155078ec1b5fbf086838`. A context-budget cleanup test was added after that run; the newest candidate must pass CI before this slice is considered freshly verified. Phase 4 remains **PARTIAL / NOT PRODUCTION-QUALIFIED**.
+Evidence: `tests/test_generation_engine.py`; final HEAD CI run [46271026995](https://github.com/StrategyG/Reviewers/actions/runs/46271026995) passed **50 tests** and the MCP server import check on commit `3e43e11adf37cdd975ba7cf0a858e88180806de4`. Phase 4 remains **PARTIAL / NOT PRODUCTION-QUALIFIED**.
 
 ## Subsequent batches
 - **B1:** atomic requirements, architecture decisions, scope and risk register.
