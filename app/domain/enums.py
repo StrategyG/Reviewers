@@ -87,6 +87,19 @@ class GenerationJobKind(str, enum.Enum):
     BATCH = "BATCH"
 
 
+class DeadLetterState(str, enum.Enum):
+    """State of a dead-lettered job row (worker redelivery).
+
+    DEAD: the job exhausted all worker delivery attempts; it is never
+    retried automatically. REQUEUED: a human requeued the job manually
+    from the dead-letter queue; the row is kept as the audit trail of
+    the dead-letter episode.
+    """
+
+    DEAD = "DEAD"
+    REQUEUED = "REQUEUED"
+
+
 class TemplateScope(str, enum.Enum):
     GLOBAL = "GLOBAL"
     WORKSPACE = "WORKSPACE"
@@ -190,6 +203,11 @@ class AuditEventType(str, enum.Enum):
     JOB_PAUSED = "job.paused"
     JOB_RESUMED = "job.resumed"
     JOB_CANCELLED = "job.cancelled"
+    # Worker redelivery: a job that failed with an unexpected worker-side
+    # exception and was scheduled for another attempt, and a job that
+    # exhausted its delivery attempts and entered the dead-letter queue.
+    JOB_RETRIED = "job.retried"
+    JOB_DEAD_LETTERED = "job.dead_lettered"
     # Fase 4 (spec sections 9, 10): validation / review / approval /
     # waiver / release-gate events.
     VALIDATION_COMPLETED = "validation.completed"
