@@ -9,7 +9,7 @@ A universal, domain-neutral, text-only MCP server. The MCP protocol adapter is t
     pip install -e '.[test]'
     reviewers-mcp
 
-The current server transport is stdio and persistence is SQLite. Configure REVIEWERS_DB and REVIEWERS_EXPORT_DIR for database/export locations. The current FastMCP adapter pins the MCP Python SDK to the compatible 1.x line (mcp>=1.0.0,<2.0.0).
+The document-generation server (`reviewers-mcp`) uses stdio and SQLite persistence. Configure REVIEWERS_DB and REVIEWERS_EXPORT_DIR for database/export locations. The separate browser-only server (`reviewers-browser-mcp`) supports authenticated Streamable HTTP as an OAuth resource server when configured with an external identity provider. The MCP Python SDK constraint is `mcp>=1.30.0,<2.0.0` (see `pyproject.toml`).
 
 ## Implemented
 - Persistent project create/list/read.
@@ -34,5 +34,5 @@ GitHub Actions checks MCP server import and runs the unit/integration test suite
 - Semantic and cross-document validation remain limited; current validation checks document format, mandatory headings, placeholders, and exact revision state.
 - Actor identity is supplied as a parameter in this local MVP. Production authentication, role authorization and tenant isolation are not implemented.
 - Source registry currently accepts text content; binary extraction is not implemented.
-- No remote HTTP transport, release lifecycle UI, backup/restore or production hardening yet.
+- No remote HTTP transport for the document-generation MCP, release lifecycle UI, backup/restore or full production hardening yet. The separate browser MCP HTTP entry point is not a cloud deployment or a production-qualified integration.
 - Production readiness remains NOT VERIFIED.
