@@ -19,6 +19,12 @@ The document-generation server (`reviewers-mcp`) uses stdio and SQLite persisten
 - Plan normalization, path/dependency validation and MUST requirement coverage gate.
 - Plan approval before generation.
 - Host-assisted generation task with explicitly selected sources.
+- Mode-aware generation engine (`SERVER_MODEL`, `HOST_ASSISTED`, `DETERMINISTIC_ONLY`) with persisted generation run IDs and explicit states.
+- Document operations for generate, revise, expand, summarize, transform and audit in model/host modes.
+- Deterministic template rendering, JSON serialization and CSV serialization without an LLM.
+- Provider-neutral asynchronous adapter contract; unconfigured SERVER_MODEL fails explicitly instead of falling back.
+- Dependency-aware multi-document generation batches that wait for approved upstream revisions.
+- Bounded provider retry, run cancellation/resume/recovery, idempotency keys and exact base-revision compare-and-swap.
 - Immutable context bundles with SHA-256.
 - Draft document revisions with revision numbers, parent linkage and content hashes.
 - Baseline Markdown blueprint-section, JSON syntax and CSV structure validation.
@@ -27,12 +33,14 @@ The document-generation server (`reviewers-mcp`) uses stdio and SQLite persisten
 - ZIP export with document index, package readme, source/dependency registers, manifest, file hashes and archive hash.
 
 ## Verification
-GitHub Actions checks MCP server import and runs the unit/integration test suite. See the branch's latest Actions run for the authoritative result. Local domain tests and syntax compilation were also run; runtime integration uses the pinned SDK in CI.
+GitHub Actions checks MCP server import and runs the unit/integration test suite. Phase 4 focused cases are in `tests/test_generation_engine.py`. Run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) passed 50 tests, including generation modes, provider adapter contract, bounded retry, batch dependency gating and recovery. This is a tested implementation slice, not production-provider qualification.
 
 ## Limitations
-- Dynamic plan proposals are host-assisted or deterministic; no server-side model provider gateway is configured.
+- Dynamic plan proposals are host-assisted or deterministic. The generation engine has a provider-neutral server-model interface and in-process registration hook, but no production provider adapter or secure credential/configuration service is configured by default.
 - Semantic and cross-document validation remain limited; current validation checks document format, mandatory headings, placeholders, and exact revision state.
 - Actor identity is supplied as a parameter in this local MVP. Production authentication, role authorization and tenant isolation are not implemented.
 - Source registry currently accepts text content; binary extraction is not implemented.
+- SERVER_MODEL calls execute inside the MCP request process; no durable queue, separate worker, lease/heartbeat, in-flight cancellation or multi-process recovery yet.
+- Generation batch baseline is dependency-aware but does not yet run independent server-model nodes concurrently; full canonical-fact registry, long-document section/outline assembly, pinned schema/template registry and post-validation queue remain incomplete.
 - No remote HTTP transport for the document-generation MCP, release lifecycle UI, backup/restore or full production hardening yet. The separate browser MCP HTTP entry point is not a cloud deployment or a production-qualified integration.
 - Production readiness remains NOT VERIFIED.
