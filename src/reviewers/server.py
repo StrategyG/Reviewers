@@ -7,6 +7,10 @@ from .core import (create_project, list_projects, get_project, register_source, 
 from .plan_engine import propose_plan, submit_document_plan, approve_plan, get_document_plan
 from .release_engine import create_release_candidate, export_release
 from .browser_runtime import BrowserPolicy, BrowserRuntime
+from .generation_engine import (
+    GenerationError, start_generation, submit_generation_output, get_generation_run,
+    resume_generation_run, cancel_generation_run,
+)
 
 mcp = FastMCP("Universal Document Generation MCP")
 
@@ -81,6 +85,56 @@ def submit_generated_document_tool(project_id: str, generation_task_id: str, tit
                                    content_format: str = "markdown") -> dict:
     """Persist host-generated content as a DRAFT revision; does not approve it."""
     return submit_generated_document(project_id, generation_task_id, title, content, content_format)
+
+@mcp.tool()
+async def start_document_generation_tool(
+    project_id: str,
+    plan_id: str,
+    document_code: str,
+    mode: str = "HOST_ASSISTED",
+    operation: str = "GENERATE",
+    source_ids: list[str] | None = None,
+    instructions: str = "",
+    output_format: str = "",
+    base_revision_id: str = "",
+    input_data: dict | list | None = None,
+    template: str = "",
+    provider_name: str = "",
+    model_name: str = "",
+    limits: dict | None = None,
+    idempotency_key: str = "",
+    max_cost_usd: float | None = None,
+) -> dict:
+    """Start a persisted generation run in SERVER_MODEL, HOST_ASSISTED, or DETERMINISTIC_ONLY mode."""
+    return await start_generation(
+        project_id, plan_id, document_code, mode=mode, operation=operation,
+        source_ids=source_ids, instructions=instructions or None,
+        output_format=output_format or None, base_revision_id=base_revision_id or None,
+        input_data=input_data, template=template or None, provider_name=provider_name or None,
+        model_name=model_name or None, limits=limits, idempotency_key=idempotency_key or None,
+        max_cost_usd=max_cost_usd,
+    )
+
+@mcp.tool()
+def submit_generation_output_tool(project_id: str, generation_run_id: str, title: str, content: str) -> dict:
+    """Submit host-generated content to an exact HOST_ASSISTED run; creates a DRAFT revision only."""
+    return submit_generation_output(project_id, generation_run_id, title, content)
+
+@mcp.tool()
+def get_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
+    """Read persisted generation state, attempts, checkpoint, errors and output revision references."""
+    return get_generation_run(project_id, generation_run_id)
+
+@mcp.tool()
+def resume_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
+    """Re-read an awaiting HOST_ASSISTED run and its frozen context; does not restart server inference."""
+    return resume_generation_run(project_id, generation_run_id)
+
+@mcp.tool()
+def cancel_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
+    """Cancel a queued, awaiting-host, or running generation run where cancellation is still possible."""
+    return cancel_generation_run(project_id, generation_run_id)
+
 
 @mcp.tool()
 def get_project_documents(project_id: str) -> list:
