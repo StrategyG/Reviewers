@@ -260,7 +260,7 @@ async def test_network_route_blocks_non_allowlisted_domains():
 
 @pytest.mark.asyncio
 async def test_ui_state_detector_distinguishes_login_mfa_captcha_and_access_denied():
-    runtime, fake = make_runtime()
+    runtime, fake = make_runtime(action_limit=10)
     created = await runtime.create_session("p1")
     sid = created["session_id"]
     page = fake.chromium.browsers[0].context.page
