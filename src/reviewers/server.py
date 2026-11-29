@@ -9,7 +9,7 @@ from .release_engine import create_release_candidate, export_release
 from .browser_runtime import BrowserPolicy, BrowserRuntime
 from .generation_engine import (
     GenerationError, start_generation, submit_generation_output, get_generation_run,
-    resume_generation_run, cancel_generation_run, start_generation_batch,
+    resume_generation_run, cancel_generation_run, retry_generation_run, start_generation_batch,
     advance_generation_batch, get_generation_batch, cancel_generation_batch,
 )
 
@@ -130,6 +130,12 @@ def get_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
 def resume_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
     """Re-read an awaiting HOST_ASSISTED run and its frozen context; does not restart server inference."""
     return resume_generation_run(project_id, generation_run_id)
+
+@mcp.tool()
+async def retry_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
+    """Retry a retryable SERVER_MODEL run within its persisted max_attempts budget."""
+    return await retry_generation_run(project_id, generation_run_id)
+
 
 @mcp.tool()
 def cancel_generation_run_tool(project_id: str, generation_run_id: str) -> dict:
