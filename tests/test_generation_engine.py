@@ -14,6 +14,7 @@ from reviewers.generation_engine import (
     get_generation_run,
     register_provider,
     resume_generation_run,
+    retry_generation_run,
     start_generation,
     submit_generation_output,
     start_generation_batch,
@@ -390,3 +391,58 @@ async def test_multi_document_batch_marks_downstream_blocked_when_dependency_gen
     assert final["status"] == "FAILED"
     child = next(item for item in final["items"] if item["document_code"] == "CHILD")
     assert child["state"] == "BLOCKED_DEPENDENCY"
+
+
+
+@pytest.mark.asyncio
+async def test_interrupted_server_model_run_can_be_recovered_and_retried_with_remaining_attempt_budget():
+    project, plan = _approved_project()
+    failed = await start_generation(
+        project["project_id"], plan["plan_id"], "PROJECT_OVERVIEW",
+        mode="SERVER_MODEL", provider_name="recovery-provider",
+        limits={"max_attempts": 2, "timeout_seconds": 10},
+    )
+    assert failed["status"] == "FAILED"
+    # Simulate process death after the first provider attempt had been claimed.
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE generation_runs SET status='RUNNING',attempt_count=1,error_code=NULL,error_message=NULL,retryable=0 WHERE id=?",
+            (failed["id"],),
+        )
+        conn.execute(
+            "UPDATE generation_tasks SET status='RUNNING' WHERE id=?",
+            (failed["generation_task_id"],),
+        )
+
+    class RecoveryProvider:
+        def __init__(self):
+            self.calls = 0
+
+        async def generate(self, request: ProviderRequest) -> ProviderResponse:
+            self.calls += 1
+            assert request.generation_run_id == failed["id"]
+            return ProviderResponse(content=_valid_markdown(), provider_name="recovery-provider")
+
+    provider = RecoveryProvider()
+    register_provider("recovery-provider", provider)
+    recovered = resume_generation_run(project["project_id"], failed["id"])
+    assert recovered["status"] == "FAILED"
+    assert recovered["error_code"] == "GENERATION_INTERRUPTED"
+    assert recovered["retryable"] is True
+
+    retried = await retry_generation_run(project["project_id"], failed["id"])
+    assert retried["status"] == "SUCCEEDED"
+    assert retried["attempt_count"] == 2
+    assert provider.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_server_model_cannot_retry_after_attempt_budget_is_exhausted():
+    project, plan = _approved_project()
+    failed = await start_generation(
+        project["project_id"], plan["plan_id"], "PROJECT_OVERVIEW",
+        mode="SERVER_MODEL", provider_name="missing",
+        limits={"max_attempts": 1},
+    )
+    with pytest.raises(GenerationError, match="not marked retryable"):
+        await retry_generation_run(project["project_id"], failed["id"])
