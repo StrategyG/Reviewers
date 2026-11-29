@@ -49,3 +49,10 @@
 - This is a roadmap/backlog update only. No capability is newly claimed as implemented by this documentation change.
 - Autonomous execution readiness: **NOT VERIFIED**.
 - Production readiness: **NOT VERIFIED / NO-GO**.
+
+
+## Updated baseline and engine grouping
+- Recorded current baseline distinctions: deterministic operations and basic validation exist in part; retry/recovery are NOT VERIFIED; revision/dependency/provenance/audit/approval are PARTIAL; evidence-derived completion is NOT IMPLEMENTED / NOT VERIFIED.
+- Grouped the capability backlog into seven engines: Executable Planning; Worker Execution; Validation & Deterministic; Retry & Recovery; Revision & Consistency; Evidence & Audit; Approval & Completion.
+- Added grouping and baseline assessment to `docs/AGENT_EXECUTION_READINESS_ROADMAP.md`.
+- No code implementation is claimed in this update. Autonomous readiness and production remain NOT VERIFIED / NO-GO.
