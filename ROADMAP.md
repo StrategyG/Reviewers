@@ -1,0 +1,204 @@
+# GDE Roadmap — Toward an Autonomous Document Engine
+
+> Status: `main` @ `6fd70c5` (PR #1 merged). Draft PR #3: worker redelivery +
+> dead-letter queue. This document is the single forward-looking roadmap; it
+> supersedes the "next steps" lists in the `IMPLEMENTATION_REPORT.md`
+> addenda. Changes to this roadmap go through a PR against this file
+> (draft first).
+
+## 0. What "autonomous" means here
+
+GDE already automates the mechanics: plan proposal, generation, validation,
+export. The next level is autonomy of *operation*: the engine runs jobs,
+retries, validates, revises, and recovers on its own — and asks a human
+only where judgment or authority is required. Autonomy grows in the
+engine; authority stays with the human.
+
+### Hard invariants (never negotiable, in every phase)
+
+- Generated content stays `DRAFT` until a human approves it.
+- Approval binds to an exact revision; approval never transfers across
+  revisions.
+- The generator never approves its own output. No self-approval, no
+  auto-approval, no auto-release, no auto-merge.
+- Every autonomous action is written to the audit log with its cause,
+  inputs, and outcome.
+- A human can pause, resume, or cancel any job at any time; cancellation
+  is final and audited.
+- Dead-lettered jobs are never retried automatically; only a human
+  requeues them.
+- Provider spend is bounded: budgets, rate limits, and per-call cost
+  tracking. The engine stops — it never silently overspends.
+- Failures are never silently dropped: every failure ends in a visible
+  state (retry, dead-letter, or a human-facing escalation with the
+  evidence attached).
+
+## 1. Baseline — what is done
+
+| Area | State |
+|---|---|
+| MVP (Fase 0–5) | Done, `main` @ `6fd70c5`: project → brief → sources → approved plan → generated documents → validation → revision → human approval → immutable ZIP export |
+| MCP | Done: stdio + streamable-HTTP transport, 28 tools, per-request JWT auth |
+| Provider | Done (stub-tested): Gemini adapter + provider semantic review. Live verification pending — needs a user-approved API key |
+| Worker (Item A) | Done: Redis LIST queue, Postgres checkpoint store, in-process fallback |
+| Plan validation persistence (Item B) | Done: `PlanValidationRun` / `PlanValidationFinding`, Alembic head `c4d5e6f7a8b9` |
+| Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
+| Review fixes (PR #1) | Done: M1–M3 + m1–m9, CI green |
+| Worker redelivery + dead-letter | Draft PR #3: max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409 |
+
+## 2. R1 — Autonomous execution (worker 2.0)
+
+Goal: the worker runs unattended, safely, under load.
+
+- **R1.1 Concurrent multi-worker.** N workers with configurable
+  concurrency; per-project fairness (no project starves another); job
+  claiming is atomic in Postgres — a job is never double-run.
+- **R1.2 Priority queues.** Per-job priority (plan generation > batch >
+  export) with a starvation guard so low-priority jobs still finish.
+- **R1.3 Job DAG.** Plan nodes execute as a dependency graph
+  (topological order). A node's failure blocks only its dependents and
+  reports exactly what is blocked and why.
+- **R1.4 Sync-path redelivery.** The in-process fallback gets the same
+  retry/dead-letter semantics as the Redis path.
+- **R1.5 Dead-letter API + MCP + UI.** List/requeue via API, MCP tools,
+  and the frontend. Requeue stays manual.
+- **R1.6 Watchdog.** Detects orphaned `RUNNING` jobs (worker died) and
+  reconciles them to retry/dead-letter with an audit event. A long batch
+  is never silently double-run.
+- **R1.7 Shared rate-limit store.** Redis-backed token bucket shared
+  across processes; per-provider budgets; 429 handling with backoff.
+- **R1.8 Bulk job operations.** Pause/resume/cancel across a project's
+  jobs in one audited action.
+
+Acceptance (per item): tests + live smoke against real Redis/Postgres;
+no regression in the full suite; docs updated in the same PR.
+Dependencies: R1.1–R1.2 need PR #3 merged; R1.7 needs Redis (already
+running) and the cost accounting from R3.3 (or a minimal counter first).
+
+## 3. R2 — Autonomous generation loop
+
+Goal: the engine drives a document to "valid" on its own, and escalates
+with evidence when it cannot.
+
+- **R2.1 Self-validation loop.** Generate → validate → findings →
+  auto-revise (bounded revision task) → re-validate. Max 3 iterations.
+  On exhaustion, escalate to a human with the findings, the diffs tried,
+  and the exact blocker.
+- **R2.2 Cross-document consistency.** A new revision is checked against
+  the brief, the sources, and its sibling documents (provider semantic
+  check). Contradictions become findings, not silent overwrites.
+- **R2.3 Template-change impact.** When a template revision lands, the
+  engine autonomously re-validates every document built on it.
+  Regressions are flagged per document with the failing rule.
+- **R2.4 Provider semantic review, first pass.** Provider review runs as
+  an advisory reviewer; its findings are advisory (`NOT_VERIFIED` by
+  default). Human review still gates approval.
+- **R2.5 Batch generation orchestration.** `generate-batch` runs nodes in
+  dependency order, tolerates partial failure (failed nodes become
+  revision tasks, the rest proceed), and reports a per-node outcome
+  table.
+
+Gate: R2.1–R2.4 need live provider verification (a real Gemini call,
+which needs a user-approved API key and cost approval) before any of
+them can be called verified. Until then they are stub-tested only.
+Dependencies: R2.1 needs R1.3 (DAG) for batch runs; R2.3 needs the plan
+validation persistence (done, Item B).
+
+## 4. R3 — Autonomous operations
+
+Goal: the system deploys, monitors, and recovers itself.
+
+- **R3.1 Docker + Compose.** One-command local stack (API, worker,
+  frontend, Postgres, Redis); production image with health checks.
+- **R3.2 Health, metrics, logs.** `/health` per service, Prometheus
+  metrics (jobs, retries, dead-letters, provider latency/cost),
+  structured JSON logs.
+- **R3.3 Cost tracking.** Per-call token + cost accounting, per-project
+  budgets, alerts at 80%/100%, hard stop at budget. Never a silent
+  overspend.
+- **R3.4 Backup & restore.** Scheduled `pg_dump` + storage snapshots; a
+  documented restore procedure; a restore drill (restore to a scratch
+  DB and verify) as part of the release checklist.
+- **R3.5 Deployment targets.** Local Docker, single VPS, cloud — each
+  with env-based config and a deployment checklist.
+
+Dependencies: R3.3 feeds the R1.7 budgets; R3.1 is a prerequisite for
+any hosted deployment.
+
+## 5. R4 — MCP & agent autonomy
+
+Goal: external agents drive GDE autonomously, under the same gates.
+
+- **R4.1 Server-initiated notifications.** Progress, job completion, and
+  dead-letter events pushed over streamable HTTP. Clients subscribe per
+  job/project instead of polling.
+- **R4.2 Job subscriptions.** A client subscribes to a job and receives
+  its state transitions without polling.
+- **R4.3 MCP tools for operations.** List/requeue dead-letter, list plan
+  validations, export status — through the same auth and audit as the
+  API.
+- **R4.4 GDE as control plane.** Documented pattern for an external
+  autonomous executor (for example a production-package orchestrator
+  with its own state machine) to hold its project/brief/plan/approval
+  records in GDE while executing stages itself. The mapping between
+  executor stages and GDE plan nodes is explicit, and the approval gates
+  stay in GDE.
+- **R4.5 Multi-agent patterns.** Reviewer agent and researcher agent as
+  MCP clients; every agent's actions are attributed in the audit log.
+
+Dependencies: R4.1–R4.2 need the HTTP transport (done, Item 2) plus a
+subscription store; R4.4 needs the R2.5 per-node outcomes.
+
+## 6. R5 — Learning & governance
+
+Goal: the engine gets better from its own history, under human control.
+
+- **R5.1 Finding/waiver analytics.** Recurring findings and waivers are
+  aggregated; the engine proposes template or rule improvements
+  (advisory — a human applies them as a new template revision).
+- **R5.2 Approval-latency metrics + escalation.** Time-in-review per
+  document; stale approvals escalate to the project owner.
+- **R5.3 Audit export.** One-click export of a project's full audit
+  trail (JSON/CSV) for compliance.
+- **R5.4 Template lifecycle.** Versioning policy, deprecation flow, and
+  migration guidance when a template is superseded.
+
+Dependencies: R5.1 needs the validation-run persistence (done, Item B)
+and R2.3.
+
+## 7. Sequencing
+
+Order: **R1 → R2 → R3/R4 (in parallel, after R1) → R5.**
+
+Rationale: reliable execution first (R1), then the autonomous loop on
+top of it (R2), then operations and agent access (R3/R4), then learning
+from the history all of it produces (R5). Live Gemini verification is a
+gate for R2, not a phase by itself.
+
+## 8. Verification standard (applies to every item)
+
+- Unit + integration tests (fakeredis where applicable; real
+  Postgres/Redis for smoke).
+- Full suite green in CI on the PR; no item merges with a failing suite.
+- Live smoke against real services for worker/provider items.
+- Docs updated in the same PR (README / IMPLEMENTATION_REPORT addendum
+  or the relevant doc).
+- Every autonomous behavior ships with its audit event and a manual
+  override (pause / cancel / requeue).
+
+## 9. Non-goals
+
+- No automatic approval, release, or merge — ever.
+- No silent failure handling: no dropping, no swallowing, no retry
+  without a record.
+- No provider call without a budget and a user-approved key.
+- No breaking change to the approval/revision invariants to "make
+  autonomy easier".
+- No second source of truth: Postgres stays the checkpoint store; Redis
+  stays the wake-up signal.
+
+## 10. Changing this roadmap
+
+Propose a change as a PR against this file (draft first). A roadmap
+change states the item, its acceptance criteria, its dependencies, and
+which invariant it touches — or that it touches none.

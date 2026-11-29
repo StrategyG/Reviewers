@@ -11,6 +11,9 @@ downstream human or generative workflows.
 > usable end-to-end (§17): project → brief → sources → approved plan →
 > ≥3 generated documents → validation → revision → human approval →
 > immutable ZIP readable outside the application.
+>
+> Future work: [`ROADMAP.md`](ROADMAP.md) — the autonomous-engine roadmap
+> (R1–R5), with hard invariants, sequencing, and non-goals.
 
 **Scope boundary (spec §2):** text documents only. No image/audio/video/
 3D generation, no downstream production execution, no automatic approval.
