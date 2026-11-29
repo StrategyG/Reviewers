@@ -787,6 +787,7 @@ async def advance_generation_batch(project_id: str, batch_id: str) -> dict[str, 
         if item.get("run_id") or item["state"] != "WAITING_DEPENDENCIES":
             continue
         ready = True
+        blocked_by_failure = None
         for dependency in item["dependencies"]:
             with connect() as conn:
                 dep = conn.execute(
@@ -794,8 +795,16 @@ async def advance_generation_batch(project_id: str, batch_id: str) -> dict[str, 
                     "WHERE d.project_id=? AND d.code=?", (project_id, dependency)
                 ).fetchone()
             if not dep or dep["status"] != "APPROVED":
+                dependency_item = by_code.get(dependency)
+                if dependency_item and dependency_item["state"] in {"FAILED", "CANCELLED", "BLOCKED_DEPENDENCY"}:
+                    blocked_by_failure = dependency
+                    break
                 ready = False
-                break
+        if blocked_by_failure:
+            item["state"] = "BLOCKED_DEPENDENCY"
+            item["error_code"] = "DEPENDENCY_GENERATION_FAILED"
+            item["error_message"] = f"required dependency did not reach an approved revision: {blocked_by_failure}"
+            continue
         if not ready:
             continue
 
@@ -831,8 +840,8 @@ async def advance_generation_batch(project_id: str, batch_id: str) -> dict[str, 
     states = [item["state"] for item in items]
     if all(state == "SUCCEEDED" for state in states):
         status = "SUCCEEDED"
-    elif any(state == "FAILED" for state in states) and all(
-        state in {"SUCCEEDED", "FAILED", "CANCELLED"} for state in states
+    elif any(state in {"FAILED", "CANCELLED", "BLOCKED_DEPENDENCY"} for state in states) and all(
+        state in {"SUCCEEDED", "FAILED", "CANCELLED", "BLOCKED_DEPENDENCY"} for state in states
     ):
         status = "PARTIAL" if any(state == "SUCCEEDED" for state in states) else "FAILED"
     elif any(state in {"AWAITING_OUTPUT", "QUEUED", "RUNNING"} for state in states):
