@@ -61,6 +61,7 @@ class ProviderRequest:
     max_output_tokens: int
     max_output_chars: int
     timeout_seconds: int
+    max_cost_usd: float | None = None
     model_name: str | None = None
 
 
@@ -457,6 +458,7 @@ async def _run_provider(run: dict[str, Any]) -> dict[str, Any]:
         instructions=run["request"]["instructions"], context=context,
         output_format=run["output_format"], max_output_tokens=limits["max_output_tokens"],
         max_output_chars=limits["max_output_chars"], timeout_seconds=limits["timeout_seconds"],
+        max_cost_usd=run["request"].get("max_cost_usd"),
         model_name=run["request"].get("model_name"),
     )
     for attempt in range(1, run["max_attempts"] + 1):
@@ -635,3 +637,239 @@ def cancel_generation_run(project_id: str, run_id: str) -> dict[str, Any]:
                      (run["generation_task_id"], project_id))
         core._audit(conn, project_id, "GENERATION_RUN_CANCELLED", {"run_id": run_id})
     return get_generation_run(project_id, run_id)
+
+
+
+def _topological_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_code = {node["code"]: node for node in nodes}
+    ordered: list[dict[str, Any]] = []
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(code: str) -> None:
+        if code in visited:
+            return
+        if code in visiting:
+            raise GenerationError("PLAN_CYCLE", f"dependency cycle detected at {code}")
+        visiting.add(code)
+        for dependency in by_code[code].get("dependencies", []):
+            if dependency not in by_code:
+                raise GenerationError("PLAN_DEPENDENCY_MISSING", f"{code} depends on unknown node {dependency}")
+            visit(dependency)
+        visiting.remove(code)
+        visited.add(code)
+        ordered.append(by_code[code])
+
+    for node in nodes:
+        visit(node["code"])
+    return ordered
+
+
+def _batch_row(project_id: str, batch_id: str) -> dict[str, Any]:
+    with connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM generation_batches WHERE id=? AND project_id=?", (batch_id, project_id)
+        ).fetchone()
+    if not row:
+        raise GenerationError("GENERATION_BATCH_NOT_FOUND", "generation batch not found")
+    result = dict(row)
+    result["items"] = json.loads(result.pop("items_json"))
+    result["request"] = json.loads(result.pop("request_json"))
+    return result
+
+
+def get_generation_batch(project_id: str, batch_id: str) -> dict[str, Any]:
+    batch = _batch_row(project_id, batch_id)
+    for item in batch["items"]:
+        if item.get("run_id"):
+            run = get_generation_run(project_id, item["run_id"])
+            item["run_status"] = run["status"]
+            item["output_revision_id"] = run.get("output_revision_id")
+            item["error_code"] = run.get("error_code")
+    return batch
+
+
+async def start_generation_batch(project_id: str, plan_id: str, *,
+                                 mode: str = "HOST_ASSISTED",
+                                 operations_by_document: dict[str, str] | None = None,
+                                 source_ids: list[str] | None = None,
+                                 instructions_by_document: dict[str, str] | None = None,
+                                 limits: dict[str, Any] | None = None,
+                                 provider_name: str | None = None,
+                                 model_name: str | None = None,
+                                 idempotency_key: str | None = None) -> dict[str, Any]:
+    mode = mode.upper() if isinstance(mode, str) else ""
+    if mode not in GENERATION_MODES:
+        raise GenerationError("INVALID_MODE", f"mode must be one of {sorted(GENERATION_MODES)}")
+    operations_by_document = operations_by_document or {}
+    instructions_by_document = instructions_by_document or {}
+    source_ids = source_ids or []
+    with connect() as conn:
+        plan_row = conn.execute(
+            "SELECT status,version,plan_json FROM plans WHERE id=? AND project_id=?", (plan_id, project_id)
+        ).fetchone()
+    if not plan_row:
+        raise GenerationError("PLAN_NOT_FOUND", "plan not found")
+    if plan_row["status"] != "APPROVED":
+        raise GenerationError("PLAN_NOT_APPROVED", "document plan must be approved before batch generation")
+    plan = json.loads(plan_row["plan_json"])
+    ordered = _topological_nodes(plan.get("nodes", []))
+    if not ordered:
+        raise GenerationError("EMPTY_PLAN", "approved plan contains no document nodes")
+    allowed_codes = {node["code"] for node in ordered}
+    unknown_operations = set(operations_by_document) - allowed_codes
+    unknown_instructions = set(instructions_by_document) - allowed_codes
+    if unknown_operations or unknown_instructions:
+        raise GenerationError("INVALID_INPUT", f"batch contains unknown document codes: {sorted(unknown_operations | unknown_instructions)}")
+    normalized_operations = {code: str(op).upper() for code, op in operations_by_document.items()}
+    batch_request = {
+        "plan_id": plan_id, "plan_version": plan_row["version"], "mode": mode,
+        "operations_by_document": normalized_operations, "source_ids": source_ids,
+        "instructions_by_document": instructions_by_document, "limits": _validate_limits(limits),
+        "provider_name": provider_name, "model_name": model_name, "idempotency_key": idempotency_key,
+    }
+    request_json = _json(batch_request)
+    request_hash = hashlib.sha256(request_json.encode("utf-8")).hexdigest()
+    if idempotency_key:
+        with connect() as conn:
+            rows = conn.execute("SELECT id,request_json FROM generation_batches WHERE project_id=?", (project_id,)).fetchall()
+        for row in rows:
+            existing_request = json.loads(row["request_json"])
+            if existing_request.get("idempotency_key") == idempotency_key:
+                existing_hash = hashlib.sha256(row["request_json"].encode("utf-8")).hexdigest()
+                if existing_hash != request_hash:
+                    raise GenerationError("IDEMPOTENCY_CONFLICT", "batch idempotency key was reused with different input")
+                return await advance_generation_batch(project_id, row["id"])
+
+    batch_id = core._id("gbatch")
+    items = [{
+        "document_code": node["code"],
+        "dependencies": list(node.get("dependencies", [])),
+        "state": "WAITING_DEPENDENCIES",
+        "run_id": None,
+    } for node in ordered]
+    with connect() as conn:
+        conn.execute(
+            "INSERT INTO generation_batches(id,project_id,plan_id,mode,status,items_json,request_json) VALUES(?,?,?,?,?,?,?)",
+            (batch_id, project_id, plan_id, mode, "QUEUED", _json(items), request_json),
+        )
+        core._audit(conn, project_id, "GENERATION_BATCH_CREATED", {
+            "batch_id": batch_id, "plan_id": plan_id, "node_count": len(items), "mode": mode,
+        })
+    return await advance_generation_batch(project_id, batch_id)
+
+
+async def advance_generation_batch(project_id: str, batch_id: str) -> dict[str, Any]:
+    batch = _batch_row(project_id, batch_id)
+    if batch["status"] in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+        return get_generation_batch(project_id, batch_id)
+    request = batch["request"]
+    items = batch["items"]
+    by_code = {item["document_code"]: item for item in items}
+
+    # Refresh existing child-run states before creating any newly-unblocked nodes.
+    for item in items:
+        if item.get("run_id"):
+            child = get_generation_run(project_id, item["run_id"])
+            item["state"] = {
+                "AWAITING_HOST_OUTPUT": "AWAITING_OUTPUT",
+                "SUCCEEDED": "SUCCEEDED",
+                "FAILED": "FAILED",
+                "CANCELLED": "CANCELLED",
+                "QUEUED": "QUEUED",
+                "RUNNING": "RUNNING",
+                "RETRY_WAIT": "RUNNING",
+            }.get(child["status"], "NOT_VERIFIED")
+            item["error_code"] = child.get("error_code")
+            item["output_revision_id"] = child.get("output_revision_id")
+
+    for item in items:
+        if item.get("run_id") or item["state"] != "WAITING_DEPENDENCIES":
+            continue
+        ready = True
+        for dependency in item["dependencies"]:
+            with connect() as conn:
+                dep = conn.execute(
+                    "SELECT r.status FROM documents d LEFT JOIN revisions r ON r.id=d.current_revision_id "
+                    "WHERE d.project_id=? AND d.code=?", (project_id, dependency)
+                ).fetchone()
+            if not dep or dep["status"] != "APPROVED":
+                ready = False
+                break
+        if not ready:
+            continue
+
+        code = item["document_code"]
+        operation = request["operations_by_document"].get(code, "GENERATE")
+        try:
+            child = await start_generation(
+                project_id, batch["plan_id"], code,
+                mode=batch["mode"], operation=operation,
+                source_ids=request["source_ids"],
+                instructions=request["instructions_by_document"].get(code),
+                limits=request["limits"],
+                provider_name=request.get("provider_name"),
+                model_name=request.get("model_name"),
+                idempotency_key=f"{batch_id}:{code}",
+            )
+            item["run_id"] = child["id"]
+            item["state"] = {
+                "AWAITING_HOST_OUTPUT": "AWAITING_OUTPUT",
+                "SUCCEEDED": "SUCCEEDED",
+                "FAILED": "FAILED",
+                "CANCELLED": "CANCELLED",
+                "QUEUED": "QUEUED",
+                "RUNNING": "RUNNING",
+            }.get(child["status"], "NOT_VERIFIED")
+            item["error_code"] = child.get("error_code")
+            item["output_revision_id"] = child.get("output_revision_id")
+        except GenerationError as exc:
+            item["state"] = "FAILED"
+            item["error_code"] = exc.code
+            item["error_message"] = str(exc)
+
+    states = [item["state"] for item in items]
+    if all(state == "SUCCEEDED" for state in states):
+        status = "SUCCEEDED"
+    elif any(state == "FAILED" for state in states) and all(
+        state in {"SUCCEEDED", "FAILED", "CANCELLED"} for state in states
+    ):
+        status = "PARTIAL" if any(state == "SUCCEEDED" for state in states) else "FAILED"
+    elif any(state in {"AWAITING_OUTPUT", "QUEUED", "RUNNING"} for state in states):
+        status = "AWAITING_OUTPUT" if any(state == "AWAITING_OUTPUT" for state in states) else "RUNNING"
+    elif any(state == "WAITING_DEPENDENCIES" for state in states):
+        status = "WAITING_DEPENDENCIES"
+    elif all(state == "CANCELLED" for state in states):
+        status = "CANCELLED"
+    else:
+        status = "NOT_VERIFIED"
+
+    with connect() as conn:
+        conn.execute(
+            "UPDATE generation_batches SET status=?,items_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?",
+            (status, _json(items), batch_id, project_id),
+        )
+        core._audit(conn, project_id, "GENERATION_BATCH_ADVANCED", {
+            "batch_id": batch_id, "status": status,
+            "items": [{"document_code": item["document_code"], "state": item["state"], "run_id": item.get("run_id")} for item in items],
+        })
+    return get_generation_batch(project_id, batch_id)
+
+
+async def cancel_generation_batch(project_id: str, batch_id: str) -> dict[str, Any]:
+    batch = _batch_row(project_id, batch_id)
+    if batch["status"] in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+        return get_generation_batch(project_id, batch_id)
+    for item in batch["items"]:
+        if item.get("run_id"):
+            child = get_generation_run(project_id, item["run_id"])
+            if child["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"}:
+                cancel_generation_run(project_id, item["run_id"])
+            item["state"] = "CANCELLED"
+    with connect() as conn:
+        conn.execute(
+            "UPDATE generation_batches SET status='CANCELLED',items_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?",
+            (_json(batch["items"]), batch_id, project_id),
+        )
+        core._audit(conn, project_id, "GENERATION_BATCH_CANCELLED", {"batch_id": batch_id})
+    return get_generation_batch(project_id, batch_id)
