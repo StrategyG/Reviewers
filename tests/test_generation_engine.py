@@ -358,6 +358,7 @@ async def test_multi_document_batch_waits_for_exact_upstream_approval_before_dow
         project["project_id"], item_b["run_id"], "Details", "# Details\n\nDetails derived from approved overview.\n"
     )
     assert b_done["status"] == "SUCCEEDED"
+    await advance_generation_batch(project["project_id"], batch["id"])
 
     final = get_generation_batch(project["project_id"], batch["id"])
     assert final["status"] == "SUCCEEDED"
