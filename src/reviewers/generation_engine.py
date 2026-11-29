@@ -84,7 +84,8 @@ class GenerationProvider(Protocol):
         ...
 
 
-_PROVIDER_REGISTRY: dict[str, GenerationProvider] = {}\n_ACTIVE_SERVER_RUNS: set[str] = set()
+_PROVIDER_REGISTRY: dict[str, GenerationProvider] = {}
+_ACTIVE_SERVER_RUNS: set[str] = set()
 
 
 def register_provider(name: str, provider: GenerationProvider) -> None:
