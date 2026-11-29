@@ -154,6 +154,17 @@ Depends on the general executable planning, real worker, retry/recovery, evidenc
 
 The two checked items are initial implementation slices only; they do not complete UACE-03 or B17 acceptance criteria. Details: [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
 
+
+### UUAB authenticated MCP endpoint progress — 2026-11-29
+- [x] Add a separate `reviewers-browser-mcp` entry point for the browser-only MCP surface.
+- [x] Add OAuth resource-server JWT verification using a configured RS256 JWKS endpoint, issuer, audience, expiry, stable `sub` and required browser scope.
+- [x] Validate the MCP access-token resource against the configured public resource URL.
+- [ ] Configure and integrate a real external authorization server and register an MCP client.
+- [ ] Prove OAuth discovery/authorization/token refresh and authenticated Streamable HTTP E2E against the selected provider.
+- [ ] Deploy behind TLS and egress filtering; test container isolation, revocation and JWKS rotation.
+
+The checked items are code and mocked-test deliverables only. Reviewers does not issue OAuth tokens or provide a login page. The remote service is not deployed or production-qualified. See [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+
 ### B17 execution rules and release criteria
 - [ ] Treat UACE/UUAB as an adopted V12 workstream, not an optional design draft.
 - [ ] Reuse the authoritative Reviewers task DAG, worker, identity/RBAC, evidence, approval and completion services.
