@@ -33,3 +33,62 @@
 - Provider calls, external actions, expanded budgets and releases require explicit authorization.
 - Preserve immutable approved revisions and canonical facts.
 - If a tool/test is unavailable, report BLOCKED or NOT VERIFIED instead of guessing.
+
+
+## Autonomous execution readiness — required capability backlog
+
+Detailed definitions and acceptance evidence: [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md).
+
+### A1 — Executable planning
+- [ ] Typed task contract: task ID, input/output schemas, dependency IDs, executor capability, constraints, retry class, acceptance checks and approval policy.
+- [ ] Reject duplicate IDs, missing dependencies, cycles and invalid task contracts.
+- [ ] Persist immutable plan version and provide deterministic dry-run/topological order.
+
+### A2 — Deterministic operation boundary
+- [ ] Register non-AI operations as deterministic application services.
+- [ ] Prevent LLM output from directly setting authoritative state or bypassing gates.
+- [ ] Add golden/repeatability tests for transforms, validators, hashes, state transitions and package generation.
+
+### A3 — Real worker execution
+- [ ] Worker claim/lease/heartbeat/result persistence.
+- [ ] Execute a real persisted task in a separate worker process.
+- [ ] Distinguish accepted/queued from running and completed.
+
+### A4 — Validation gates
+- [ ] Register validators by artifact type.
+- [ ] Validate exact output hash/revision before downstream consumption.
+- [ ] Block dependent tasks and release when mandatory validation is not PASS.
+
+### A5 — Bounded retry and A6 — checkpoint recovery
+- [ ] Classify transient, permanent, permission, policy and invalid-input failures.
+- [ ] Enforce attempt caps, backoff/jitter and idempotency keys.
+- [ ] Persist checkpoints and recover interrupted jobs after worker/process restart.
+- [ ] Test duplicate delivery and crash recovery without duplicate side effects.
+
+### A7 — Revision repair and A8 — consistency propagation
+- [ ] Convert findings into scoped repair tasks and immutable child revisions.
+- [ ] Revalidate every repaired artifact.
+- [ ] Maintain transitive impact graph and mark downstream artifacts STALE after upstream changes.
+- [ ] Block release until all affected mandatory descendants are current and validated.
+
+### A9 — Evidence and audit
+- [ ] Persist source/plan/task/revision/output hashes, executor version, parameters, validator evidence, approvals and timestamps.
+- [ ] Emit attributable audit events for all consequential transitions.
+- [ ] Test traceability from source to final package and tamper-resistant audit behavior.
+
+### A10 — Approval enforcement
+- [ ] Bind approvals to authenticated actor, role, exact action and exact object revision.
+- [ ] Deny unauthorized and prohibited self-approval at service layer.
+- [ ] Require approval for canon changes, expanded scope/budget, consequential external actions and final release.
+
+### A11 — Evidence-derived completion
+- [ ] Compute completion from mandatory task states, artifact hashes, current dependencies, validator PASS results, approvals and release verification.
+- [ ] Return PARTIAL/BLOCKED/FAILED/NOT VERIFIED with outstanding evidence rather than claiming success.
+
+### A12 — Autonomous qualification
+- [ ] Run a multi-document end-to-end fixture through a separate worker.
+- [ ] Inject retryable failure, worker crash, validation defect and upstream change.
+- [ ] Verify repair, dependency invalidation, approval denial and evidence-derived completion.
+- [ ] Publish candidate-commit CI and production GO/NO-GO record.
+
+No item is marked complete solely because its schema or documentation exists.
