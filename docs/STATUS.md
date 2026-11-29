@@ -91,9 +91,3 @@
 - Existing project IDs provide only local namespace scoping; they are not authenticated caller identities. Current tools are appropriate only for the trusted single-user stdio deployment. Remote/public exposure is BLOCKED pending authentication, RBAC, tenant isolation and network egress controls.
 - Unit tests use a fake browser backend. Actual Chromium launch, Docker isolation, cloud deployment, egress firewall, remote MCP transport and real-site compatibility are **NOT VERIFIED**.
 - UACE overall remains PARTIAL / NOT PRODUCTION READY.
-
-- UACE/UUAB is formally adopted as **Phase 13** in `docs/ROADMAP.md`, **Workstream W16** in `docs/V12_ROADMAP.md`, and **Execution Batch B17** in `docs/V12_EXECUTION_PLAN.md`.
-- `docs/UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md` is the authoritative architecture and acceptance reference for this committed roadmap workstream, not a draft proposal.
-- Scope includes native API/A2A/MCP connection adapters and a separate Reviewers-owned cloud-browser/UI automation path, including isolated sessions, worker execution, site adapters, human handoff, artifact verification, evidence, recovery, security and site-specific qualification.
-- Implementation status: **PLANNED / NOT IMPLEMENTED / NOT SITE-QUALIFIED**. Roadmap adoption does not mean runtime capability exists.
-- The browser runtime is owned by Reviewers and does not expose ChatGPT's internal Cloud Browser. Any Google Flow adapter requires separate feasibility, authorization, site-policy and end-to-end qualification.
