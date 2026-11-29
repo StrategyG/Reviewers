@@ -1,0 +1,28 @@
+# Dedicated UUAB browser MCP image. Run behind a TLS reverse proxy.
+FROM python:3.11-slim-bookworm
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright \
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache \
+    TMPDIR=/tmp
+
+WORKDIR /app
+
+COPY pyproject.toml README.md ./
+COPY src ./src
+
+RUN python -m pip install --no-cache-dir ".[browser]" \
+    && python -m playwright install --with-deps chromium \
+    && groupadd --gid 10001 reviewers \
+    && useradd --uid 10001 --gid reviewers --home-dir /tmp/reviewers --no-create-home --shell /usr/sbin/nologin reviewers \
+    && mkdir -p /ms-playwright /tmp/.cache \
+    && chown -R 10001:10001 /app /ms-playwright /tmp/.cache \
+    && rm -rf /var/lib/apt/lists/*
+
+USER 10001:10001
+
+EXPOSE 8001
+ENTRYPOINT ["reviewers-browser-mcp"]
