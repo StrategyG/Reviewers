@@ -127,6 +127,9 @@ class Settings(BaseSettings):
     mcp_allowed_hosts: list[str] = [
         "localhost", "localhost:*", "127.0.0.1", "127.0.0.1:*", "testserver",
     ]
+    # --- MCP shared session store (P1 roadmap) ---
+    redis_mcp_session_prefix: str = "gde:mcp:session:"
+    mcp_session_ttl_seconds: int = 3600
 
     @property
     def jwt_key(self) -> str:
