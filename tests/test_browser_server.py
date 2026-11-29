@@ -1,6 +1,8 @@
 import pytest
 
-from reviewers.browser_server import JWKSAccessTokenVerifier, OAuthResourceConfig
+from mcp.server.auth.provider import TokenVerifier
+
+from reviewers.browser_server import JWKSAccessTokenVerifier, OAuthResourceConfig, build_mcp_server
 
 
 class FakeSigningKey:
@@ -103,3 +105,23 @@ def test_oauth_resource_configuration_requires_https_and_all_fields(monkeypatch)
     monkeypatch.setenv("REVIEWERS_OAUTH_RESOURCE_URL", "https://browser.example/mcp")
     with pytest.raises(RuntimeError, match="must use HTTPS"):
         OAuthResourceConfig.from_env()
+
+
+
+class DummyVerifier(TokenVerifier):
+    async def verify_token(self, token: str):
+        return None
+
+
+def test_authenticated_streamable_http_server_requires_token_verifier_and_resource():
+    server = build_mcp_server(
+        transport="streamable-http",
+        oauth_config=config(),
+        token_verifier=DummyVerifier(),
+    )
+    assert server is not None
+
+
+def test_invalid_browser_transport_is_rejected():
+    with pytest.raises(RuntimeError, match="transport must be"):
+        build_mcp_server(transport="websocket", oauth_config=config(), token_verifier=DummyVerifier())
