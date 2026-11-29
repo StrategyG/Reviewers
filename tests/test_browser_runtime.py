@@ -287,6 +287,7 @@ async def test_ui_state_detector_distinguishes_login_mfa_captcha_and_access_deni
     page.element_counts.clear()
 
     page.current_response.status = 403
+    await runtime.navigate(sid, "p1", "https://example.com/blocked")
     denied = await runtime.detect_state(sid, "p1")
     assert denied["state"] == "BLOCKED_ACCESS_DENIED"
 
