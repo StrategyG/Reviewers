@@ -16,15 +16,15 @@ MCP_ACCEPT = "application/json, text/event-stream"
 
 def _rpc_payload(resp) -> dict:
     text = resp.text.strip()
-    if text.startswith("data:"):
-        payloads = [
-            json.loads(line[len("data:"):].strip())
-            for line in text.splitlines()
-            if line.startswith("data:")
-        ]
-        assert payloads, f"no SSE payload in response: {resp.text!r}"
-        return payloads[0]
+    data_lines = [
+        line[len("data:"):].strip()
+        for line in text.splitlines()
+        if line.startswith("data:")
+    ]
+    if data_lines:
+        return json.loads(data_lines[-1])
     return resp.json()
+        
 
 
 class _FakeScalars:
