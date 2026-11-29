@@ -115,7 +115,7 @@ docker compose -f compose.browser.yml logs -f reviewers-browser-mcp
 
 The Compose port binding is deliberately `127.0.0.1:8001`; terminate TLS and publish the MCP URL through a reverse proxy on the same host. Do not change the binding to `0.0.0.0` unless equivalent private ingress controls and TLS are supplied by the cloud platform. The container configuration does **not** create a network egress firewall; enforce an outbound hostname/IP policy separately, including cloud metadata, private/link-local address blocks and DNS-rebinding protection. Run one service replica for this in-memory session implementation; multiple replicas require session affinity or a distributed session/worker design that does not yet exist.
 
-Container image build, Chromium launch under this exact hardened profile, reverse-proxy setup, resource sizing and target-site behavior are **NOT VERIFIED** until the image is built and exercised in the deployment environment.
+**CI-verified container smoke test:** GitHub Actions run [46244784881](https://github.com/StrategyG/Reviewers/actions/runs/46244784881) built the browser image and successfully launched Chromium plus an isolated context inside the non-root container with a read-only root filesystem, `/tmp` tmpfs, bounded shared memory, dropped Linux capabilities and `no-new-privileges`. This verifies image construction and Chromium startup for that commit; it does not prove a cloud deployment. Live OAuth provider integration, TLS reverse-proxy setup, network egress firewall, production resource sizing, multi-replica behavior and target-site workflow remain **NOT VERIFIED**.
 
 ## Remote verification boundary
 
