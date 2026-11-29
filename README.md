@@ -6,6 +6,8 @@ A domain-neutral MCP server specification for dynamic, structured, traceable doc
 - Brief intake and requirements traceability
 - Dynamic document architecture and dependency planning
 - Generation modes: SERVER_MODEL, HOST_ASSISTED, DETERMINISTIC_ONLY
+- Persisted generation runs and dependency-aware multi-document batches
+- Deterministic templates/JSON/CSV plus provider-neutral server-model adapter contract
 - Context bundles, provenance, revisions and validation
 - Approval gates and immutable releases
 - Markdown, JSON, CSV, TXT and ZIP export contracts
@@ -22,4 +24,5 @@ An initial opt-in, read-only Playwright runtime is available. Local stdio tools 
 - [Core invariants](docs/INVARIANTS.md)
 - [MCP interface](docs/MCP_INTERFACE.md)
 - [Master implementation prompt](docs/MASTER_BUILD_PROMPT.md)
+- [Generation Engine Implementation](docs/GENERATION_ENGINE_IMPLEMENTATION.md)
 - [Status](docs/STATUS.md)
