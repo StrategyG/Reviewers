@@ -26,6 +26,7 @@
 - **B14:** operations, observability, SLO, backup/restore and load/recovery.
 - **B15:** benchmark corpus and reproducible evaluation.
 - **B16:** deployment, migration, rollback and independent GO/NO-GO.
+- **B17:** formal UACE/UUAB delivery — native API/A2A/MCP adapters, Reviewers-owned cloud-browser runtime, isolated sessions, site-specific UI automation, task lifecycle, artifact verification, security and target-site qualification.
 
 ## Guardrails
 - Each batch uses a dedicated branch or PR, test evidence, changelog/status update and rollback notes.
@@ -125,7 +126,7 @@ No item is marked complete solely because its schema or documentation exists.
 
 Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md) for full contracts and acceptance criteria. No implementation completion is implied.
 
-## UACE / UUAB implementation batches
+## B17 — Formal V12 workstream: UACE / UUAB implementation
 
 - [ ] UACE-00: feasibility, client/account support assumptions, site policy review, threat model and browser isolation design.
 - [ ] UACE-01: connection registry, profile schema, ownership, capability metadata and revocation.
@@ -141,3 +142,16 @@ Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMA
 - [ ] UACE-11: compatible MCP client and adapter interoperability qualification.
 
 Depends on the general executable planning, real worker, retry/recovery, evidence/audit, authorization and completion engines. Detailed contracts: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md).
+
+
+### B17 execution rules and release criteria
+- [ ] Treat UACE/UUAB as an adopted V12 workstream, not an optional design draft.
+- [ ] Reuse the authoritative Reviewers task DAG, worker, identity/RBAC, evidence, approval and completion services.
+- [ ] Implement native protocol adapters separately from UI automation adapters; never label browser interaction as native A2A.
+- [ ] Host and operate browser sessions in Reviewers infrastructure; do not depend on or claim access to ChatGPT's internal Cloud Browser.
+- [ ] Enable one website/workflow only after feasibility, authorization, site-policy review and a documented adapter qualification.
+- [ ] Require explicit user handoff for login, CAPTCHA, MFA, unknown UI state and consequential actions; never bypass access controls.
+- [ ] Complete B17 only after an MCP client → Reviewers → real adapter/browser worker → verified artifact → persisted evidence → client result E2E test, plus isolation, security, recovery and operations tests.
+- [ ] If a website cannot be safely or permissibly automated, mark that adapter BLOCKED and retain a supported manual handoff; do not silently substitute another execution method.
+
+B17 is a formally adopted roadmap scope. Its implementation state remains **NOT IMPLEMENTED / NOT SITE-QUALIFIED** until all B17 release criteria pass.
