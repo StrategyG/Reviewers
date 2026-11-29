@@ -178,6 +178,12 @@ async def uuab_browser_snapshot(session_id: str) -> dict:
 
 
 @mcp.tool()
+async def uuab_browser_detect_state(session_id: str) -> dict:
+    """Detect READY, NEEDS_USER_AUTH, NEEDS_USER_MFA, BLOCKED_CAPTCHA, access denied or unknown UI state."""
+    return await browser_runtime.detect_state(session_id, _principal_id())
+
+
+@mcp.tool()
 async def uuab_browser_screenshot(session_id: str) -> dict:
     """Capture a bounded PNG screenshot with SHA-256 evidence."""
     return await browser_runtime.screenshot(session_id, _principal_id())
