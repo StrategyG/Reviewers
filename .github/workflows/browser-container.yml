@@ -1,0 +1,13 @@
+name: Browser Container Build
+on:
+  push:
+    branches: [spec-v2-universal-document-mcp]
+  pull_request:
+    branches: [main]
+jobs:
+  build-browser-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build isolated browser MCP image
+        run: docker build --pull --file Dockerfile.browser --tag reviewers-browser-mcp:ci .
