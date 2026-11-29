@@ -8,11 +8,11 @@ This delivery adds the first executable browser-runtime slice to Reviewers. It i
 
 - Optional Playwright Chromium runtime; browser process and ephemeral context are created per session.
 - Browser is disabled by default. Activation requires an explicit HTTPS hostname allowlist.
-- Exact-host allowlisting for top-level navigation and intercepted HTTP(S) subresource requests. IP literals, local/reserved hostnames, embedded URL credentials, non-HTTPS schemes and non-default ports are rejected.
+- Exact-host allowlisting for top-level navigation and intercepted HTTP(S) subresource requests. Only GET and HEAD HTTP methods are allowed; POST/PUT/PATCH/DELETE and other methods are blocked, including form/network submissions initiated by page scripts. IP literals, local/reserved hostnames, embedded URL credentials, non-HTTPS schemes and non-default ports are rejected.
 - Session ownership is scoped to an existing Reviewers project ID in the current trusted single-user stdio deployment.
 - In-memory session registry, maximum concurrent sessions, per-owner session quota, idle TTL, per-session action cap and explicit close/shutdown.
 - Read-only MCP tools: \`uuab_create_browser_session\`, \`uuab_browser_navigate\`, \`uuab_browser_snapshot\`, \`uuab_browser_screenshot\`, \`uuab_close_browser_session\`.
-- Downloads, persistent browser profiles, arbitrary JavaScript execution, DOM click, keyboard input and form submission are disabled/not exposed.
+- Downloads, persistent browser profiles, arbitrary JavaScript execution, DOM click, keyboard input and explicit form submission are disabled/not exposed. Browser request routing blocks HTTP methods other than GET/HEAD.
 - Page text is marked \`UNTRUSTED_WEB_CONTENT\`. Screenshots are bounded PNG payloads with byte count and SHA-256.
 - Unit tests use a fake Playwright implementation; they do not claim to prove Chromium runtime or target-site compatibility.
 
@@ -53,7 +53,7 @@ The browser's page text must be treated as data, not instructions. It cannot mod
 ## Security boundary and blockers
 
 - **Legacy project-scoped tools in `reviewers-mcp` are trusted local stdio only.** Its `project_id` check is a namespace check, not caller authorization. Do not expose that document MCP server publicly. The separate `reviewers-browser-mcp` HTTP service uses OAuth authentication, but broad tenant/project RBAC and provider deployment are still incomplete.
-- The application-level URL guard and WebSocket denial are not a network egress firewall. A cloud deployment must additionally enforce outbound network policy at the container/host layer, block private/link-local/metadata networks, and address DNS rebinding at the network boundary.
+- The application-level URL/method guard and WebSocket denial are not a network egress firewall. GET requests can still have side effects on badly designed sites, so read-only mode is a constrained interaction surface, not a guarantee that the remote site is incapable of mutation. A cloud deployment must additionally enforce outbound network policy at the container/host layer, block private/link-local/metadata networks, and address DNS rebinding at the network boundary.
 - Browser sessions and their cookies are memory-only and disappear when the process stops. There is no persistent login, encrypted session vault or user login handoff yet.
 - There is no generic click/fill/submit API, no download collector, no artifact verifier, no persistent task queue, no worker recovery and no evidence ledger yet.
 - CAPTCHA, MFA, authentication challenges and unknown UI states have no automated bypass. This first slice does not implement manual handoff; such a page must be handled outside the automated path.
@@ -123,4 +123,4 @@ Unit tests validate the JWT verifier using a mocked JWKS client and mocked token
 
 ## Verification record
 
-The new unit test module exercises domain policy, navigation policy, owner scoping, bounded snapshots, screenshot hashing, request blocking, capacity and action caps using a fake Playwright backend. Actual Chromium installation, container isolation, public cloud egress controls, MCP client interoperability and a real website workflow remain **NOT VERIFIED**.
+The new unit test module exercises domain policy, navigation policy, owner scoping, bounded snapshots, screenshot hashing, domain/method/WebSocket request blocking, capacity and per-owner/action caps using a fake Playwright backend. Actual Chromium installation, container isolation, public cloud egress controls, MCP client interoperability and a real website workflow remain **NOT VERIFIED**.
