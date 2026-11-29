@@ -14,7 +14,8 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN python -m pip install --no-cache-dir ".[browser]" \
+RUN apt-get update && apt-get install -y --no-install-recommends passwd \
+    && python -m pip install --no-cache-dir ".[browser]" \
     && python -m playwright install --with-deps chromium \
     && groupadd --gid 10001 reviewers \
     && useradd --uid 10001 --gid reviewers --home-dir /tmp/reviewers --no-create-home --shell /usr/sbin/nologin reviewers \
