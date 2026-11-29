@@ -7,20 +7,31 @@ entrypoint (``app/mcp_server.py``) is untouched.
 
 Design decisions (see also the implementation report):
 
-1. STATELESS session manager (``stateless=True``). Every POST is a
-   self-contained JSON-RPC exchange: no ``mcp-session-id``, no
-   server-side session state, no resumability/event store. That is
-   what makes per-request auth airtight — a session created under
-   user A's token can never be reused under user B's token, because
-   there is no session at all. Tradeoff, stated plainly: a client
-   cannot hold a long-lived SSE stream for server-initiated messages
-   (this server sends none), and DELETE has nothing to terminate
-   (the SDK answers 405). For a tool-call API this is the right
-   trade: the MCP spec explicitly blesses stateless servers.
-   POSTs are answered as plain JSON (``json_response=True``), not
-   SSE — the spec allows both, and SSE is avoided on purpose (see
-   ``build_session_manager``): ``sse_starlette``'s loop-bound
-   global event breaks responses across event loops.
+1. STATEFUL session manager (P1, ``stateless=False``) with a
+   Redis-backed event store (``RedisEventStore``,
+   ``app/mcp/event_store.py``) and SSE responses
+   (``json_response=False``). A client initializes once, keeps the
+   ``mcp-session-id``, and holds a GET SSE stream for
+   server-initiated notifications (P2). The event store makes
+   sessions resumable: a client that disconnects reconnects with
+   ``Last-Event-ID`` and the transport replays missed events from
+   Redis. The session *object* itself still lives in the memory of
+   the process that accepted it — the stock SDK (``mcp==1.21.0``)
+   has no pluggable session store, and the MCP spec treats session
+   loss on server restart as expected client behaviour
+   (re-initialize). What survives a process death is what matters
+   for clients: subscriptions and events are keyed by user in
+   Redis (see ``app/mcp/subscriptions.py``), so after
+   re-initializing — on any process — the client keeps receiving
+   its events without re-subscribing. That is the adjusted P1
+   acceptance, agreed with the user.
+   SSE is required for push, so the ``sse_starlette`` loop
+   affinity noted in the old stateless design now applies: its
+   module-global ``asyncio.Event`` binds to the first loop that
+   waits on it. In production (uvicorn, one loop per process)
+   that is harmless; in tests, ``tests/test_mcp_http.py`` resets
+   ``AppStatus.should_exit_event`` before each SSE test (test-only
+   workaround, documented there).
 2. AUTH IS PER-REQUEST, in a pure ASGI middleware (NOT
    ``BaseHTTPMiddleware`` — that middleware buffers the response
    body and breaks SSE streaming). The middleware validates the
@@ -35,6 +46,15 @@ Design decisions (see also the implementation report):
    The server task is spawned AFTER the var is set, and asyncio
    copies the context at spawn time, so the actor propagates into
    the tool task; the parent's ``reset()`` cannot touch the copy.
+   Stateful sessions add a second check (P1): the middleware
+   records ``mcp-session-id -> owner user id`` when a session is
+   created (response header, process-local dict + Redis with TTL)
+   and verifies every later request's token user against that
+   owner — a stolen session id under another user's token is 401.
+   An unknown session id is 401 ("re-initialize"). When Redis is
+   down, only bindings created in this process can be verified;
+   a session from another process is 401 until Redis returns.
+   DELETE terminates the session and drops its binding.
 3. DNS-REBINDING PROTECTION STAYS ON. The SDK's
    ``TransportSecuritySettings`` is passed explicitly with
    ``enable_dns_rebinding_protection=True`` and the Host allowlist
@@ -51,6 +71,8 @@ Design decisions (see also the implementation report):
    there lazily start a manager on first use (``_ensure_manager``)
    that lives until that loop closes. The registry is keyed by loop
    object so a manager can never be used from the wrong loop.
+   The Redis fan-out loop (P2, ``app.mcp.fanout``) is started once
+   per loop alongside the manager, in both paths.
 """
 
 from __future__ import annotations
@@ -72,10 +94,19 @@ from app.core.security import decode_access_token
 from app.domain.errors import UnauthorizedError
 from app.infra.db.session import SessionLocal
 from app.mcp.auth import mcp_user_context
+from app.mcp.event_store import RedisEventStore
 from app.mcp.server import mcp as fastmcp_app
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
+
+# Session-owner bindings live 1 hour in Redis, refreshed on every
+# verified request; the process-local dict is the fast path for
+# sessions this process created (and the fallback when Redis is down).
+OWNER_TTL_SECONDS = 3600
+_OWNER_KEY = "mcp:session_owner:{session_id}"
+_local_owners: dict[str, str] = {}
+_owner_redis_client = None
 
 
 # ---------------------------------------------------------------------------
@@ -83,27 +114,20 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 def build_session_manager() -> StreamableHTTPSessionManager:
-    """Build a STATELESS session manager over the shared FastMCP server.
+    """Build a STATEFUL session manager over the shared FastMCP server.
 
-    ``json_response=True``: POSTs are answered with a single JSON
-    object, not an SSE stream. The MCP spec explicitly allows both;
-    JSON is chosen deliberately here because ``sse_starlette`` keeps
-    a module-global ``asyncio.Event`` (``AppStatus.should_exit_event``)
-    that binds to the first event loop that waits on it — under
-    Starlette's TestClient (a fresh portal loop per client) and any
-    other multi-loop embedding, later SSE responses die with
-    "Event is bound to a different event loop" and the tool-call
-    response comes back empty (observed flaky failures). JSON has
-    no such loop affinity, and this server sends no server-initiated
-    messages anyway (stateless). The SDK's DNS-rebinding protection
-    is enabled with the configured Host allowlist (see module
-    docstring, point 3).
+    ``stateless=False`` + ``json_response=False``: clients hold an
+    SSE stream and receive server-initiated notifications (P2).
+    ``event_store=RedisEventStore()``: resumability across client
+    reconnects (P1). The SDK's DNS-rebinding protection stays on
+    with the configured Host allowlist (see module docstring,
+    point 3).
     """
     return StreamableHTTPSessionManager(
         app=fastmcp_app._mcp_server,
-        event_store=None,
-        json_response=True,
-        stateless=True,
+        event_store=RedisEventStore(),
+        json_response=False,
+        stateless=False,
         security_settings=TransportSecuritySettings(
             enable_dns_rebinding_protection=True,
             allowed_hosts=list(settings.mcp_allowed_hosts),
@@ -113,7 +137,7 @@ def build_session_manager() -> StreamableHTTPSessionManager:
 
 
 # ---------------------------------------------------------------------------
-# Per-loop manager registry
+# Per-loop manager registry + fan-out task
 # ---------------------------------------------------------------------------
 
 class _ManagerRegistry:
@@ -150,6 +174,26 @@ class _ManagerRegistry:
 
 
 _registry = _ManagerRegistry()
+_fanout_tasks: dict[asyncio.AbstractEventLoop, asyncio.Task] = {}
+
+
+def _start_fanout_once() -> None:
+    """Start the Redis fan-out loop for this loop, once (P2)."""
+    loop = asyncio.get_running_loop()
+    task = _fanout_tasks.get(loop)
+    if task is not None and not task.done():
+        return
+    from app.mcp.fanout import fanout_loop
+
+    _fanout_tasks[loop] = loop.create_task(fanout_loop())
+
+
+def _stop_fanout() -> None:
+    """Cancel the fan-out task for this loop (lifespan shutdown)."""
+    loop = asyncio.get_running_loop()
+    task = _fanout_tasks.pop(loop, None)
+    if task is not None and not task.done():
+        task.cancel()
 
 
 async def _run_manager_forever(
@@ -164,6 +208,7 @@ async def _run_manager_forever(
     try:
         async with manager.run():
             started.set()
+            _start_fanout_once()
             await anyio.sleep_forever()
     except asyncio.CancelledError:
         raise
@@ -219,9 +264,89 @@ async def mcp_http_lifespan() -> AsyncIterator[None]:
     _registry.set(loop, manager)
     try:
         async with manager.run():
+            _start_fanout_once()
             yield
     finally:
+        _stop_fanout()
+        store = getattr(manager, "event_store", None)
+        if store is not None:
+            await store.close()
         _registry.pop(loop)
+
+
+# ---------------------------------------------------------------------------
+# Session-owner binding (P1)
+# ---------------------------------------------------------------------------
+
+def _owner_redis():
+    """Module-level sync Redis client for owner bindings (lazy).
+
+    Best-effort: None when Redis is unset/unreachable; a failed
+    command resets the cached client so the next request retries.
+    The client is only used for GET/SETEX/DEL of small keys.
+    """
+    global _owner_redis_client
+    if _owner_redis_client is not None:
+        return _owner_redis_client
+    if not settings.redis_url:
+        return None
+    try:
+        import redis as redis_lib
+
+        client = redis_lib.Redis.from_url(
+            settings.redis_url, decode_responses=True,
+            socket_connect_timeout=2, socket_timeout=5)
+        client.ping()
+        _owner_redis_client = client
+        return client
+    except Exception:
+        logger.warning("mcp session binding: Redis unavailable", exc_info=True)
+        return None
+
+
+def _record_owner(session_id: str, user_id: str) -> None:
+    _local_owners[session_id] = user_id
+    client = _owner_redis()
+    if client is not None:
+        try:
+            client.setex(_OWNER_KEY.format(session_id=session_id),
+                         OWNER_TTL_SECONDS, user_id)
+        except Exception:
+            logger.warning("mcp session binding: record failed", exc_info=True)
+
+
+def _lookup_owner(session_id: str) -> str | None:
+    owner = _local_owners.get(session_id)
+    if owner is not None:
+        return owner
+    client = _owner_redis()
+    if client is None:
+        return None
+    try:
+        return client.get(_OWNER_KEY.format(session_id=session_id))
+    except Exception:
+        logger.warning("mcp session binding: lookup failed", exc_info=True)
+        return None
+
+
+def _refresh_owner(session_id: str, user_id: str) -> None:
+    client = _owner_redis()
+    if client is not None:
+        try:
+            client.setex(_OWNER_KEY.format(session_id=session_id),
+                         OWNER_TTL_SECONDS, user_id)
+        except Exception:
+            pass
+
+
+def _drop_owner(session_id: str) -> None:
+    _local_owners.pop(session_id, None)
+    client = _owner_redis()
+    if client is not None:
+        try:
+            client.delete(_OWNER_KEY.format(session_id=session_id))
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +367,7 @@ async def _respond_json(scope: Scope, send: Send, status: int, payload: dict) ->
 
 
 class McpAuthMiddleware:
-    """Pure-ASGI JWT auth for ``/mcp``.
+    """Pure-ASGI JWT auth for ``/mcp``, plus session-owner binding.
 
     Deliberately NOT ``BaseHTTPMiddleware``: that middleware reads
     the downstream response into memory, which breaks SSE streaming
@@ -253,6 +378,12 @@ class McpAuthMiddleware:
     - No ``Authorization: Bearer <JWT>`` header, or a token that
       fails ``decode_access_token`` / names no user -> 401, before
       the request reaches the MCP transport.
+    - A request carrying an ``mcp-session-id`` is checked against
+      the recorded owner of that session (see module docstring,
+      point 2): unknown session -> 401 (re-initialize), owner
+      mismatch -> 401. A request without a session id is an
+      initialize; the session id is captured from the response
+      header and the binding recorded.
     - Valid token -> the user's id is bound to
       ``current_mcp_user_id`` for exactly this request (reset in the
       ``finally`` of the context manager), and the request proceeds.
@@ -293,10 +424,45 @@ class McpAuthMiddleware:
                 await _respond_json(
                     scope, send, 401, {"detail": "invalid access token"})
                 return
-            with mcp_user_context(user.id):
-                await self.app(scope, receive, send)
+            user_id_str = str(user.id)
         finally:
+            # The session is closed BEFORE dispatch: a long-lived GET
+            # SSE stream must not hold a database connection open for
+            # its whole lifetime. Tools load their own user row; only
+            # the id is needed from here on.
             db.close()
+        session_id = headers.get(b"mcp-session-id")
+        if session_id is not None:
+            session_id_str = session_id.decode("latin-1")
+            owner = _lookup_owner(session_id_str)
+            if owner is None:
+                await _respond_json(
+                    scope, send, 401,
+                    {"detail": "unknown mcp session; re-initialize"})
+                return
+            if owner != user_id_str:
+                await _respond_json(
+                    scope, send, 401,
+                    {"detail": "mcp session belongs to another user"})
+                return
+            _refresh_owner(session_id_str, user_id_str)
+            is_delete = scope.get("method") == "DELETE"
+            with mcp_user_context(user_id):
+                await self.app(scope, receive, send)
+            if is_delete:
+                _drop_owner(session_id_str)
+            return
+        # No session id: an initialize. Capture the id the
+        # transport assigns from the response header.
+        async def capturing_send(message):
+            if message["type"] == "http.response.start":
+                for name, value in message.get("headers", []):
+                    if name.lower() == b"mcp-session-id":
+                        _record_owner(value.decode("latin-1"), user_id_str)
+            await send(message)
+
+        with mcp_user_context(user_id):
+            await self.app(scope, receive, capturing_send)
 
 
 # ---------------------------------------------------------------------------

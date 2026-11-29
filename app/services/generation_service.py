@@ -67,7 +67,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_queue, local_draft, template_service
+from app.services import audit_service, job_events, job_queue, local_draft, template_service
 from app.services.context_service import assemble_context
 
 _MAX_ATTEMPTS_DEFAULT = 3
@@ -616,6 +616,9 @@ def _run_batch_sync(
                      stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
                      previous_state=previous_state)
     db.refresh(job)
+    # Single choke point for terminal events: sync runs, worker runs
+    # and resumes all funnel through here (P2 push; best-effort).
+    job_events.publish_terminal_event(job)
     return job
 
 
@@ -693,6 +696,7 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
         job.finished_at = _utcnow()
         db.commit()
         db.refresh(job)
+        job_events.publish_terminal_event(job)  # early branch: bypasses _run_batch_sync
         return job
     params = job.parameters or {}
     previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
@@ -873,6 +877,7 @@ def cancel_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
            entity_type="generation_job", entity_id=job.id, detail={})
     db.commit()
     db.refresh(job)
+    job_events.publish_job_event("job.cancelled", job)
     return job
 
 
