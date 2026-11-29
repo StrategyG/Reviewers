@@ -103,9 +103,11 @@ The dedicated `reviewers-browser-mcp` server exposes only the browser tools. `re
 
 The repository includes `Dockerfile.browser` and `compose.browser.yml`. The Compose profile builds the dedicated browser MCP service, runs it as UID/GID 10001, sets a read-only root filesystem, drops Linux capabilities, enables `no-new-privileges`, limits PIDs/memory/CPU and binds port 8001 to host loopback only.
 
-Create a deployment environment file with the OAuth and allowlist values shown above, then start the service:
+Copy the example environment file, replace the example issuer, JWKS, audience, resource URL and allowed hostnames, then start the service:
 
 ```bash
+cp .env.browser.example .env
+# Edit .env with values from the external identity provider and chosen public MCP URL.
 docker compose -f compose.browser.yml up --build -d
 docker compose -f compose.browser.yml logs -f reviewers-browser-mcp
 ```
