@@ -47,6 +47,19 @@ CREATE TABLE IF NOT EXISTS generation_runs(
  UNIQUE(project_id,idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS idx_generation_runs_project ON generation_runs(project_id,created_at DESC);
+CREATE TABLE IF NOT EXISTS generation_batches(
+ id TEXT PRIMARY KEY,
+ project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+ plan_id TEXT NOT NULL REFERENCES plans(id),
+ mode TEXT NOT NULL,
+ status TEXT NOT NULL,
+ items_json TEXT NOT NULL,
+ request_json TEXT NOT NULL,
+ created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+ updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_generation_batches_project ON generation_batches(project_id,created_at DESC);
+
 CREATE INDEX IF NOT EXISTS idx_generation_runs_status ON generation_runs(status,updated_at);
 CREATE TABLE IF NOT EXISTS validations(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,document_id TEXT NOT NULL REFERENCES documents(id),revision_id TEXT NOT NULL REFERENCES revisions(id),status TEXT NOT NULL,findings_json TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS approvals(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,document_id TEXT NOT NULL REFERENCES documents(id),revision_id TEXT NOT NULL REFERENCES revisions(id),actor TEXT NOT NULL,decision TEXT NOT NULL,rationale TEXT NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
