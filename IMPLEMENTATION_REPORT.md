@@ -878,3 +878,154 @@ Keterbatasan:
 - Tes pytest tidak dapat menahan GET stream SSE tak-hingga
   (keterbatasan harness TestClient/ASGITransport, bukan bug
   aplikasi) — cakupan itu hanya di live smoke.
+
+## Addendum — M2+M3: long-document generation + source-grounded drafting — 29 Nov 2026 (branch `mcp/long-doc-grounding`)
+
+Roadmap MCP (`docs/MCP_ROADMAP.md`, PR #7, belum di-merge): item M2
+(long-document generation, section-by-section + checkpoint/resume)
++ M3 (source-grounded drafting: generated revisions carry their
+sources). Dikerjakan setelah P1+P2 (PR #9, sudah merge di main
+`46c8ab0`).
+
+### Desain (temuan audit)
+
+- Sebuah "section" sudah ada di model: `DocumentNode.required_sections`
+  + section template (`local_draft._template_sections`: section
+  template dulu, lalu required section node yang belum ada di
+  template; fallback satu section "Content"). `render_draft`
+  mode CREATE selama ini me-render SEMUA section sekaligus;
+  `REGENERATE_SECTION` sudah bisa me-render ulang satu section
+  dari sebuah revisi — M2 memakai primitif yang sama
+  (`_section_body`) untuk membangun dokumen section demi section.
+- Job adalah checkpoint store (docstring `app/models/job.py`):
+  checkpoint per-dokumen sudah ada di `job.items`. M2 menambah
+  checkpoint per-section di `job.parameters["sections"]`
+  (`{title, status, revision_id, revision_version, attempts,
+  error}`) — terlihat lewat `get_job` tanpa perubahan serializer
+  (`GenerationJobResponse` sudah memuat `parameters`).
+- Isi section tinggal di REVISI, bukan di job: setiap section yang
+  selesai menyimpan revisi baru (konten = section yang sudah
+  selesai + Provenance segar). Revisi adalah source of truth
+  untuk "apa yang sudah selesai" — resume membaca ulang heading
+  `##` revisi current, jadi crash di antara commit revisi dan
+  commit checkpoint tidak bisa menduplikasi section.
+- Tanpa migrasi: job kind tetap BATCH + `parameters.sectional`
+  (kind baru butuh migrasi enum); `resume_job` dan entry point
+  worker bekerja tanpa perubahan.
+
+### Yang diimplementasi
+
+- `app/services/local_draft.py`:
+  - `render_section_body(title, context)` — satu section body,
+    dengan `context["preceding_sections"]` sebagai surrounding
+    context (baris kontinuitas di `_section_body`, hanya bila key
+    ada — output CREATE lama tidak berubah).
+  - `assemble_sections_document(context, sections, job_id)` —
+    merakit body dari section yang selesai + Provenance segar.
+  - `extract_claims(content, source_refs)` (M3) — klaim terstruktur
+    `{claim, source_id, locator, status}` dari `[SOURCE_FACT]`
+    template (`Source "…" (…, locator …): "…"`, locator diawali
+    source id) dan `[SOURCE_FACT: <id> @ <locator>]` provider,
+    plus `[NOT_VERIFIED]` → status NOT_VERIFIED. Status SUPPORTED
+    bila source id ada di `source_refs`, UNRESOLVED bila tidak
+    dikenal. Dibatasi 200 klaim.
+- `app/services/generation_service.py`:
+  - `run_post_generation_checks(..., partial=False)` — revisi
+    intermediate M2 melewati aturan required-section (section
+    berikutnya belum ada); front-matter + duplikat tetap diperiksa.
+  - `_save_revision(..., claims=None)` — `provenance["claims"]`.
+  - `_generate_one` menghitung claims dari konten final (kedua
+    engine) sebelum menyimpan revisi.
+  - `_provider_prompt` + `_provider_section_prompt` baru — instruksi
+    sitasi M3: `[SOURCE_FACT: <source_id> @ <locator>]` hanya dari
+    sumber yang tercantum; klaim tak berdasar ditulis
+    `[NOT_VERIFIED]`, jangan pernah mengarang sitasi.
+  - `_extract_provider_section_body` — buang front matter bila ada,
+    buang heading `## <title>`, demote heading `##` lain jadi
+    `###` supaya parsing section saat resume tetap tepat satu
+    section per heading; body kosong → ValidationError.
+  - `_run_sectional_items` — runner section-by-section: commit
+    tiap section, cek pause/cancel di antara section,
+    `stop_after_sections` → PAUSED, section gagal menghentikan
+    run (section berikutnya tetap PENDING — section saling
+    membangun, melanjutkan melewati section yang gagal akan
+    menghasilkan dokumen berlubang), rekonsiliasi checkpoint
+    terhadap revisi di awal run.
+  - `generate_long_document` — entry service: validasi
+    `stop_after_sections` ≥ 1 + node dikenal + plan APPROVED
+    (kecuali flag) SEBELUM job dibuat; resolve section list dulu
+    (tanpa job QUEUED menggantung bila template gagal); lalu
+    `_create_batch_job` + parameter sectional, lalu async
+    (Redis) atau sync seperti `generate_batch`.
+  - `_run_batch_items` dispatch ke runner sectional bila
+    `parameters.sectional`; `resume_job` juga membersihkan
+    `stop_after_sections` seperti `stop_after`.
+- `app/services/validation_service.py` — aturan layer D baru
+  `VAL-CLAIM-SOURCE-UNKNOWN` (MAJOR): klaim di
+  `revision.provenance["claims"]` berstatus UNRESOLVED menggagalkan
+  run; finding menyebut klaim + source id yang tak dikenal.
+  `VAL-UNSUPPORTED-CLAIM` (sudah ada) menandai baris faktual tanpa
+  label → NOT_VERIFIED dengan klaim di evidence.
+- `app/mcp/server.py` — 2 tool baru (total 35):
+  `generate_long_document` (plan_id, node_id, engine, provider_name,
+  instruction, template_id/version, stop_after_sections,
+  allow_unapproved_plan) dan `resume_job` (job_id; batch maupun
+  long-document; dead-lettered ditolak — requeue dari dead-letter
+  queue). Keduanya WRITE_ROLES.
+- `tests/test_mcp_server.py` — `EXPECTED_TOOLS` 33 → 35.
+
+### Verifikasi
+
+- Tes baru `tests/test_mcp_long_document.py` — **9/9 PASS**:
+  M2 end-to-end 17 section (5 template + 12 node-required) selesai,
+  satu revisi per section (v1..v17), urutan section benar;
+  `stop_after_sections=2` → PAUSED (revisi parsial tepat 2 section
+  pertama) → `resume_job` → SUCCEEDED tanpa me-regenerasi section
+  1-2 (bodi verbatim, versi revisi tetap 1-2); stub provider gagal
+  di satu section (timeout, 3 bounded attempt) → job FAILED,
+  section sebelumnya SUCCEEDED, sesudahnya PENDING → resume dengan
+  stub sehat selesai tanpa memanggil stub untuk section yang sudah
+  selesai (dibuktikan dari log panggilan stub); unknown node /
+  `stop_after_sections` 0 ditolak; `resume_job` pada SINGLE job
+  ditolak. M3 — template generation membawa `provenance["claims"]`
+  SUPPORTED (source id + locator sumber yang di-upload); draft
+  provider dengan klaim tak berlabel → `VAL-UNSUPPORTED-CLAIM`
+  (NOT_VERIFIED, klaim di evidence); draft provider mengutip source
+  id yang tidak ada → klaim UNRESOLVED → `VAL-CLAIM-SOURCE-UNKNOWN`
+  menyebut klaim + source id; sitasi section provider mendarat di
+  provenance sebagai SUPPORTED.
+- Satu kegagalan awal saat menulis tes: `VAL-UNSUPPORTED-CLAIM`
+  hanya berlaku untuk node dengan `source_requirements` — tes
+  diperbaiki dengan mendeklarasikan source requirement di node
+  (bukan dengan mengubah aturan validator).
+- Live smoke 21/21 PASS (`/tmp/gde-m2m3-live-smoke.py`, stdio asli
+  via client.py konektor + Postgres + Redis asli + worker asli):
+  proyek/brief/propose/PATCH node (12 section)/upload sumber/
+  approve via HTTP; `generate_long_document(stop_after_sections=3)`
+  → QUEUED → worker → PAUSED (3 SUCCEEDED, 12 PENDING, revisi
+  parsial tepat 3 section pertama); `resume_job` → QUEUED →
+  worker → SUCCEEDED (17/17 SUCCEEDED, versi revisi 1..17, section
+  1-3 TIDAK di-regenerasi); klaim provenance 17/17 SUPPORTED
+  dengan source id yang di-upload; `run_validation` tanpa
+  `VAL-CLAIM-SOURCE-UNKNOWN` maupun `VAL-SOURCE-REQUIRED`.
+  Dua perbaikan skrip smoke selama jalan: unwrap envelope MCP
+  (`content[0].text` adalah string JSON) dan `REDIS_URL` di env
+  klien MCP (tanpa itu, event P2 `job.paused` tidak ter-publish —
+  best-effort, bukan kegagalan job).
+- Full suite branch: **214 passed, 1 skipped, 2 warnings, 306 dtk**
+  (baseline main 205 + 9 baru, 0 regresi).
+- Konektor `custom.gde` diperbarui: `tools.json` di-regenerate,
+  `ALLOWED_TOOLS` + `generate_long_document`/`resume_job`,
+  `CONNECTOR.md` = 35 tool (dead-letter tetap tidak ada di tree
+  ini; hitungan jadi 38 bila PR #6 merge).
+
+### Keterbatasan (jujur)
+
+- Jalur provider M2/M3 diuji HANYA dengan stub adapter test-only;
+  tanpa kunci provider live, penerimaan provider roadmap §6 belum
+  terpenuhi — ditandai `NOT_VERIFIED (live)`. Butuh kunci API live
+  + persetujuan biaya user sebelum klaim itu dibuat.
+- `job.attempts` pada run sectional mencerminkan panggilan provider
+  terakhir, bukan total section (sama seperti batch hari ini).
+- `docs/MCP_ROADMAP.md` TIDAK disentuh (hanya ada di branch PR #7)
+  — penanda M2/M3 DONE dicatat di deskripsi PR.
