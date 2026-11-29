@@ -18,27 +18,38 @@ class FakeResponse:
 
 
 class FakeLocator:
+    def __init__(self, text="Example page body", count=0):
+        self.text = text
+        self.element_count = count
+
     async def inner_text(self, timeout=None):
-        return "Example page body"
+        return self.text
+
+    async def count(self):
+        return self.element_count
 
 
 class FakePage:
     def __init__(self):
         self.url = "about:blank"
+        self.body_text = "Example page body"
+        self.element_counts = {}
+        self.current_response = FakeResponse()
 
     def set_default_timeout(self, value):
         self.timeout = value
 
     async def goto(self, url, wait_until=None, timeout=None):
         self.url = url
-        return FakeResponse()
+        return self.current_response
 
     async def title(self):
         return "Example title"
 
     def locator(self, selector):
-        assert selector == "body"
-        return FakeLocator()
+        if selector == "body":
+            return FakeLocator(text=self.body_text)
+        return FakeLocator(count=self.element_counts.get(selector, 0))
 
     async def screenshot(self, **kwargs):
         return b"fake-png-bytes"
@@ -244,6 +255,51 @@ async def test_network_route_blocks_non_allowlisted_domains():
     assert websocket.code == 1008
 
     await runtime.close_session(created["session_id"], "p1")
+    await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ui_state_detector_distinguishes_login_mfa_captcha_and_access_denied():
+    runtime, fake = make_runtime()
+    created = await runtime.create_session("p1")
+    sid = created["session_id"]
+    page = fake.chromium.browsers[0].context.page
+
+    await runtime.navigate(sid, "p1", "https://example.com/app")
+    ready = await runtime.detect_state(sid, "p1")
+    assert ready["state"] == "READY"
+    assert ready["human_intervention_required"] is False
+
+    page.element_counts['input[type="password"]'] = 1
+    login = await runtime.detect_state(sid, "p1")
+    assert login["state"] == "NEEDS_USER_AUTH"
+    assert login["human_intervention_required"] is True
+    page.element_counts.clear()
+
+    page.element_counts['input[autocomplete="one-time-code"]'] = 1
+    mfa = await runtime.detect_state(sid, "p1")
+    assert mfa["state"] == "NEEDS_USER_MFA"
+    page.element_counts.clear()
+
+    page.element_counts['iframe[src*="captcha"], [id*="captcha"], [class*="captcha"], [data-sitekey]'] = 1
+    captcha = await runtime.detect_state(sid, "p1")
+    assert captcha["state"] == "BLOCKED_CAPTCHA"
+    page.element_counts.clear()
+
+    page.current_response.status = 403
+    denied = await runtime.detect_state(sid, "p1")
+    assert denied["state"] == "BLOCKED_ACCESS_DENIED"
+
+    await runtime.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_ui_state_detector_fails_closed_for_blank_or_unknown_page():
+    runtime, fake = make_runtime()
+    created = await runtime.create_session("p1")
+    result = await runtime.detect_state(created["session_id"], "p1")
+    assert result["state"] == "UNKNOWN_BLOCKED"
+    assert result["human_intervention_required"] is True
     await runtime.shutdown()
 
 
