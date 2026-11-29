@@ -70,3 +70,5 @@
 - Google Flow is a candidate site workflow only; no live connection or compatibility is claimed. Site automation remains conditional on technical feasibility, authorization and applicable site policy.
 - Feature status: **PLANNED / NOT IMPLEMENTED / NOT SITE-QUALIFIED**.
 - Production readiness remains **NOT VERIFIED / NO-GO**.
+
+- Added proposed UACE/UUAB MCP tools and read-resource contracts to `docs/MCP_INTERFACE.md`; these are interface proposals, not registered runtime tools yet.
