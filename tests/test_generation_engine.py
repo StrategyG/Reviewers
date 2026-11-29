@@ -446,3 +446,27 @@ async def test_server_model_cannot_retry_after_attempt_budget_is_exhausted():
     )
     with pytest.raises(GenerationError, match="not marked retryable"):
         await retry_generation_run(project["project_id"], failed["id"])
+
+
+
+@pytest.mark.asyncio
+async def test_context_budget_rejection_does_not_leave_orphan_generation_task_or_bundle():
+    project, plan = _approved_project()
+    with pytest.raises(GenerationError, match="exceeds max_input_chars"):
+        await start_generation(
+            project["project_id"], plan["plan_id"], "PROJECT_OVERVIEW",
+            mode="HOST_ASSISTED", limits={"max_input_chars": 32},
+        )
+    with db.connect() as conn:
+        tasks = conn.execute(
+            "SELECT COUNT(*) FROM generation_tasks WHERE project_id=?", (project["project_id"],)
+        ).fetchone()[0]
+        bundles = conn.execute(
+            "SELECT COUNT(*) FROM context_bundles WHERE project_id=?", (project["project_id"],)
+        ).fetchone()[0]
+        runs = conn.execute(
+            "SELECT COUNT(*) FROM generation_runs WHERE project_id=?", (project["project_id"],)
+        ).fetchone()[0]
+    assert tasks == 0
+    assert bundles == 0
+    assert runs == 0
