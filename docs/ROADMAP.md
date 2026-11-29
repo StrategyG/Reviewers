@@ -52,16 +52,27 @@
 **Exit gate:** plan schemas validated, dependencies checked, and plan changes audited.
 
 ## Phase 4 — Generation engine
-**PLANNED / NOT VERIFIED**
-- [ ] Generate, revise, expand, summarize, transform, and audit document artifacts.
-- [ ] Multi-document generation using shared canonical facts.
-- [ ] Templates, section policies, and configurable output formats.
-- [ ] Generation checkpointing, cancellation, retries, and failure recovery.
-- [ ] Output naming, safe paths, artifact metadata, and provenance.
-- [ ] Model/token/cost/time/resource limits.
-- [ ] Provider-neutral interface and explicit generation state.
+**PARTIAL / NOT PRODUCTION-QUALIFIED**
 
-**Exit gate:** golden test corpus; outputs conform to formats and constraints; partial failures are not misreported as complete.
+Implemented and tested baseline:
+- [x] Mode-aware generation run contract for `SERVER_MODEL`, `HOST_ASSISTED`, and `DETERMINISTIC_ONLY`; mode and operation are persisted for every run.
+- [x] Operations: `GENERATE`, `REVISE`, `EXPAND`, `SUMMARIZE`, `TRANSFORM`, and `AUDIT` for model/host modes; deterministic template, JSON serialization, and CSV serialization operations.
+- [x] Frozen context bundle, context SHA-256, source authority labels, untrusted-source instruction, output contract, and configured input/output limits.
+- [x] Required Markdown section, JSON parse, CSV header/width, non-empty output, and maximum character validation before draft persistence.
+- [x] Immutable DRAFT revision persistence with output SHA-256, generation-run reference, and exact base-revision compare-and-swap for revision operations.
+- [x] Persisted run IDs, statuses, error taxonomy, attempt count, checkpoints, explicit cancellation, bounded transient retry, idempotency keys, and interrupted server-run detection/retry.
+- [x] Dependency-aware multi-document batch baseline: deterministic topological order, per-document run IDs, downstream wait until upstream revision is APPROVED, and PARTIAL/FAILED reporting.
+- [x] Provider-neutral async adapter contract, explicit provider registration, timeout, usage/request metadata, output-token request limit, and cost metadata/budget check.
+
+Remaining Phase 4 work:
+- [ ] Production provider adapters and secure provider credential/configuration management. No real provider is registered by default; `SERVER_MODEL` returns `PROVIDER_NOT_CONFIGURED` until an adapter is registered.
+- [ ] Durable worker queue/process, worker lease/heartbeat, cancellation of in-flight provider I/O, and multi-process recovery. Current server-model calls execute in the MCP request process; recovery state is single-process and explicit.
+- [ ] Full canonical-fact registry/version bundle, per-section long-document generation/outline assembly, selective regeneration, and concurrent execution of independent batch nodes.
+- [ ] Pinned schema/template registry, comprehensive format/section policies, reference resolution, and post-validation queue.
+- [ ] Provider-enforced token/cost ceilings and real usage/cost accounting; current token limit is passed to adapter and cost is checked against returned metadata.
+- [ ] Golden corpus, provider contract/integration tests with a real configured provider, load/failure benchmarks, and end-to-end qualification.
+
+**Exit gate:** not yet met. The current CI proves the implemented test slice only; it does not qualify a real provider, durable worker, complete multi-document canonical pipeline, or production deployment.
 
 ## Phase 5 — Canonical state, revisions, and provenance
 **PLANNED / NOT VERIFIED**
