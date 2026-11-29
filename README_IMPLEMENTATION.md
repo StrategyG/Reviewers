@@ -33,7 +33,7 @@ The document-generation server (`reviewers-mcp`) uses stdio and SQLite persisten
 - ZIP export with document index, package readme, source/dependency registers, manifest, file hashes and archive hash.
 
 ## Verification
-GitHub Actions checks MCP server import and runs the unit/integration test suite. Phase 4 focused cases are in `tests/test_generation_engine.py`. Run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) passed 50 tests, including generation modes, provider adapter contract, bounded retry, batch dependency gating and recovery. This is a tested implementation slice, not production-provider qualification.
+GitHub Actions checks MCP server import and runs the unit/integration test suite. Phase 4 focused cases are in `tests/test_generation_engine.py`. Final HEAD CI run [46271026995](https://github.com/StrategyG/Reviewers/actions/runs/46271026995) passed 50 tests, including generation modes, provider adapter contract, bounded retry, batch dependency gating and recovery. This is a tested implementation slice, not production-provider qualification.
 
 ## Limitations
 - Dynamic plan proposals are host-assisted or deterministic. The generation engine has a provider-neutral server-model interface and in-process registration hook, but no production provider adapter or secure credential/configuration service is configured by default.
