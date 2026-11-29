@@ -9,7 +9,7 @@
 - GitHub Actions now checks MCP server import before running tests; latest result must be read from Actions.
 - Server-side model provider gateway: NOT IMPLEMENTED.
 - Full semantic planning/validation: NOT IMPLEMENTED.
-- Authentication/role authorization and multi-tenant isolation: NOT IMPLEMENTED.
+- Document-generation MCP authentication/RBAC and multi-tenant isolation: NOT IMPLEMENTED. The separate browser-only MCP validates OAuth bearer JWTs, but broad application RBAC and tenant/project authorization remain NOT IMPLEMENTED.
 - Remote HTTP transport for the document-generation MCP: NOT IMPLEMENTED. A separate browser-only MCP entry point supports OAuth-protected Streamable HTTP, but no live identity provider or cloud deployment is configured.
 - MCP resources: overview, exact plan version, context bundle, and documents.
 - MCP prompts: brief analysis, context-bound drafting, and exact-revision review.
@@ -91,5 +91,5 @@
 - **Implemented scope is partial and read-only.** No click/fill/submit, downloads, persistent login, human handoff, queue/worker recovery, artifact verification or site adapter qualification.
 - Added a separate `reviewers-browser-mcp` entry point for authenticated Streamable HTTP using an external OAuth 2.1 resource-server trust configuration: RS256/JWKS validation, issuer/audience/expiration, required `uuab:browser` scope, resource URL validation and issuer-qualified session ownership.
 - Reviewers does not provide an Authorization Server or sign users in; a separately configured external identity provider must issue access tokens. The OAuth provider, public endpoint, TLS proxy, container egress firewall, JWKS rotation, token revocation policy and site-specific adapter remain NOT CONFIGURED / NOT VERIFIED.
-- Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch and isolated context startup have passed in the hardened non-root/read-only CI container smoke test (run 46244909550). Cloud deployment, live identity-provider integration, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility remain **NOT VERIFIED**.
+- Unit tests use a fake browser backend and mocked JWT/JWKS verification. Actual Chromium launch and isolated context startup have passed in the hardened non-root/read-only CI container smoke test (run 46245421308). Cloud deployment, live identity-provider integration, network egress firewall, end-to-end remote MCP OAuth client interoperability and real-site compatibility remain **NOT VERIFIED**.
 - UACE overall remains PARTIAL / NOT PRODUCTION READY.
