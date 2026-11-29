@@ -3,11 +3,11 @@
 ## Current batch — B0 Traceability baseline
 - [x] Inventory numbered specification areas and supplemental schemas/contracts.
 - [x] Create conservative mapping to implementation surface, test evidence and next actions.
-- [ ] Expand to atomic MUST/SHOULD requirement IDs.
-- [ ] Verify mappings against code/tests.
-- [ ] Execute test suite and capture CI evidence.
+- [x] Create initial atomic MUST/SHOULD traceability slice and inspect mapped source/test paths.
+- [ ] Expand atomic IDs across specs 02–27 and supplemental schemas/contracts.
+- [ ] Execute mapped tests on candidate commit and capture CI evidence.
 
-**Evidence file:** `docs/V12_BATCH0_TRACEABILITY.md`
+**Evidence files:** `docs/V12_BATCH0_TRACEABILITY.md`; initial atomic slice `docs/V12_ATOMIC_TRACEABILITY.md` (partial coverage; mapped test names/code inspected but not freshly executed).
 
 ## Subsequent batches
 - **B1:** atomic requirements, architecture decisions, scope and risk register.
