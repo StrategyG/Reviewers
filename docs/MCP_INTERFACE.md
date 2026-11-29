@@ -33,6 +33,34 @@ Use the official Model Context Protocol specification and the chosen SDK. Valida
 All operations use explicit IDs; resources enforce authorization. Optional capabilities are negotiated, not assumed. The protocol reference is https://modelcontextprotocol.io/specification.
 
 
+
+## Implemented generation engine tools (Phase 4 — partial)
+
+The generation engine exposes these tools through `reviewers-mcp`:
+
+- `start_document_generation_tool(project_id, plan_id, document_code, mode, operation, source_ids, instructions, output_format, base_revision_id, input_data, template, provider_name, model_name, limits, idempotency_key, max_cost_usd)` — create a persisted generation run. Modes are `SERVER_MODEL`, `HOST_ASSISTED`, and `DETERMINISTIC_ONLY`; mode does not silently fall back.
+- `submit_generation_output_tool(project_id, generation_run_id, title, content)` — submit only to a `HOST_ASSISTED` run in `AWAITING_HOST_OUTPUT`; output is validated and persisted as DRAFT.
+- `get_generation_run_tool(project_id, generation_run_id)` — read the exact run, mode, operation, checkpoint, attempt count, errors and output revision/hash.
+- `resume_generation_run_tool(project_id, generation_run_id)` — restore the frozen host context, detect interrupted server runs, or resume supported deterministic-only work.
+- `retry_generation_run_tool(project_id, generation_run_id)` — explicitly retry only a retryable `SERVER_MODEL` run within the stored attempt budget.
+- `cancel_generation_run_tool(project_id, generation_run_id)` — mark a non-terminal run cancelled and prevent subsequent draft commit where possible.
+
+Multi-document batch tools:
+- `start_generation_batch_tool(project_id, plan_id, mode, operations_by_document, source_ids, instructions_by_document, limits, provider_name, model_name, idempotency_key)` — create a persisted dependency-aware batch from an approved plan.
+- `advance_generation_batch_tool(project_id, generation_batch_id)` — refresh child states and start nodes whose upstream revisions are approved.
+- `get_generation_batch_tool(project_id, generation_batch_id)` — read aggregate and per-document state.
+- `cancel_generation_batch_tool(project_id, generation_batch_id)` — cancel active child runs and unstarted items.
+
+### Mode guarantees and limitations
+- `HOST_ASSISTED` returns a frozen context and waits for the host to explicitly submit output. It is not server-side inference.
+- `DETERMINISTIC_ONLY` supports scalar template rendering, canonical JSON serialization, and CSV serialization without an LLM.
+- `SERVER_MODEL` requires a provider registered through the provider-neutral application adapter. No production provider is registered by default; absence is a typed `PROVIDER_NOT_CONFIGURED` failure, not a silent fallback.
+- All successful generation runs persist DRAFT revisions only. They do not validate/approve or authorize release automatically.
+- Batch dependencies require upstream revisions to pass validation and be approved before downstream generation is started. Batch completion means child generation succeeded, not that all documents are approved.
+- Server-model provider calls currently run inside the MCP request process. A durable external worker queue and multi-process lease/recovery system remain unimplemented.
+
+See [GENERATION_ENGINE_IMPLEMENTATION.md](GENERATION_ENGINE_IMPLEMENTATION.md) for detailed contracts and test evidence.
+
 ## Implemented read-only resources
 - `udg://projects/{project_id}/overview`
 - `udg://projects/{project_id}/plans/{plan_id}`
