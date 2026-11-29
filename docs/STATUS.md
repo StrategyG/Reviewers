@@ -82,7 +82,7 @@
 - The browser runtime does not expose ChatGPT's internal Cloud Browser. Google Flow remains a candidate only; no site compatibility is claimed.
 
 ## UUAB browser runtime — initial code delivery (2026-11-29)
-- Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, blocked WebSocket upgrades, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
+- Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, GET/HEAD-only HTTP methods, blocked WebSocket upgrades, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
 - Added read-only MCP tools: `uuab_create_browser_session`, `uuab_browser_navigate`, `uuab_browser_snapshot`, `uuab_browser_screenshot`, `uuab_close_browser_session`.
 - Added optional `browser` dependency group and `docs/CLOUD_BROWSER_RUNTIME.md` deployment/configuration notes.
 - Added fake-Playwright unit tests for domain policy, navigation, session ownership, snapshots, screenshot hash, network route blocking, capacity and action limits.
