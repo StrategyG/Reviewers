@@ -146,21 +146,21 @@ Depends on the general executable planning, real worker, retry/recovery, evidenc
 
 
 ### UUAB implementation progress — 2026-11-29
-- [x] Initial opt-in, read-only Playwright browser runtime and MCP session/navigation/snapshot/screenshot/close tools added.
+- [x] Initial opt-in, read-only Playwright browser runtime and MCP session/navigation/snapshot/UI-state/screenshot/close tools added.
 - [x] Exact-host HTTPS allowlist, session TTL/capacity/action limits and fake-browser unit tests added.
 - [x] Read-only UI state detector for common auth/MFA/CAPTCHA/access-denied/unknown barriers; human-intervention states fail closed.
 - [ ] Cloud deployment, authenticated caller identity, RBAC, tenant isolation and network egress policy.
 - [ ] User login handoff, safe UI action adapter, durable task worker, cancellation/recovery and evidence.
 - [ ] Secure download collection, artifact verification and site-specific E2E qualification.
 
-The two checked items are initial implementation slices only; they do not complete UACE-03 or B17 acceptance criteria. Details: [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+The checked items are initial implementation slices only; they do not complete UACE-03 or B17 acceptance criteria. Details: [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
 
 
 ### UUAB authenticated MCP endpoint progress — 2026-11-29
 - [x] Add a separate `reviewers-browser-mcp` entry point for the browser-only MCP surface.
 - [x] Add OAuth resource-server JWT verification using a configured RS256 JWKS endpoint, issuer, audience, expiry, stable `sub` and required browser scope.
 - [x] Validate the MCP access-token resource against the configured public resource URL.
-- [x] Build and launch the non-root browser image with Chromium in the hardened read-only CI container smoke test (run 46244909550).
+- [x] Build and launch the non-root browser image with Chromium plus UI-state detector in the hardened read-only CI container smoke test (run 46245421308).
 - [ ] Configure and integrate a real external authorization server and register an MCP client.
 - [ ] Prove OAuth discovery/authorization/token refresh and authenticated Streamable HTTP E2E against the selected provider.
 - [ ] Deploy behind TLS and egress filtering; test container isolation, revocation and JWKS rotation.
@@ -177,4 +177,4 @@ The checked items are code and mocked-test deliverables only. Reviewers does not
 - [ ] Complete B17 only after an MCP client → Reviewers → real adapter/browser worker → verified artifact → persisted evidence → client result E2E test, plus isolation, security, recovery and operations tests.
 - [ ] If a website cannot be safely or permissibly automated, mark that adapter BLOCKED and retain a supported manual handoff; do not silently substitute another execution method.
 
-B17 is a formally adopted roadmap scope. Its implementation state remains **NOT IMPLEMENTED / NOT SITE-QUALIFIED** until all B17 release criteria pass.
+B17 is a formally adopted roadmap scope and is **PARTIALLY IMPLEMENTED / NOT SITE-QUALIFIED**. The implemented browser runtime and authenticated resource-server code do not satisfy all B17 release criteria.
