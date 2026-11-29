@@ -168,7 +168,7 @@ Coverage includes:
 - cleanup of task/context rows when a context budget is rejected;
 - interrupted SERVER_MODEL run recovery and attempt budget.
 
-At the last verified CI checkpoint before the context-budget cleanup test was added, the repository suite reported **49 passed** on [run 46270597117](https://github.com/StrategyG/Reviewers/actions/runs/46270597117), commit `6499f522a6b0e9c58db5155078ec1b5fbf086838`. The newer context-cleanup test must pass on the final candidate CI run before claiming the updated test count.
+GitHub Actions run [46270797943](https://github.com/StrategyG/Reviewers/actions/runs/46270797943) reports **50 passed** on commit `6d7c74bef1a013aa54fef238c0f03453e6daa5bc`, including the context-budget cleanup regression. The test suite imported the MCP server successfully.
 
 ## 10. Remaining Phase 4 gaps
 
