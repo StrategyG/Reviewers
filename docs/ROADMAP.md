@@ -178,12 +178,24 @@
 
 
 ## Phase 13 — Universal Agent Connection & Cloud Browser Bridge (UACE/UUAB)
-**ADOPTED ROADMAP SCOPE — PLANNED IMPLEMENTATION**
+**ADOPTED ROADMAP SCOPE — PARTIALLY IMPLEMENTED / NOT RELEASE-QUALIFIED**
 
 This is a formal product workstream in the Reviewers roadmap, not an optional concept or draft. It provides two governed connection paths:
 
 1. **Native Agent Connectivity (UACE):** connection profiles and adapters for supported API, A2A and MCP endpoints, with capability discovery, authentication, authorization and task handoff.
 2. **Reviewers-owned UI Agent Bridge (UUAB):** isolated cloud-browser workers and site-specific UI adapters for user-authorized web applications when no suitable supported API/protocol exists and automation is permitted.
+
+### Current implementation baseline (verified on branch HEAD 469a634)
+
+| Capability slice | Status | Evidence |
+|---|---|---|
+| Opt-in Playwright Chromium runtime and ephemeral contexts | Implemented | `src/reviewers/browser_runtime.py` |
+| Exact-host HTTPS allowlist, GET/HEAD-only requests and WebSocket denial | Implemented | Browser runtime policy and tests |
+| Bounded snapshots, screenshots and SHA-256 metadata | Implemented | Browser runtime and unit tests |
+| Heuristic UI state detector for login/MFA/CAPTCHA/access-denied/unknown | Implemented | `uuab_browser_detect_state` and CI smoke test |
+| OAuth/JWKS-protected browser-only Streamable HTTP entry point | Code implemented; live provider not configured | `src/reviewers/browser_server.py`; mocked JWT/JWKS tests |
+| Container image and Chromium startup in hardened CI container | CI smoke test PASS | [Container CI](https://github.com/StrategyG/Reviewers/actions/runs/46245421308) |
+| Cloud deployment, external IdP, egress firewall, login handoff, UI actions, durable tasks, artifact collection and site adapters | NOT VERIFIED / NOT IMPLEMENTED | Release gates remain open |
 
 ### Required scope
 - [ ] Connection registry: profiles, owner/tenant, protocol, endpoint, version, capabilities, health, trust and revocation.
@@ -213,7 +225,7 @@ Phase 1 security/identity and MCP contracts; Phase 4 generation/task lifecycle; 
 - End-to-end test proves MCP request → authorized connection → task execution → artifact capture → validation → evidence → result returned to the caller.
 - Security, privacy, site-policy and operations reviews approve the specific deployment.
 
-**Limitations:** this workstream operates a browser owned by Reviewers. It does not expose ChatGPT's internal Cloud Browser. ChatGPT Free may act as an MCP client only where its actual client/account supports the connection. UI automation is not native A2A and must be reported as UI automation. The feature is adopted in the roadmap but remains **NOT IMPLEMENTED / NOT SITE-QUALIFIED** until the exit gate passes.
+**Limitations:** this workstream operates a browser owned by Reviewers. It does not expose ChatGPT's internal Cloud Browser. ChatGPT Free may act as an MCP client only where its actual client/account supports the connection. UI automation is not native A2A and must be reported as UI automation. The feature is formally adopted and **PARTIALLY IMPLEMENTED / NOT SITE-QUALIFIED**. The initial runtime slice does not pass the Phase 13 exit gate.
 
 ## Production GO/NO-GO gate
 
