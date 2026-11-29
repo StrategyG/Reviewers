@@ -14,7 +14,7 @@ A domain-neutral MCP server specification for dynamic, structured, traceable doc
 MVP document-generation workflows are implemented in part. The repository is not production-ready; see [Status](docs/STATUS.md) for evidence and known gaps.
 
 ## Optional UUAB browser runtime
-An initial opt-in, read-only Playwright runtime is available for trusted single-user stdio use. It requires an exact HTTPS hostname allowlist and is not a cloud-deployed service. See [Cloud Browser Runtime](docs/CLOUD_BROWSER_RUNTIME.md).
+An initial opt-in, read-only Playwright runtime is available. Local stdio tools are for a trusted single-user process. A separate `reviewers-browser-mcp` entry point supports authenticated Streamable HTTP as an OAuth resource server using an external identity provider; it is not an OAuth issuer or a deployed cloud service. Both modes require an exact HTTPS hostname allowlist. See [Cloud Browser Runtime](docs/CLOUD_BROWSER_RUNTIME.md).
 
 ## Documents
 - [Architecture](docs/ARCHITECTURE.md)
