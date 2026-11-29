@@ -348,6 +348,22 @@ def _prepare_run(project_id: str, plan_id: str, document_code: str, mode: str, o
     context["generation"] = generation_context
     context_json = _json(context)
     if len(context_json) > limits["max_input_chars"]:
+        # core.prepare_generation_task has already created a task and context bundle.
+        # Remove these unreferenced preparation records so rejected requests do not
+        # leave orphan AWAITING_HOST_OUTPUT tasks behind.
+        with connect() as conn:
+            conn.execute(
+                "DELETE FROM generation_tasks WHERE id=? AND project_id=?",
+                (task["generation_task_id"], project_id),
+            )
+            conn.execute(
+                "DELETE FROM context_bundles WHERE id=? AND project_id=?",
+                (task["context_bundle_id"], project_id),
+            )
+            core._audit(conn, project_id, "GENERATION_CONTEXT_REJECTED", {
+                "document_code": document_code, "reason": "CONTEXT_TOO_LARGE",
+                "context_chars": len(context_json), "max_input_chars": limits["max_input_chars"],
+            })
         raise GenerationError("CONTEXT_TOO_LARGE", f"assembled generation context exceeds max_input_chars ({limits['max_input_chars']})")
     context_hash = hashlib.sha256(context_json.encode("utf-8")).hexdigest()
     run_id = core._id("grun")
