@@ -14,7 +14,7 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src ./src
 
-RUN apt-get update && apt-get install -y --no-install-recommends passwd \
+RUN apt-get update && apt-get install -y --no-install-recommends passwd libatomic1 \
     && python -m pip install --no-cache-dir ".[browser]" \
     && python -m playwright install --with-deps chromium \
     && groupadd --gid 10001 reviewers \
