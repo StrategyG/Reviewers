@@ -239,7 +239,7 @@ def submit_generated_document(
         if not task:
             raise ValueError("generation task not found")
         if task["status"] not in {"AWAITING_HOST_OUTPUT", "RUNNING"}:
-            raise ValueError("generation task is not ready to persist output")
+            raise ValueError("generation task is not awaiting output or in RUNNING state")
         task_base = task["base_revision_id"] if "base_revision_id" in task.keys() else None
         expected_base = expected_base_revision_id or task_base
         code = task["document_code"]
