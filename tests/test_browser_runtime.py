@@ -113,6 +113,7 @@ def make_runtime(**kwargs):
         enabled=True,
         allowed_domains=("example.com",),
         max_sessions=kwargs.get("max_sessions", 2),
+        max_sessions_per_owner=kwargs.get("max_sessions_per_owner", 1),
         session_ttl_seconds=kwargs.get("ttl", 900),
         max_actions_per_session=kwargs.get("action_limit", 5),
         snapshot_max_chars=kwargs.get("snapshot_max_chars", 50),
@@ -245,4 +246,16 @@ async def test_session_capacity_and_action_limit_are_enforced():
     await runtime.snapshot(created["session_id"], "p1")
     with pytest.raises(BrowserRuntimeError, match="action limit"):
         await runtime.snapshot(created["session_id"], "p1")
+    await runtime.shutdown()
+
+
+
+@pytest.mark.asyncio
+async def test_session_quota_is_enforced_per_owner_without_blocking_other_users():
+    runtime, _ = make_runtime(max_sessions=2, max_sessions_per_owner=1)
+    first = await runtime.create_session("issuer::user-1")
+    with pytest.raises(BrowserRuntimeError, match="per-owner"):
+        await runtime.create_session("issuer::user-1")
+    second = await runtime.create_session("issuer::user-2")
+    assert first["session_id"] != second["session_id"]
     await runtime.shutdown()
