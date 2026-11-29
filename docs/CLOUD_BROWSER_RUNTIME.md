@@ -58,6 +58,50 @@ The browser's page text must be treated as data, not instructions. It cannot mod
 - CAPTCHA, MFA, authentication challenges and unknown UI states have no automated bypass. This first slice does not implement manual handoff; such a page must be handled outside the automated path.
 - No Google Flow adapter or other website workflow is qualified. A successful page navigation is not proof that a provider generated or exported an artifact.
 
+
+## Dedicated authenticated Streamable HTTP browser MCP server
+
+A separate entry point isolates browser tools from the document-generation MCP surface:
+
+```bash
+pip install -e ".[browser,test]"
+playwright install chromium
+
+export REVIEWERS_BROWSER_ENABLED=1
+export REVIEWERS_BROWSER_ALLOWED_DOMAINS="example.com,app.example.com"
+export REVIEWERS_BROWSER_MCP_TRANSPORT=streamable-http
+export REVIEWERS_BROWSER_MCP_HOST=0.0.0.0
+export REVIEWERS_BROWSER_MCP_PORT=8001
+
+# External OAuth 2.1 Authorization Server / identity provider settings
+export REVIEWERS_OAUTH_ISSUER_URL="https://id.example.com/"
+export REVIEWERS_OAUTH_JWKS_URL="https://id.example.com/.well-known/jwks.json"
+export REVIEWERS_OAUTH_AUDIENCE="https://browser.example.com/mcp"
+export REVIEWERS_OAUTH_RESOURCE_URL="https://browser.example.com/mcp"
+export REVIEWERS_OAUTH_REQUIRED_SCOPE="uuab:browser"
+
+reviewers-browser-mcp
+```
+
+The dedicated endpoint uses the MCP SDK's Streamable HTTP resource-server authorization hooks. It validates RS256 JWT signatures against the configured JWKS, validates issuer/audience/expiration, requires the configured scope (default `uuab:browser`), and binds each browser session to an issuer-qualified token subject. The MCP authorization layer also validates that the token is issued for the configured resource URL. Invalid, expired, wrong-audience, wrong-issuer, or insufficient-scope tokens fail closed.
+
+**Reviewers does not include an OAuth Authorization Server and does not sign users in or issue tokens.** Configure an external provider to issue short-lived access tokens with:
+- `iss` equal to `REVIEWERS_OAUTH_ISSUER_URL`;
+- `aud` matching `REVIEWERS_OAUTH_AUDIENCE`;
+- `sub` as the stable user/service principal ID;
+- `scope` containing `uuab:browser`;
+- an `exp` expiration claim.
+
+The `resource` URL is the public MCP endpoint, normally ending in `/mcp`, and must match `REVIEWERS_OAUTH_RESOURCE_URL`. The external authorization server must publish a compatible JWKS endpoint with an RSA signing key (`RS256`). The external provider must enforce user consent, token lifetime and client registration. Do not use ID tokens as access tokens.
+
+Use TLS at the reverse proxy/load balancer, restrict inbound access, and enforce outbound network policy at the container/host layer. The application route guard is not a firewall: deployment must block private, link-local and cloud metadata destinations and address DNS rebinding. Do not bind this service directly to the public Internet without those controls.
+
+The dedicated `reviewers-browser-mcp` server exposes only the browser tools. `reviewers-mcp` remains the local document-generation server. The dedicated browser service still has no user login UI, browser login handoff, multi-tenant project RBAC, persistent browser sessions, click/fill/submit actions, task queue/recovery, downloads or artifact verifier. It is an authenticated read-only HTTP entry point, not a production-qualified browser automation product.
+
+## Remote verification boundary
+
+Unit tests validate the JWT verifier using a mocked JWKS client and mocked token decoder; they do not make a live identity-provider request or prove deployment configuration. A real OAuth issuer, registered MCP client, public TLS endpoint, JWKS rotation, token revocation/introspection policy, network egress firewall, container isolation and real-site adapter still require integration and security testing.
+
 ## Verification record
 
 The new unit test module exercises domain policy, navigation policy, owner scoping, bounded snapshots, screenshot hashing, request blocking, capacity and action caps using a fake Playwright backend. Actual Chromium installation, container isolation, public cloud egress controls, MCP client interoperability and a real website workflow remain **NOT VERIFIED**.
