@@ -25,7 +25,6 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 | W14 Evaluation | gold corpus, quality/cost/latency, regression | reproducible benchmark |
 | W15 Deployment | packaging, migration, rollback, readiness | explicit independent GO/NO-GO |
 | W16 UACE/UUAB | Native agent connections and Reviewers-owned browser automation | Initial Playwright runtime, scoped ephemeral sessions, domain/network policy, UI state detection, OAuth/JWKS resource-server code and hardened CI Chromium smoke test are implemented; connection registry, native adapters, durable tasks, login handoff, UI actions, artifact pipeline, cloud deployment and site qualification remain open. Exit gate: full client/adapter E2E, browser isolation/security, artifact verification, site-policy and operational approval. |
-| W16 UACE/UUAB | Native agent connections and Reviewers-owned browser automation | Initial Playwright runtime, scoped ephemeral sessions, domain/network policy, UI state detection, OAuth/JWKS resource-server code and hardened CI Chromium smoke test are implemented; connection registry, native adapters, durable tasks, login handoff, UI actions, artifact pipeline, cloud deployment and site qualification remain open. Exit gate: full client/adapter E2E, browser isolation/security, artifact verification, site-policy and operational approval. |
 
 
 ## Autonomy modes
