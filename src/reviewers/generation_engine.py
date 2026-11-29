@@ -462,6 +462,9 @@ async def _run_provider(run: dict[str, Any]) -> dict[str, Any]:
     for attempt in range(1, run["max_attempts"] + 1):
         _set_run(run["id"], run["project_id"], status="RUNNING", attempt_count=attempt,
                  checkpoint={"stage": "PROVIDER_CALL", "attempt": attempt, "max_attempts": run["max_attempts"]})
+        with connect() as conn:
+            conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id=? AND project_id=? AND status IN ('QUEUED','RUNNING')",
+                         (run["generation_task_id"], run["project_id"]))
         try:
             response = await asyncio.wait_for(provider.generate(provider_request), timeout=limits["timeout_seconds"])
             if not isinstance(response, ProviderResponse):
@@ -574,6 +577,9 @@ async def start_generation(project_id: str, plan_id: str, document_code: str, *,
         return result
 
     if mode == "DETERMINISTIC_ONLY":
+        with connect() as conn:
+            conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id=? AND project_id=? AND status='QUEUED'",
+                         (run["generation_task_id"], project_id))
         try:
             content, rendered_format = _render_deterministic(operation, input_data, template, fmt)
             if rendered_format != fmt:
