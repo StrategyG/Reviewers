@@ -208,6 +208,13 @@ class BrowserRuntime:
                     await route.continue_()
 
                 await context.route("**/*", guard_request)
+
+                # WebSockets are blocked in this first read-only slice. HTTP route
+                # interception does not cover WebSocket upgrades.
+                async def deny_websocket(websocket):
+                    await websocket.close(code=1008, reason="WebSocket disabled by browser policy")
+
+                await context.route_web_socket("**/*", deny_websocket)
             except Exception:
                 await browser.close()
                 raise
