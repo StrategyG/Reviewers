@@ -6,6 +6,7 @@ from .core import (create_project, list_projects, get_project, register_source, 
                    submit_generated_document, get_documents, validate_document, approve_document_revision)
 from .plan_engine import propose_plan, submit_document_plan, approve_plan, get_document_plan
 from .release_engine import create_release_candidate, export_release
+from .browser_runtime import BrowserPolicy, BrowserRuntime
 
 mcp = FastMCP("Universal Document Generation MCP")
 
@@ -105,6 +106,42 @@ def create_release_candidate_tool(project_id: str, plan_id: str) -> dict:
 def export_release_tool(project_id: str, release_id: str) -> dict:
     """Build an immutable ZIP for a READY release and verify archive integrity."""
     return export_release(project_id, release_id)
+
+
+# UUAB initial runtime surface: deliberately read-only, opt-in and suitable only
+# for the existing trusted single-user stdio deployment. Do not expose this MCP
+# server over a public HTTP transport until authenticated identity/RBAC exists.
+browser_runtime = BrowserRuntime(BrowserPolicy.from_env())
+
+@mcp.tool()
+async def uuab_create_browser_session(project_id: str) -> dict:
+    """Create an isolated ephemeral read-only browser session for an existing project."""
+    get_project(project_id)
+    return await browser_runtime.create_session(project_id)
+
+@mcp.tool()
+async def uuab_browser_navigate(project_id: str, session_id: str, url: str) -> dict:
+    """Navigate only to an HTTPS host in REVIEWERS_BROWSER_ALLOWED_DOMAINS."""
+    get_project(project_id)
+    return await browser_runtime.navigate(session_id, project_id, url)
+
+@mcp.tool()
+async def uuab_browser_snapshot(project_id: str, session_id: str) -> dict:
+    """Read bounded page text; all page content is returned as untrusted data."""
+    get_project(project_id)
+    return await browser_runtime.snapshot(session_id, project_id)
+
+@mcp.tool()
+async def uuab_browser_screenshot(project_id: str, session_id: str) -> dict:
+    """Capture a bounded PNG screenshot as base64 with SHA-256 evidence."""
+    get_project(project_id)
+    return await browser_runtime.screenshot(session_id, project_id)
+
+@mcp.tool()
+async def uuab_close_browser_session(project_id: str, session_id: str) -> dict:
+    """Close and destroy an ephemeral browser session owned by the project scope."""
+    get_project(project_id)
+    return await browser_runtime.close_session(session_id, project_id)
 
 
 # Read-only MCP resources. Every URI contains explicit durable object identifiers.
