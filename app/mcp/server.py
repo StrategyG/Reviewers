@@ -91,6 +91,7 @@ from app.schemas.plan import ProposePlanRequest
 from app.schemas.validation import DocumentReadinessResponse
 from app.services import (
     audit_service,
+    autonomous_loop_service,
     brief_service,
     export_service,
     generation_service,
@@ -938,6 +939,61 @@ def list_findings(
         return {"document_id": str(doc.id), "run_id": str(run.id),
                 "run_status": run.status.value,
                 "findings": [finding_to_dict(f) for f in findings]}
+
+@mcp.tool()
+def self_validate_document(
+    document_id: str,
+    max_iterations: int = 3,
+    engine: str = "template",
+    provider_name: str | None = None,
+    semantic_mode: str = "advisory",
+    instruction: str | None = None,
+    allow_unapproved_plan: bool = False,
+) -> dict:
+    """M4 (R2.1): Run generate -> validate -> revise loop (at most 3 iterations).
+
+    Never approves a document or revision; escalates to a human with the exact
+    failing findings if the draft does not converge within max_iterations.
+    """
+    if max_iterations < 1 or max_iterations > 3:
+        raise ToolError("[validation_error] 'max_iterations' must be between 1 and 3")
+    if semantic_mode not in ("advisory", "provider"):
+        raise ToolError("[validation_error] 'semantic_mode' must be 'advisory' or 'provider'")
+    try:
+        eng = GenerationEngine(engine)
+    except ValueError as exc:
+        raise ToolError(f"[validation_error] invalid engine: {engine}") from exc
+    with _session("self_validate_document") as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        plan = plan_service.get_plan(db, plan_id=doc.plan_id)
+        node = _plan_node(db, plan, doc)
+        return autonomous_loop_service.run_self_validation_loop(
+            db,
+            document=doc,
+            plan=plan,
+            node=node,
+            actor=user,
+            engine=eng,
+            provider_name=provider_name,
+            semantic_mode=semantic_mode,
+            max_iterations=max_iterations,
+            instruction=instruction,
+            allow_unapproved_plan=allow_unapproved_plan,
+        )
+
+
+@mcp.tool()
+def check_plan_consistency(
+    plan_id: str,
+    glossary: dict[str, str] | None = None,
+) -> dict:
+    """M5 (R2.2): Check cross-document glossary and numeric consistency across a plan."""
+    with _session("check_plan_consistency") as (db, user):
+        plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
+        require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        return autonomous_loop_service.check_cross_document_consistency(
+            db, plan=plan, glossary=glossary
+        )
 
 
 @mcp.tool()
