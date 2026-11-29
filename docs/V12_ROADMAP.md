@@ -23,6 +23,7 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 | W12 Security/governance | identity, RBAC, isolation, prompt injection, path/ZIP safety, privacy | security tests and risk review |
 | W13 Operations | observability, SLOs, backup/restore, scaling, runbooks | load/recovery evidence |
 | W14 Evaluation | gold corpus, quality/cost/latency, regression | reproducible benchmark |
+| W16 UACE/UUAB | Native agent connections and Reviewers-owned browser automation | Authenticated connection profiles, API/A2A/MCP adapters, capability discovery, isolated browser sessions/workers, site adapters, human handoff, task lifecycle, artifact verification, evidence and site-specific qualification | Connection/interoperability tests; browser isolation/security tests; real site-specific end-to-end artifact test; policy and operations approval |
 | W15 Deployment | packaging, migration, rollback, readiness | explicit independent GO/NO-GO |
 
 ## Autonomy modes
@@ -97,3 +98,23 @@ A dedicated workstream now covers **Universal Agent Connection Engine (UACE)** a
 Detailed design and acceptance criteria: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md).
 
 Do not equate browser UI automation with native A2A. Do not claim access to ChatGPT's internal Cloud Browser. The feature remains PLANNED / NOT IMPLEMENTED.
+
+
+## W16 — Universal Agent Connection & Cloud Browser Bridge (UACE/UUAB)
+**ADOPTED V12 WORKSTREAM — PLANNED IMPLEMENTATION**
+
+W16 is an official V12 delivery workstream. It is not an optional draft. Its deliverables are:
+- Native API/A2A/MCP connection adapters and versioned capability contracts.
+- Connection registry, authenticated caller identity, authorization, health, trust and revocation.
+- Reviewers-owned isolated cloud-browser runtime and session lifecycle.
+- UI Agent Bridge with site-specific adapters, UI-state detection, action/domain allowlists and explicit user handoff.
+- Async browser task lifecycle integrated with the executable task DAG and real worker engine.
+- Artifact collector/verifier, task-bound evidence, audit, retry/recovery and result return to the MCP client.
+- Security, privacy, site-policy, observability, concurrency and operational controls.
+- Qualification of one specific target website/workflow at a time; Google Flow is a candidate subject to feasibility, authorization and applicable policy.
+
+**Dependencies:** W2 Planner, W4 Orchestrator, W6 Provider Gateway/adapter contracts, W11 MCP/integrations, W12 Security, W13 Operations and W8 Independent QC.
+
+**Exit gate:** one compatible MCP client submits an authorized task; Reviewers selects a qualified connection; a real adapter/isolated browser worker executes; task state, artifact and evidence persist; artifact verification passes; status is returned to the client; security and site-policy tests pass. CAPTCHA/MFA/unknown state must stop for human intervention, never be bypassed.
+
+This workstream uses Reviewers-owned browser infrastructure. It does not expose ChatGPT internal Cloud Browser. UI automation is not native A2A. W16 is adopted in the V12 roadmap but remains **NOT IMPLEMENTED / NOT SITE-QUALIFIED** until its exit gate passes.
