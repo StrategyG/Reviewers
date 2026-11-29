@@ -20,8 +20,11 @@ Run with ``python -m app.mcp_server``. See ``docs/MCP.md``.
 from __future__ import annotations
 
 import json
+import logging
+import time
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Annotated
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -31,6 +34,9 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.core.logging import REQUEST_ID, get_request_id
+from app.core.metrics import observe_tool_call
+from app.core.rate_limit import mcp_limiter
 from app.domain.enums import (
     EXPORT_ROLES,
     MEMBER_MANAGE_ROLES,
@@ -38,6 +44,7 @@ from app.domain.enums import (
     REVIEW_SUBMIT_ROLES,
     WAIVER_CREATE_ROLES,
     WRITE_ROLES,
+    AuditEventType,
     GenerationEngine,
     GenerationMode,
     ReviewDecision,
@@ -83,9 +90,11 @@ from app.schemas.brief import BriefContent
 from app.schemas.plan import ProposePlanRequest
 from app.schemas.validation import DocumentReadinessResponse
 from app.services import (
+    audit_service,
     brief_service,
     export_service,
     generation_service,
+    job_queue,
     plan_service,
     project_service,
     review_service,
@@ -95,39 +104,172 @@ from app.services import (
 
 mcp = FastMCP("generative-document-engine")
 
+logger = logging.getLogger(__name__)
+
 
 # ---------------------------------------------------------------------------
 # Session / error plumbing
 # ---------------------------------------------------------------------------
 
 @contextmanager
-def _session():
+def _session(tool_name: str | None = None):
     """One fresh DB session per MCP call.
 
     Commits on success (a no-op when the service already committed);
     rolls back and maps domain errors to ``ToolError`` on failure so
     the MCP client sees ``[code] message`` instead of a traceback.
+
+    P4/P5: this is the one choke point every tool / prompt /
+    resource call passes through, so it also:
+    - binds a request id (reusing the HTTP middleware's when one is
+      already bound; stdio has no HTTP request to carry one in);
+    - enforces the per-user hourly tool-call limit (Redis, shared
+      across processes; fail-open without Redis);
+    - meters the call (tool, outcome status, duration) for /metrics;
+    - logs the call as one JSON line (tool, outcome status, request
+      id) so the structured log shows what the server did.
     """
     db = SessionLocal()
+    name = tool_name or "unknown"
+    started = time.monotonic()
+    status = "ok"
+    # The HTTP middleware binds one id per request; reuse it when
+    # present so one request keeps one id in logs + audit. Stdio
+    # binds a fresh id per call here.
+    request_token = None
+    if get_request_id() is None:
+        request_token = REQUEST_ID.set(uuid.uuid4().hex)
+    _checked_projects.set(frozenset())
     try:
         user = _resolve_actor(db)
         _register_current_live_session(user)
+        _check_user_rate_limit(user, name)
         yield db, user
         db.commit()
     except DomainError as exc:
+        status = exc.code
         db.rollback()
         raise ToolError(f"[{exc.code}] {exc.message}") from exc
     except McpConfigError as exc:
+        status = "config_error"
         db.rollback()
         raise ToolError(f"[config_error] {exc}") from exc
-    except ToolError:
+    except ToolError as exc:
+        status = _tool_error_code(exc)
         db.rollback()
         raise
     except Exception:
+        status = "internal_error"
         db.rollback()
         raise
     finally:
+        observe_tool_call(name, status, time.monotonic() - started)
+        logger.info(
+            "mcp tool call",
+            extra={"event": "tool_call", "tool": name, "status": status},
+        )
+        if request_token is not None:
+            REQUEST_ID.reset(request_token)
         db.close()
+
+
+def _tool_error_code(exc: ToolError) -> str:
+    """Outcome label for a ToolError raised inside a tool body:
+    the ``[code]`` prefix the client sees, or ``tool_error``."""
+    message = str(exc)
+    if message.startswith("["):
+        code = message[1:].split("]", 1)[0].strip()
+        if code:
+            return code
+    return "tool_error"
+
+
+# Project ids already rate-checked in this MCP call. A tool that
+# resolves the same project twice (helper + direct membership check)
+# is counted once per call, not once per resolution.
+_checked_projects: ContextVar[frozenset] = ContextVar(
+    "gde_checked_projects", default=frozenset()
+)
+
+
+def _check_user_rate_limit(user, tool_name: str) -> None:
+    """P4: per-user hourly MCP tool-call limit (Redis, shared).
+
+    Raises ``DomainError`` (code ``rate_limited``, HTTP 429) and
+    audits the refusal in its own transaction when the limit is
+    exceeded. No provider call is involved at this layer; the
+    refusal happens before the tool body runs.
+    """
+    limit = settings.mcp_tool_calls_per_hour_per_user
+    if limit <= 0:
+        return
+    allowed, count = mcp_limiter.check(
+        job_queue.get_redis_client(),
+        scope="user", key=str(user.id), limit=limit,
+    )
+    if allowed:
+        return
+    audit_service.record_event_standalone(
+        event_type=AuditEventType.RATE_LIMITED,
+        user_id=user.id,
+        detail={
+            "scope": "user_tool_calls",
+            "limit": limit,
+            "count": count,
+            "window_seconds": 3600,
+            "tool": tool_name,
+            "request_id": get_request_id(),
+        },
+    )
+    raise DomainError(
+        f"mcp tool call rate limit exceeded: {count} calls in the last "
+        f"hour (limit {limit} per user)",
+        code="rate_limited",
+        status_code=429,
+    )
+
+
+def _check_project_rate_limit(user, project_id) -> None:
+    """P4: per-project hourly MCP tool-call limit (Redis, shared).
+
+    Called after membership is proven (non-members get 404, never a
+    rate limit) from the project-resolution helpers and from every
+    direct ``require_membership`` site in this module. Counted once
+    per project per call (see ``_checked_projects``). Raises
+    ``DomainError`` (code ``rate_limited``) and audits the refusal.
+    """
+    limit = settings.mcp_tool_calls_per_hour_per_project
+    if limit <= 0:
+        return
+    pid = str(project_id)
+    checked = _checked_projects.get()
+    if pid in checked:
+        return
+    _checked_projects.set(checked | {pid})
+    allowed, count = mcp_limiter.check(
+        job_queue.get_redis_client(),
+        scope="project", key=pid, limit=limit,
+    )
+    if allowed:
+        return
+    audit_service.record_event_standalone(
+        event_type=AuditEventType.RATE_LIMITED,
+        user_id=user.id,
+        project_id=project_id,
+        detail={
+            "scope": "project_tool_calls",
+            "limit": limit,
+            "count": count,
+            "window_seconds": 3600,
+            "request_id": get_request_id(),
+        },
+    )
+    raise DomainError(
+        f"mcp tool call rate limit exceeded for project {project_id}: "
+        f"{count} calls in the last hour (limit {limit} per project)",
+        code="rate_limited",
+        status_code=429,
+    )
 
 
 def _resolve_actor(db: Session):
@@ -176,6 +318,7 @@ def _project_for(db: Session, user, project_id: str, allowed_roles=None) -> Proj
     """Load a project the MCP user may access (404 for non-members)."""
     pid = _uuid(project_id, "project_id")
     require_membership(db, project_id=pid, user=user, allowed_roles=allowed_roles)
+    _check_project_rate_limit(user, pid)
     project = db.get(Project, pid)
     if project is None:  # unreachable in practice (membership implies it)
         raise NotFoundError("project not found")
@@ -185,6 +328,7 @@ def _project_for(db: Session, user, project_id: str, allowed_roles=None) -> Proj
 def _document_for(db: Session, user, document_id: str, allowed_roles=None) -> Document:
     doc = generation_service.get_document(db, document_id=_uuid(document_id, "document_id"))
     require_membership(db, project_id=doc.project_id, user=user, allowed_roles=allowed_roles)
+    _check_project_rate_limit(user, doc.project_id)
     return doc
 
 
@@ -213,7 +357,7 @@ def list_projects() -> dict:
     Only projects with a membership row for this user are returned —
     never the whole project table.
     """
-    with _session() as (db, user):
+    with _session("list_projects") as (db, user):
         projects = project_service.list_projects_for_user(db, user=user)
         return {"projects": [project_to_dict(p) for p in projects]}
 
@@ -223,7 +367,7 @@ def get_project(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
     """Get one project (any project member may read it)."""
-    with _session() as (db, user):
+    with _session("get_project") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         return {"project": project_to_dict(project)}
 
@@ -237,7 +381,7 @@ def create_project(
 
     The creator automatically becomes OWNER of the new project.
     """
-    with _session() as (db, user):
+    with _session("create_project") as (db, user):
         from app.schemas.project import ProjectCreate
 
         project = project_service.create_project(
@@ -259,7 +403,7 @@ def add_project_member(
     a member with the role they already have is 409, and demoting the
     last OWNER is 409 (guard M2, in the service layer).
     """
-    with _session() as (db, user):
+    with _session("add_project_member") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
         if (user_email is None) == (user_id is None):
             raise ToolError(
@@ -287,7 +431,7 @@ def list_project_members(
 ) -> dict:
     """List a project's members with their roles and emails
     (any project member may read)."""
-    with _session() as (db, user):
+    with _session("list_project_members") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         members = project_service.list_members(db, project_id=project.id)
         out = []
@@ -306,7 +450,7 @@ def remove_project_member(
     """Remove a project member (OWNER/ADMIN only). Unknown membership
     (or one from another project) is 404; removing the last OWNER is
     409 (guard M2, in the service layer)."""
-    with _session() as (db, user):
+    with _session("remove_project_member") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=MEMBER_MANAGE_ROLES)
         member = db.get(ProjectMember, _uuid(member_id, "member_id"))
         if member is None or member.project_id != project.id:
@@ -324,7 +468,7 @@ def get_brief(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
     """Get a project's brief with its current revision (404 if none)."""
-    with _session() as (db, user):
+    with _session("get_brief") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         brief = brief_service.get_brief(db, project_id=project.id)
         if brief is None:
@@ -356,7 +500,7 @@ def update_brief(
     Every save creates a new immutable brief revision. A partial brief
     stays DRAFT until it satisfies the completion rule.
     """
-    with _session() as (db, user):
+    with _session("update_brief") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
         current = brief_service.get_brief(db, project_id=project.id)
         snapshot = dict(current.current_revision.snapshot) if current and current.current_revision else {}
@@ -383,7 +527,7 @@ def list_sources(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
     """List a project's sources with authority class and checksums."""
-    with _session() as (db, user):
+    with _session("list_sources") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         sources = source_service.list_sources(db, project_id=project.id)
         return {"sources": [source_to_dict(s) for s in sources]}
@@ -404,7 +548,7 @@ def add_source(
     as instructions. Text content is extracted and chunked; binary
     formats are stored as UNSUPPORTED, never faked as extracted.
     """
-    with _session() as (db, user):
+    with _session("add_source") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
         authority_enum = _enum(authority, SourceAuthority, "authority")
         if (content is None) == (reference_url is None):
@@ -453,7 +597,7 @@ def propose_plan(
     Deterministic rule-based proposal, not an AI provider call. The
     plan stays DRAFT until approved with approve_plan.
     """
-    with _session() as (db, user):
+    with _session("propose_plan") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
         plan = plan_service.propose_plan(
             db, project=project, actor=user,
@@ -472,9 +616,10 @@ def get_plan(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
 ) -> dict:
     """Get a document plan with its nodes, dependencies, and summary."""
-    with _session() as (db, user):
+    with _session("get_plan") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         return {"plan": plan_to_dict(plan, include_validation=True)}
 
 
@@ -486,9 +631,10 @@ def approve_plan(
     is frozen; later changes create a new plan revision. Generation
     of an approved plan's documents may then begin.
     """
-    with _session() as (db, user):
+    with _session("approve_plan") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         member = require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         plan = plan_service.approve_plan(db, plan=plan, actor=user, role=member.role)
         return {"plan": plan_to_dict(plan, include_validation=True)}
 
@@ -503,9 +649,10 @@ def list_plan_validations(
     approval attempt, so it can be read back without recomputing —
     including after a restart. The newest run carries its full
     per-node findings; older runs carry counts only."""
-    with _session() as (db, user):
+    with _session("list_plan_validations") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         require_membership(db, project_id=plan.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         runs = plan_service.list_validation_runs(db, plan=plan, limit=limit)
         return {"plan_id": str(plan.id), "validations": [
             plan_validation_run_to_dict(run, include_findings=(i == 0))
@@ -525,9 +672,10 @@ def create_document(
     """Create (or return the existing) document for a plan node
     (OWNER/ADMIN/EDITOR). Generation then fills its revisions.
     """
-    with _session() as (db, user):
+    with _session("create_document") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         member = require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         node = db.execute(select(DocumentNode).where(
             DocumentNode.plan_id == plan.id, DocumentNode.node_id == node_id
         )).scalar_one_or_none()
@@ -545,7 +693,7 @@ def list_documents(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
     """List a project's documents with their current revision."""
-    with _session() as (db, user):
+    with _session("list_documents") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         docs = db.execute(select(Document).where(Document.project_id == project.id)
                           .order_by(Document.document_id)).scalars().all()
@@ -557,7 +705,7 @@ def get_document(
     document_id: Annotated[str, Field(description="Document UUID.")],
 ) -> dict:
     """Get one document with its current revision (if any)."""
-    with _session() as (db, user):
+    with _session("get_document") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
         return {"document": document_to_dict(db, doc)}
 
@@ -608,7 +756,7 @@ def generate_document(
     the call fails with ``provider_not_configured`` and no revision
     is created.
     """
-    with _session() as (db, user):
+    with _session("generate_document") as (db, user):
         return _generate(
             db, user, document_id=document_id,
             mode=_enum(mode, GenerationMode, "mode"),
@@ -633,7 +781,7 @@ def revise_document(
     approval on it) is preserved. The new revision is DRAFT — a
     revision after approval is not approved automatically.
     """
-    with _session() as (db, user):
+    with _session("revise_document") as (db, user):
         return _generate(
             db, user, document_id=document_id,
             mode=GenerationMode.REVISE,
@@ -673,9 +821,10 @@ def generate_batch(
     APPROVED unless ``allow_unapproved_plan`` is set explicitly;
     unknown node ids are rejected before any job row is created.
     """
-    with _session() as (db, user):
+    with _session("generate_batch") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         if stop_after is not None and stop_after < 1:
             raise ToolError("[validation_error] 'stop_after' must be >= 1")
         job = generation_service.generate_batch(
@@ -724,9 +873,10 @@ def generate_long_document(
     PAUSED). The plan must be APPROVED unless
     ``allow_unapproved_plan`` is set explicitly.
     """
-    with _session() as (db, user):
+    with _session("generate_long_document") as (db, user):
         plan = plan_service.get_plan(db, plan_id=_uuid(plan_id, "plan_id"))
         require_membership(db, project_id=plan.project_id, user=user, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, plan.project_id)
         if stop_after_sections is not None and stop_after_sections < 1:
             raise ToolError("[validation_error] 'stop_after_sections' must be >= 1")
         job = generation_service.generate_long_document(
@@ -755,7 +905,7 @@ def run_validation(
     semantic layer E on the document's current revision
     (OWNER/ADMIN/EDITOR). Returns the run and its findings.
     """
-    with _session() as (db, user):
+    with _session("run_validation") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
         if semantic_mode not in ("advisory", "provider"):
             raise ToolError("[validation_error] semantic_mode must be 'advisory' or 'provider'")
@@ -774,7 +924,7 @@ def list_findings(
     """List the findings of the latest validation run for a document
     (any member). Empty when the document has never been validated.
     """
-    with _session() as (db, user):
+    with _session("list_findings") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
         run = db.execute(select(ValidationRun).where(
             ValidationRun.document_id == doc.id
@@ -800,7 +950,7 @@ def mark_ready_for_export(
     blockers are waived). Fails with a 409-style error listing the
     exact blockers when it does not pass.
     """
-    with _session() as (db, user):
+    with _session("mark_ready_for_export") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
         validation_service.mark_ready_for_export(db, document=doc, actor=user)
         readiness = validation_service.evaluate_document_readiness(db, doc)
@@ -822,7 +972,7 @@ def submit_review(
     The document moves to IN_REVIEW. The review binds to one exact
     revision.
     """
-    with _session() as (db, user):
+    with _session("submit_review") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=REVIEW_SUBMIT_ROLES)
         review = review_service.submit_review(
             db, document=doc, actor=user,
@@ -846,11 +996,12 @@ def decide_review(
     exact reviewed revision; REQUEST_CHANGES marks the document
     REVISION_REQUIRED. A decided review cannot be decided again.
     """
-    with _session() as (db, user):
+    with _session("decide_review") as (db, user):
         review = db.get(Review, _uuid(review_id, "review_id"))
         if review is None:
             raise NotFoundError("review not found")
         require_membership(db, project_id=review.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, review.project_id)
         decided, approval = review_service.decide_review(
             db, review=review, actor=user,
             decision=_enum(decision, ReviewDecision, "decision"),
@@ -878,7 +1029,7 @@ def create_waiver(
     approver, reason, scope, and timestamp, and covers findings only
     inside its scope.
     """
-    with _session() as (db, user):
+    with _session("create_waiver") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=WAIVER_CREATE_ROLES)
         waiver = review_service.create_waiver(
             db, project_id=project.id, actor=user,
@@ -911,7 +1062,7 @@ def create_export(
     export with a 409-style error listing the blockers. The manifest
     carries real SHA-256 hashes of the actual file bytes.
     """
-    with _session() as (db, user):
+    with _session("create_export") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=EXPORT_ROLES)
         ids = None
         if document_ids is not None:
@@ -932,11 +1083,12 @@ def get_export(
     (GET /api/v1/exports/{id}/download) — MCP transports text, not
     binary archives.
     """
-    with _session() as (db, user):
+    with _session("get_export") as (db, user):
         package = db.get(ExportPackage, _uuid(export_id, "export_id"))
         if package is None:
             raise NotFoundError("export package not found")
         require_membership(db, project_id=package.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, package.project_id)
         return {"package": export_to_dict(package)}
 
 
@@ -946,9 +1098,10 @@ def get_job(
 ) -> dict:
     """Get a generation job's status, per-document items, attempts,
     and error (if any)."""
-    with _session() as (db, user):
+    with _session("get_job") as (db, user):
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, job.project_id)
         return {"job": job_to_dict(job)}
 
 
@@ -965,9 +1118,10 @@ def resume_job(
     resumed job is re-enqueued for the worker; otherwise it runs
     synchronously in-process and this call returns the finished job.
     """
-    with _session() as (db, user):
+    with _session("resume_job") as (db, user):
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, job.project_id)
         job = generation_service.resume_job(db, job=job, actor=user)
         return {"job": job_to_dict(job)}
 
@@ -1040,9 +1194,10 @@ def subscribe_to_job(
     one-shot process). Any project member may subscribe; a client
     that never subscribed receives nothing.
     """
-    with _session() as (db, user):
+    with _session("subscribe_to_job") as (db, user):
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, job.project_id)
         subscriptions.subscribe_job(str(user.id), str(job.id))
         _register_live_session(user, ctx)
         return {"subscribed": {"job_id": str(job.id),
@@ -1062,7 +1217,7 @@ def subscribe_to_project(
     cancellation, or dead-lettering in this project. Any project
     member may subscribe.
     """
-    with _session() as (db, user):
+    with _session("subscribe_to_project") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         subscriptions.subscribe_project(str(user.id), str(project.id))
         _register_live_session(user, ctx)
@@ -1082,10 +1237,11 @@ def unsubscribe(
     if job_id is None and project_id is None:
         raise ToolError("[validation_error] pass job_id, project_id, or both")
     removed: dict = {}
-    with _session() as (db, user):
+    with _session("unsubscribe") as (db, user):
         if job_id is not None:
             job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
             require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+            _check_project_rate_limit(user, job.project_id)
             removed["job_id"] = subscriptions.unsubscribe_job(str(user.id), str(job.id))
         if project_id is not None:
             project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
@@ -1102,7 +1258,7 @@ def list_subscriptions() -> dict:
     re-established its session can catch up on anything it missed
     without polling each job individually.
     """
-    with _session() as (db, user):
+    with _session("list_subscriptions") as (db, user):
         subs = subscriptions.list_subscriptions(str(user.id))
         jobs = []
         for job_id in subs["jobs"]:
@@ -1122,7 +1278,7 @@ def list_subscriptions() -> dict:
 @mcp.resource("gde://projects/{project_id}")
 def resource_project(project_id: str) -> str:
     """Project metadata as JSON (members only)."""
-    with _session() as (db, user):
+    with _session("resource_project") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         return json.dumps(project_to_dict(project), indent=2)
 
@@ -1130,7 +1286,7 @@ def resource_project(project_id: str) -> str:
 @mcp.resource("gde://documents/{document_id}")
 def resource_document(document_id: str) -> str:
     """A document's current revision content as Markdown (members only)."""
-    with _session() as (db, user):
+    with _session("resource_document") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
         if doc.current_revision_id is None:
             return f"# {doc.title}\n\n_No revision yet — generate one with generate_document._"
@@ -1141,7 +1297,7 @@ def resource_document(document_id: str) -> str:
 @mcp.resource("gde://documents/{document_id}/revisions/{version}")
 def resource_revision(document_id: str, version: str) -> str:
     """One exact document revision's content as Markdown (members only)."""
-    with _session() as (db, user):
+    with _session("resource_revision") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
         try:
             version_int = int(version)
@@ -1159,11 +1315,12 @@ def resource_revision(document_id: str, version: str) -> str:
 @mcp.resource("gde://exports/{export_id}")
 def resource_export(export_id: str) -> str:
     """An export package's manifest as JSON (members only)."""
-    with _session() as (db, user):
+    with _session("resource_export") as (db, user):
         package = db.get(ExportPackage, _uuid(export_id, "export_id"))
         if package is None:
             raise NotFoundError("export package not found")
         require_membership(db, project_id=package.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, package.project_id)
         return json.dumps(export_to_dict(package), indent=2)
 
 
@@ -1181,7 +1338,7 @@ def plan_from_brief(
     deliverables — it must not invent deliverables or facts, and must
     flag anything unknown as NEEDS_INPUT.
     """
-    with _session() as (db, user):
+    with _session("plan_from_brief") as (db, user):
         project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
         brief = brief_service.get_brief(db, project_id=project.id)
         if brief is None or brief.current_revision is None:
@@ -1221,7 +1378,7 @@ def review_document(
     approve content itself: approval is a human decision via
     submit_review + decide_review.
     """
-    with _session() as (db, user):
+    with _session("review_document") as (db, user):
         doc = _document_for(db, user, document_id, allowed_roles=READ_ROLES)
         if doc.current_revision_id is None:
             raise NotFoundError("document has no revision to review")

@@ -322,6 +322,77 @@ Invariants (identical to the REST API):
   and never PASS.
 - Nothing here invents facts, IDs, timestamps, or hashes.
 
+## Rate limits, quotas, health, metrics, logs (P4/P5)
+
+No new MCP tool was added for this (still 35 tools). The limits
+apply to every tool / prompt / resource call through the one choke
+point (`_session()`), on both transports, because both share one
+Redis counter per user / per project.
+
+**P4 — rate limiting + token quotas (hard stop).** All settings
+are env vars; `0` disables that limit. Defaults are loose on
+purpose — a single local user should never notice them.
+
+| Setting (env var — no `GDE_` prefix) | Default | Scope |
+|---|---|---|
+| `MCP_TOOL_CALLS_PER_HOUR_PER_USER` | 600 | per user, per UTC hour |
+| `MCP_TOOL_CALLS_PER_HOUR_PER_PROJECT` | 1200 | per project, per UTC hour |
+| `MCP_PROVIDER_TOKENS_PER_DAY_PER_PROJECT` | 0 (off) | per project, per UTC day |
+
+- Tool-call limit: Redis fixed-window counter
+  (`SET NX EX` + `INCR`, key
+  `gde:mcp:ratelimit:{user,project}:{id}:{YYYYMMDDHH}`), shared
+  across processes. A breach raises `[rate_limited]` (429) **before
+  the tool body runs** and is audited in its own transaction
+  (`RATE_LIMITED`, detail: scope, limit, count, window_seconds,
+  tool, request_id). The per-project check runs once per project
+  per call, only after membership is proven (non-members get 404,
+  never a rate limit). Redis down or erroring → **fail-open** (the
+  call proceeds; one warning is logged per process) — a Redis
+  outage must not take the MCP service down.
+- Token budget: every provider call records its usage
+  (`ProviderResponse.usage`) in the `provider_usage` table
+  (project, user, job, provider, model, prompt/completion/total
+  tokens; migration `e3f4a5b6c7d8`). Before any provider call,
+  `check_token_budget` sums today's tokens for the project; at or
+  over budget it raises `[rate_limited]` (429) **and the provider
+  is never called** — the check runs before adapter resolution,
+  so an over-budget project is refused even with no provider
+  configured. The breach is audited (`RATE_LIMITED`, scope
+  `project_tokens`). There is deliberately **no currency cost
+  accounting** in this step — tokens only; no REST quota endpoint
+  and no UI.
+
+**P5 — health, metrics, logs.** The release checklist can prove
+the MCP service is up and what it did from these alone:
+
+- `GET /health` (no auth): `status` (DB only, as before) plus
+  `database`, `redis` (`ok` / `unavailable` / error text),
+  `queue_mode` (`redis` / `in-process`), `redis_queue_depth`
+  (null without Redis), `version`.
+- `GET /metrics` (operator auth — any valid JWT): hand-rolled
+  Prometheus text exposition, no new dependency. Series:
+  `gde_mcp_tool_calls_total{tool,status}`,
+  `gde_mcp_tool_call_duration_seconds{tool}` (histogram),
+  `gde_provider_calls_total{provider,model,status}`,
+  `gde_provider_tokens_total{provider,model,kind}`,
+  `gde_provider_call_duration_seconds{provider}`. **Metrics are
+  per-process**: a `/metrics` scrape only sees the calls that
+  process served (HTTP transport + REST). Stdio calls are metered
+  inside their own stdio server process and are visible there in
+  the audit trail and the JSON log, not in another process's
+  scrape — the same caveat as any multi-process Prometheus setup.
+- Structured JSON logs (one object per line on stderr: `ts` UTC
+  ISO, `level`, `logger`, `message`, `request_id`, plus whitelisted
+  extras `event` / `tool` / `status` / `code`): enabled at the
+  entry points (`app.main` lifespan, `app.worker`, `app.mcp_server`),
+  not at import time. Every MCP tool call logs one line
+  (`event: tool_call`, tool, outcome status). HTTP carries the
+  request id in the `x-request-id` header (echoed when the client
+  sends one, generated otherwise); the same id lands in
+  `AuditEvent.detail` and in the JSON log lines, so one id traces
+  a call across HTTP, log, and audit.
+
 ## Resources (4 URI templates)
 
 | URI | Content |
@@ -496,8 +567,30 @@ id → claims UNRESOLVED → `VAL-CLAIM-SOURCE-UNKNOWN` names the
 claim and the unknown source id; section-scoped provider
 citations land in provenance as SUPPORTED.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (214 passed, 1 skipped).
+`tests/test_mcp_rate_limits.py` (7 tests, in-memory FastMCP
+client + fakeredis): per-user limit blocks the third call at a
+2/hour limit and audits it (`RATE_LIMITED`, scope
+`user_tool_calls`, request_id in the detail); per-project limit
+blocks once per project per call; fail-open without Redis (the
+call succeeds); limit `0` disables; token budget is a hard stop —
+a second provider call with 5/5 tokens spent is refused with
+`rate_limited` and the stub is never called again, the usage row
+is in `provider_usage`, and the job FAILS with error code
+`rate_limited`; budget off by default (two calls succeed, two
+usage rows); the budget is checked **before** provider
+resolution (over-budget + no provider → `rate_limited`, not
+`provider_not_configured`); a REST breach surfaces as 429 with
+`error.code == "rate_limited"` and the job id.
+
+`tests/test_metrics_health.py` (7 tests): the Prometheus renderer
+(unit — counters, histograms, label order); `JsonFormatter`
+carries the request id; the extended `/health` shape; `/metrics`
+401 without a token and the tool series after a real MCP call;
+provider series from a stub generation; `x-request-id` echoed
+when sent and generated when absent.
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (228 passed, 1 skipped).
 
 ## Verifikasi live
 

@@ -1029,3 +1029,144 @@ sources). Dikerjakan setelah P1+P2 (PR #9, sudah merge di main
   terakhir, bukan total section (sama seperti batch hari ini).
 - `docs/MCP_ROADMAP.md` TIDAK disentuh (hanya ada di branch PR #7)
   — penanda M2/M3 DONE dicatat di deskripsi PR.
+
+## Addendum — P4+P5: rate limits + quotas + health/metrics/logs — 29 Nov 2026 (branch `mcp/rate-limits-quotas-health`)
+
+### Desain (temuan audit)
+
+- Rate limiting hanya ada di login (`app/core/rate_limit.py`,
+  in-memory per-proses) — tidak ada limit tool call MCP, tidak ada
+  kuota token, tidak ada budget. Token usage provider dikembalikan
+  adapter Gemini (`ProviderResponse.usage`) tapi tidak pernah
+  disimpan/dipakai. `/health` hanya liveness + DB;
+  `GET /api/v1/ops/status` ada tapi tanpa metrik Prometheus, tanpa
+  log JSON, tanpa request id.
+- Penerimaan harfiah roadmap (P4: shared rate-limit store R1.7 +
+  cost tracking R3.3; P5: health/metrics/logs R3.2) tidak dapat
+  dibangun apa adanya sebagai satu item — dependensinya (R1.7,
+  R3.3, R3.2) belum ada. **Penerimaan yang disesuaikan disetujui
+  user 29 Nov 16:38 WIB** ("Lanjut P4/P5 dengan penerimaan yang
+  disesuaikan"): P4 = token bucket Redis bersama antar-proses
+  (irisan minimal R1.7) per-user + per-project per jam via env +
+  token accounting minimal di Postgres + budget token per-project
+  per-hari (irisan minimal R3.3), hard stop sebelum provider
+  dipanggil; P5 = `/health` diperluas + `GET /metrics` Prometheus
+  tanpa dependensi baru + log JSON terstruktur + request id.
+  Tidak dibangun: biaya mata uang (token saja), tanpa UI, tanpa
+  endpoint REST kuota, tanpa tool MCP baru (tetap 35 tool).
+
+### Yang diimplementasi
+
+- `app/core/rate_limit.py`: `RedisFixedWindowLimiter` (`SET NX EX`
+  + `INCR`, key `{prefix}:{scope}:{key}:{YYYYMMDDHH UTC}`, limit
+  ≤0 = mati, client None / error Redis → fail-open + warning
+  sekali per proses) + singleton `mcp_limiter`
+  (`gde:mcp:ratelimit`).
+- `app/core/config.py`: `mcp_tool_calls_per_hour_per_user` (600),
+  `mcp_tool_calls_per_hour_per_project` (1200),
+  `mcp_provider_tokens_per_day_per_project` (0 = off).
+- `app/models/provider_usage.py` + migrasi
+  `e3f4a5b6c7d8` (juga menambah nilai enum `RATE_LIMITED`):
+  tabel `provider_usage` + index `(project_id, created_at)`.
+- `app/services/provider_usage.py`: `daily_tokens`,
+  `check_token_budget` (audit standalone lalu `DomainError`
+  `rate_limited` 429), `record_provider_usage` (transaksi
+  standalone, tidak pernah raise).
+- `app/services/audit_service.py`: `record_event_standalone`
+  (SessionLocal sendiri, untuk event yang harus selamat dari
+  rollback pemanggil).
+- `app/services/generation_service.py`: `_call_provider_with_retry`
+  di-meter (provider calls + durasi) dan mencatat usage setiap
+  sukses; `check_token_budget` sebelum `resolve_adapter` di
+  `_generate_one` dan `_generate_section`. `validation_service.py`:
+  hal yang sama untuk semantic review provider.
+- `app/mcp/server.py`: `_session(tool_name)` ditulis ulang —
+  bind request id, `_check_user_rate_limit` sebelum yield,
+  `_check_project_rate_limit` dari `_project_for` /
+  `_document_for` + 13 site `require_membership` langsung
+  (sekali per proyek per call via ContextVar), `observe_tool_call`
+  + satu baris log JSON per call (`event: tool_call`, tool,
+  status) di `finally`. 41 call site memakai nama tool eksplisit.
+- `app/core/logging.py`: `JsonFormatter`, ContextVar request id,
+  `configure_json_logging()`, `RequestIdMiddleware` (pure ASGI,
+  echo/generate `x-request-id`).
+- `app/core/metrics.py`: `MetricsRegistry` thread-safe +
+  `render_prometheus()` (counter + histogram tool/provider).
+- `app/main.py`: lifespan memanggil `configure_json_logging()`,
+  `RequestIdMiddleware`, `/health` diperluas (DB + Redis +
+  antrean + versi), `GET /metrics` (operator auth, hand-rolled
+  Prometheus text). `app/worker.py` + `app/mcp_server.py` memakai
+  `configure_json_logging()`.
+
+### Verifikasi
+
+- Tes baru 14/14 PASS: `tests/test_mcp_rate_limits.py` (7) +
+  `tests/test_metrics_health.py` (7). Regresi targeted 82 passed,
+  0 gagal (test_mcp_server, test_mcp_batch, test_mcp_long_document,
+  test_health, test_phase3_generation, test_mcp_subscriptions,
+  test_phase4_validation, test_mcp_http, test_mcp_event_store).
+- Live smoke 32/32 PASS (`/tmp/gde-p4p5-live-smoke.py`, uvicorn
+  asli :8126 + DB dev + Redis asli + MCP stdio asli via client.py
+  + MCP-over-HTTP asli via SDK): /health diperluas (redis ok,
+  queue redis, depth 0); /metrics 401 tanpa token; request id
+  echo/generate; limit 2/jam: panggilan stdio ke-3 ditolak
+  `[rate_limited]` + audit `RATE_LIMITED` (scope
+  `user_tool_calls`, limit 2, count 3, request_id) — query audit
+  di-scope ke user smoke; budget 5 token: `generate_document`
+  engine=provider ditolak `[rate_limited]` ("5 of 5 tokens used
+  today; no provider call was made"), BUKAN
+  `provider_not_configured`; HTTP: user baru sukses (transport +
+  metering), user smoke ditolak (limit SATU counter Redis bersama
+  stdio + HTTP); /metrics menunjukkan series ok DAN rate_limited
+  untuk `list_projects`; stderr stdio valid JSON per baris +
+  event `tool_call` tercatat.
+- Full suite branch: **228 passed, 1 skipped, 2 warnings, 317,77 dtk**
+  (baseline main 214 + 14 baru, 0 regresi).
+
+### Diagnosis yang tercatat (bukan bug aplikasi)
+
+- Tiga run smoke pertama GAGAL di langkah 4/5 dengan pola yang
+  sama — dan penyebabnya adalah **skrip smoke, bukan aplikasi**:
+  skrip memakai nama env `GDE_MCP_TOOL_CALLS_PER_HOUR_PER_USER`
+  / `GDE_MCP_PROVIDER_TOKENS_PER_DAY_PER_PROJECT` (prefix `GDE_`),
+  sementara setting aplikasi bernama
+  `MCP_TOOL_CALLS_PER_HOUR_PER_USER` /
+  `MCP_PROVIDER_TOKENS_PER_DAY_PER_PROJECT` (tanpa prefix;
+  `GDE_MCP_USER_EMAIL` memang ber-prefix). Anak proses stdio
+  jatuh ke default (600/jam, budget off) sehingga panggilan
+  ke-3 lolos. Terbukti lewat baris debug sementara di
+  `_check_user_rate_limit` (limit efektif di child = 600) +
+  `SPAWN-ENV` di skrip (limit=None) + inspeksi byte kunci dict
+  di skrip. Baris debug dihapus sepenuhnya setelah diagnosis;
+  sebagai gantinya `_session()` kini mencatat satu baris INFO
+  `tool_call` per panggilan (bagian permanen P5). Pelajaran:
+  nama env var harus dicek byte-per-byte terhadap `config.py` +
+  `.env.example` — grep substring tidak menangkap prefix yang
+  salah.
+- Dua koreksi desain smoke (bukan aplikasi): (1) query audit
+  harus di-scope ke user smoke — query global "latest row"
+  sempat memberi PASS palsu dari baris run debug/replika;
+  (2) metrik bersifat per-proses — penolakan stdio tidak akan
+  pernah muncul di `/metrics` uvicorn; series `rate_limited`
+  dibuktikan lewat penolakan HTTP di dalam proses uvicorn itu
+  sendiri. (3) SDK `streamablehttp_client` memakai factory
+  httpx default yang membaca proxy env VM dan crash
+  (`Invalid port: ':1]'`) — skrip smoke memakai
+  `httpx_client_factory` dengan `trust_env=False` (pelajaran
+  yang sama seperti P1/P2).
+
+### Keterbatasan (jujur)
+
+- Fail-open: Redis mati/error → limit tool call tidak ditegakkan
+  (panggilan jalan, satu warning per proses). Token budget
+  (Postgres) tidak fail-open — DB mati berarti request gagal
+  seperti biasa.
+- Metrik per-proses (lihat di atas): scrape `/metrics` satu
+  proses hanya melihat panggilan yang dilayani proses itu.
+  Agregasi lintas proses (mis. Prometheus multi-target) di luar
+  cakupan item ini.
+- Tanpa akuntansi biaya mata uang; tanpa UI/endpoint kuota;
+  tanpa tool MCP baru. Budget token harian per-proyek via env
+  saja.
+- `docs/MCP_ROADMAP.md` TIDAK disentuh (hanya ada di branch PR
+  #7) — penanda P4/P5 DONE dicatat di deskripsi PR.

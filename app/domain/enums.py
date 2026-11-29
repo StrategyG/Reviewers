@@ -208,6 +208,9 @@ class AuditEventType(str, enum.Enum):
     # exhausted its delivery attempts and entered the dead-letter queue.
     JOB_RETRIED = "job.retried"
     JOB_DEAD_LETTERED = "job.dead_lettered"
+    # P4: a caller past a rate limit or token budget — the call was
+    # refused before any provider spend, and the refusal is audited.
+    RATE_LIMITED = "rate_limited"
     # Fase 4 (spec sections 9, 10): validation / review / approval /
     # waiver / release-gate events.
     VALIDATION_COMPLETED = "validation.completed"

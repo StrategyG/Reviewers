@@ -103,6 +103,21 @@ class Settings(BaseSettings):
     gde_admin_email: str | None = None
     gde_admin_password: str | None = None
 
+    # --- MCP rate limits + provider quotas (P4) ---
+    # Per-hour tool-call limits, enforced on the MCP server (both
+    # transports) with a shared Redis counter (minimal slice of
+    # ROADMAP R1.7). A limit <= 0 disables that check. Without
+    # REDIS_URL the checks fail open (allowed, warned once per
+    # process) — the hard stop that never fails open is the
+    # provider-token budget below, which lives in Postgres.
+    mcp_tool_calls_per_hour_per_user: int = 600
+    mcp_tool_calls_per_hour_per_project: int = 1200
+    # Daily provider-token budget per project (UTC day), enforced
+    # before every provider call (minimal slice of ROADMAP R3.3).
+    # 0 (default) = unlimited. Counts prompt + completion tokens
+    # from the recorded usage rows (``provider_usage``).
+    mcp_provider_tokens_per_day_per_project: int = 0
+
     # --- MCP server (stdio transport) ---
     # The single user the MCP server acts as. The server fails fast at
     # startup when unset or when no such user exists in the database.

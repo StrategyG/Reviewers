@@ -67,7 +67,7 @@ from app.models.validation import (
     ValidationFinding,
     ValidationRun,
 )
-from app.services import audit_service, local_draft, review_service
+from app.services import audit_service, local_draft, provider_usage, review_service
 
 ALLOWED_EXTENSIONS = {"md", "json", "csv", "txt"}
 DEFAULT_FRONT_MATTER_REQUIRED = [
@@ -343,12 +343,18 @@ def run_validation(
     if semantic_mode == "advisory":
         _layer_e(c, body=body, sections=sections)
     else:  # semantic_mode == "provider" (configured check passed above)
+        # P4: provider spend is provider spend — the same daily
+        # budget gates the advisory review call, checked before the
+        # adapter is resolved.
+        provider_usage.check_token_budget(
+            db, project_id=document.project_id, actor_id=actor.id,
+        )
         adapter = resolve_adapter()
         provider_info = {
             "provider_name": adapter.provider_name,
             "model_name": adapter.model_name,
         }
-        _provider_semantic_review(c, adapter=adapter, document=document, content=content)
+        _provider_semantic_review(c, adapter=adapter, document=document, content=content, actor=actor)
 
     # --- Persist ------------------------------------------------------------
     counts: dict[str, int] = {}
@@ -1041,7 +1047,7 @@ def _extract_json(text: str):
     return None
 
 
-def _provider_semantic_review(c, *, adapter, document, content: str) -> None:
+def _provider_semantic_review(c, *, adapter, document, content: str, actor=None) -> None:
     """Call the provider for a semantic review and add its VALID
     findings to the collector as layer-E advisory findings (always
     NOT_VERIFIED, ruleset ``semantic-advisory-1.0`` — never a
@@ -1051,6 +1057,10 @@ def _provider_semantic_review(c, *, adapter, document, content: str) -> None:
     response cannot be parsed as the requested JSON, or none of the
     returned findings is usable. The caller must not persist a run in
     that case, and no fake findings are ever created.
+
+    P4: a successful call writes one ``provider_usage`` row (no job
+    — a validation is not a generation job) so the review spend
+    counts against the same daily budget.
     """
     try:
         response = adapter.generate(
@@ -1063,6 +1073,14 @@ def _provider_semantic_review(c, *, adapter, document, content: str) -> None:
         raise ProviderError(
             f"provider semantic review failed: {exc}", transient=False
         ) from exc
+    provider_usage.record_provider_usage(
+        project_id=document.project_id,
+        user_id=actor.id if actor is not None else None,
+        job_id=None,
+        provider_name=adapter.provider_name,
+        model_name=adapter.model_name,
+        usage=getattr(response, "usage", None),
+    )
     parsed = _extract_json(response.content)
     if parsed is None:
         raise ProviderError(

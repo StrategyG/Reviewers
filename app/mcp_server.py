@@ -13,12 +13,16 @@ from __future__ import annotations
 
 import sys
 
+from app.core.logging import configure_json_logging
 from app.infra.db.session import SessionLocal
 from app.mcp.auth import McpConfigError, resolve_mcp_user
 from app.mcp.server import mcp
 
 
 def main() -> int:
+    # P5: structured JSON logs on stderr (stdout is the protocol
+    # stream — all diagnostics go to stderr, as before).
+    configure_json_logging()
     db = SessionLocal()
     try:
         user = resolve_mcp_user(db)
