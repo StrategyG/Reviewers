@@ -56,3 +56,9 @@
 - Grouped the capability backlog into seven engines: Executable Planning; Worker Execution; Validation & Deterministic; Retry & Recovery; Revision & Consistency; Evidence & Audit; Approval & Completion.
 - Added grouping and baseline assessment to `docs/AGENT_EXECUTION_READINESS_ROADMAP.md`.
 - No code implementation is claimed in this update. Autonomous readiness and production remain NOT VERIFIED / NO-GO.
+
+
+## Universal Agent Connection / Cloud Browser Bridge roadmap added
+- Added UACE and UUAB roadmap targets for native protocol and browser UI connection pathways.
+- Includes scoped browser sessions, session revocation, policy checks, UI-state detection, task handoff, evidence, artifact verification, recovery, security/privacy, human intervention and site-specific qualification.
+- Documentation update only; UACE/UUAB implementation status is NOT VERIFIED.
