@@ -188,3 +188,9 @@ Allow an MCP client (including free-tier clients where MCP/tool connection is su
 
 ### Status
 UACE/UUAB are ROADMAP TARGETS, not currently implemented or qualified by this documentation update. ChatGPT Free access to internal ChatGPT Cloud Browser is not implied; a compatible MCP client may invoke Reviewers-owned browser infrastructure subject to client MCP support, connection availability, authorization and site policy.
+
+## UACE / UUAB detailed design
+
+The previously listed UACE/UUAB target now has a dedicated implementation roadmap: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md). The document defines native API/A2A/MCP connections separately from UI browser automation, and provides connection profiles, browser task contracts, session/task lifecycle, proposed MCP tools, security/privacy controls, reliability requirements, implementation phases and acceptance gates.
+
+The connection layer is a Reviewers-owned service. It does not expose ChatGPT's internal Cloud Browser and does not make an arbitrary website a native A2A agent. Site compatibility must be qualified one workflow at a time.
