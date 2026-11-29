@@ -74,7 +74,24 @@
 - Added proposed UACE/UUAB MCP tools and read-resource contracts to `docs/MCP_INTERFACE.md`; these are interface proposals, not registered runtime tools yet.
 
 
+
 ## UACE / UUAB formally adopted into the roadmap
+
+- UACE/UUAB is formally adopted as Phase 13 in `docs/ROADMAP.md`, Workstream W16 in `docs/V12_ROADMAP.md`, and Execution Batch B17 in `docs/V12_EXECUTION_PLAN.md`.
+- Scope includes native API/A2A/MCP connection adapters and a separate Reviewers-owned cloud-browser/UI automation path.
+- The browser runtime does not expose ChatGPT's internal Cloud Browser. Google Flow remains a candidate only; no site compatibility is claimed.
+
+## UUAB browser runtime — initial code delivery (2026-11-29)
+- Added `src/reviewers/browser_runtime.py`: opt-in Playwright Chromium runtime with one ephemeral browser process/context per session, explicit exact-host HTTPS allowlist, blocked off-allowlist HTTP(S) subresource requests, session owner scoping, idle TTL, concurrency cap, per-session action cap and explicit shutdown.
+- Added read-only MCP tools: `uuab_create_browser_session`, `uuab_browser_navigate`, `uuab_browser_snapshot`, `uuab_browser_screenshot`, `uuab_close_browser_session`.
+- Added optional `browser` dependency group and `docs/CLOUD_BROWSER_RUNTIME.md` deployment/configuration notes.
+- Added fake-Playwright unit tests for domain policy, navigation, session ownership, snapshots, screenshot hash, network route blocking, capacity and action limits.
+- Browser is disabled by default. Exact domains must be set in `REVIEWERS_BROWSER_ALLOWED_DOMAINS`.
+- **Implemented scope is partial and read-only.** No click/fill/submit, downloads, persistent login, human handoff, queue/worker recovery, artifact verification or site adapter qualification.
+- Existing project IDs provide only local namespace scoping; they are not authenticated caller identities. Current tools are appropriate only for the trusted single-user stdio deployment. Remote/public exposure is BLOCKED pending authentication, RBAC, tenant isolation and network egress controls.
+- Unit tests use a fake browser backend. Actual Chromium launch, Docker isolation, cloud deployment, egress firewall, remote MCP transport and real-site compatibility are **NOT VERIFIED**.
+- UACE overall remains PARTIAL / NOT PRODUCTION READY.
+
 - UACE/UUAB is formally adopted as **Phase 13** in `docs/ROADMAP.md`, **Workstream W16** in `docs/V12_ROADMAP.md`, and **Execution Batch B17** in `docs/V12_EXECUTION_PLAN.md`.
 - `docs/UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md` is the authoritative architecture and acceptance reference for this committed roadmap workstream, not a draft proposal.
 - Scope includes native API/A2A/MCP connection adapters and a separate Reviewers-owned cloud-browser/UI automation path, including isolated sessions, worker execution, site adapters, human handoff, artifact verification, evidence, recovery, security and site-specific qualification.
