@@ -1,7 +1,7 @@
 # GDE Roadmap — Toward an Autonomous Document Engine
 
-> Status: `main` @ `6fd70c5` (PR #1 merged). Draft PR #3: worker redelivery +
-> dead-letter queue. This document is the single forward-looking roadmap; it
+> Status: `main` @ `9bee3bf` (PR #1, PR #3, PR #4, PR #8 merged). Active Draft PRs: PR #5 (R1.1 multi-worker), PR #6 (R1.5 MCP-only dead-letter tools), PR #7 (MCP advanced docs roadmap), and this Draft PR (P1 MCP shared session store).
+> This document is the single forward-looking roadmap; it
 > supersedes the "next steps" lists in the `IMPLEMENTATION_REPORT.md`
 > addenda. Changes to this roadmap go through a PR against this file
 > (draft first).
@@ -44,13 +44,15 @@ engine; authority stays with the human.
 | Plan validation persistence (Item B) | Done: `PlanValidationRun` / `PlanValidationFinding`, Alembic head `c4d5e6f7a8b9` |
 | Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
 | Review fixes (PR #1) | Done: M1–M3 + m1–m9, CI green |
-| Worker redelivery + dead-letter | Draft PR #3: max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409 |
+| Worker redelivery + dead-letter | Done (`PR #3` merged): max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409  |
+| M1 Batch generation via MCP (`generate_batch`) | Done (`PR #8` merged): 29 MCP tools on `main` |
+| P1 MCP shared session store (Redis) | In Progress (Draft PR) |
 
 ## 2. R1 — Autonomous execution (worker 2.0)
 
 Goal: the worker runs unattended, safely, under load.
 
-- **R1.1 Concurrent multi-worker.** N workers with configurable
+- **R1.1 Concurrent multi-worker.** *(In Progress — Draft PR #5)* N workers with configurable
   concurrency; per-project fairness (no project starves another); job
   claiming is atomic in Postgres — a job is never double-run.
 - **R1.2 Priority queues.** Per-job priority (plan generation > batch >
@@ -60,7 +62,7 @@ Goal: the worker runs unattended, safely, under load.
   reports exactly what is blocked and why.
 - **R1.4 Sync-path redelivery.** The in-process fallback gets the same
   retry/dead-letter semantics as the Redis path.
-- **R1.5 Dead-letter API + MCP + UI.** List/requeue via API, MCP tools,
+- **R1.5 Dead-letter API + MCP + UI.** *(In Progress, MCP-only — Draft PR #6)* List/requeue via API, MCP tools,
   and the frontend. Requeue stays manual.
 - **R1.6 Watchdog.** Detects orphaned `RUNNING` jobs (worker died) and
   reconciles them to retry/dead-letter with an audit event. A long batch
