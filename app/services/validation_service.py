@@ -55,6 +55,7 @@ from app.domain.enums import (
 from app.domain.errors import ConflictError, NotFoundError, ProviderError, ProviderNotConfiguredError, ValidationError
 from app.infra.providers.registry import is_provider_configured, resolve_adapter
 from app.models.document import Document, DocumentRevision
+from app.models.glossary import GlossaryTerm
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.review import Waiver
@@ -188,6 +189,50 @@ def _extract_labelled_dates(sections) -> dict[str, str]:
     return dates
 
 
+# M5: the number stated for a glossary term. A "number" is the first
+# numeric token; comparison is numeric, so "100" and "100.0" agree.
+_NUMBER_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
+
+
+def _parse_number(raw: str) -> float | None:
+    try:
+        return float(raw.replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+
+
+def _number_near_term(text: str, term: str) -> str | None:
+    """The number stated for ``term`` in ``text``: the numeric token
+    nearest after the first mention of the term in the first sentence
+    that mentions it (the value usually follows the term: "the rate
+    limit is 100"); when no number follows the term, the nearest one
+    before it. None when the term is never mentioned with a number
+    beside it.
+
+    Heuristic, documented: a sentence that restates the term ("the
+    rate limit was 50; the rate limit is now 100") resolves to the
+    number after the FIRST mention, which may not be the current
+    value. The plan glossary's canonical value is the arbiter — a
+    human reading the finding decides which number is right.
+    """
+    term_re = re.compile(r"\b" + re.escape(term) + r"\b", re.IGNORECASE)
+    for sentence in _sentences(text or ""):
+        m = term_re.search(sentence)
+        if m is None:
+            continue
+        numbers = list(_NUMBER_RE.finditer(sentence))
+        if not numbers:
+            continue
+        after = [n for n in numbers if n.start() >= m.end()]
+        if after:
+            return min(after, key=lambda n: n.start()).group(0)
+        before = [n for n in numbers if n.end() <= m.start()]
+        if before:
+            return max(before, key=lambda n: n.end()).group(0)
+        return min(numbers, key=lambda n: abs(n.start() - m.start())).group(0)
+    return None
+
+
 def _check_json_against_schema(data, fields: list) -> list[str]:
     """Return a list of schema violations for a parsed JSON value."""
     problems: list[str] = []
@@ -305,6 +350,14 @@ def run_validation(
         dependencies = db.execute(
             select(Dependency).where(Dependency.plan_id == plan.id)
         ).scalars().all()
+    # M5: the plan's shared glossary — the canonical term list every
+    # document is checked against (layer C).
+    glossary_terms: list[GlossaryTerm] = []
+    if plan is not None:
+        glossary_terms = list(db.execute(
+            select(GlossaryTerm).where(GlossaryTerm.plan_id == plan.id)
+            .order_by(GlossaryTerm.term_norm)
+        ).scalars().all())
     waivers = db.execute(
         select(Waiver).where(Waiver.project_id == document.project_id)
     ).scalars().all()
@@ -328,7 +381,8 @@ def run_validation(
     # --- Layer C: cross-document -------------------------------------------
     _layer_c(c, db=db, document=document, revision=revision, plan=plan, node=node,
              body=body, sections=sections, siblings=siblings,
-             sibling_revisions=sibling_revisions, dependencies=dependencies)
+             sibling_revisions=sibling_revisions, dependencies=dependencies,
+             glossary_terms=glossary_terms)
 
     # --- Layer D: source / provenance --------------------------------------
     _layer_d(c, document=document, revision=revision, node=node,
@@ -684,7 +738,7 @@ def _layer_b(c, *, document, node, template_content, content, fmt, fm, fm_error,
 
 
 def _layer_c(c, *, db, document, revision, plan, node, body, sections, siblings,
-             sibling_revisions, dependencies):
+             sibling_revisions, dependencies, glossary_terms=None):
     known_doc_ids = {s.document_id for s in siblings}
     known_paths = {s.path for s in siblings}
     # Document-ID references must resolve.
@@ -751,7 +805,77 @@ def _layer_c(c, *, db, document, revision, plan, node, body, sections, siblings,
                        expected="One labelled date has one value across the package.",
                        explanation="Conflicting dates make the package internally inconsistent.",
                        action=f"Correct '{label}' in one of the two documents.")
-    if not own_terms and not own_dates:
+    # M5: the plan glossary is the canonical term list. A document
+    # that defines a glossary term differently from the plan
+    # contradicts the plan, even when no sibling defines the term.
+    glossary_by_norm = {_norm(t.term): t for t in (glossary_terms or [])}
+    for term, definition in own_terms.items():
+        glossary_term = glossary_by_norm.get(term)
+        if glossary_term is not None and _norm(glossary_term.definition) != definition:
+            c.fail(layer="C", rule_id="VAL-TERM-CONFLICT", severity=ValidationSeverity.MAJOR,
+                   message=f"terminology conflict: '{term}' is defined differently in "
+                           f"'{document.title}' and the plan glossary",
+                   section="Definitions",
+                   evidence={"term": term, "this_definition": definition,
+                             "glossary_definition": glossary_term.definition,
+                             "glossary_term_id": str(glossary_term.id)},
+                   expected="One term has one canonical definition across the package.",
+                   explanation="The plan glossary is the canonical definition; "
+                               "a document that disagrees with it contradicts the plan.",
+                   action=f"Agree one definition of '{term}' and update the document "
+                          f"or the plan glossary.")
+    # M5: numbers that must agree. For every glossary term with a
+    # canonical value that states a number, the number this document
+    # states for the term must agree with the canonical number and
+    # with every sibling's stated number. A mismatch names both
+    # documents (or the document and the plan glossary).
+    numeric_checked = False
+    for glossary_term in (glossary_terms or []):
+        # The canonical number is the first number the canonical
+        # value states (e.g. "100" in "100 requests per minute").
+        m = _NUMBER_RE.search(glossary_term.canonical_value or "")
+        canonical_raw = m.group(0) if m else None
+        if canonical_raw is None:
+            continue
+        canonical_num = _parse_number(canonical_raw)
+        if canonical_num is None:
+            continue
+        numeric_checked = True
+        own_raw = _number_near_term(body or "", glossary_term.term)
+        own_num = _parse_number(own_raw) if own_raw is not None else None
+        if own_raw is not None and own_num != canonical_num:
+            c.fail(layer="C", rule_id="VAL-NUMBER-CONFLICT", severity=ValidationSeverity.MAJOR,
+                   message=f"number conflict: '{glossary_term.term}' is {own_raw} here but "
+                           f"{canonical_raw} in the plan glossary",
+                   evidence={"term": glossary_term.term, "this_value": own_raw,
+                             "canonical_value": canonical_raw,
+                             "glossary_term_id": str(glossary_term.id)},
+                   expected="A glossary term with a canonical number states that number everywhere.",
+                   explanation="The plan glossary fixes the number; a document that "
+                               "states a different one contradicts the plan.",
+                   action=f"Correct '{glossary_term.term}' to {canonical_raw}, or update "
+                          f"the plan glossary's canonical value.")
+        for sib in siblings:
+            if sib.id == document.id:
+                continue
+            sib_rev = sibling_revisions.get(sib.id)
+            if sib_rev is None:
+                continue
+            _, _, sib_body, _ = _parse_markdown(sib_rev.content or "")
+            sib_raw = _number_near_term(sib_body or "", glossary_term.term)
+            sib_num = _parse_number(sib_raw) if sib_raw is not None else None
+            if own_raw is not None and sib_raw is not None and own_num != sib_num:
+                c.fail(layer="C", rule_id="VAL-NUMBER-CONFLICT", severity=ValidationSeverity.MAJOR,
+                       message=f"number conflict: '{glossary_term.term}' is {own_raw} here but "
+                               f"{sib_raw} in '{sib.title}'",
+                       evidence={"term": glossary_term.term, "this_value": own_raw,
+                                 "other_document": sib.document_id, "other_value": sib_raw},
+                       expected="A glossary term with a canonical number states that number everywhere.",
+                       explanation="Two documents state different numbers for the same term; "
+                                   "one of them contradicts the plan.",
+                       action=f"Correct '{glossary_term.term}' in one of the two documents "
+                              f"to the plan glossary's canonical value.")
+    if not own_terms and not own_dates and not numeric_checked:
         c.passed(layer="C", rule_id="VAL-TERM-CONFLICT",
                  message="no glossary terms or labelled dates to compare across documents",
                  evidence={})
@@ -1165,6 +1289,13 @@ def _unwaived_blocking_findings(db: Session, run: ValidationRun) -> list[Validat
             if f.waived_by_waiver_id is None and review_service.is_finding_waived(db, finding=f) is None:
                 out.append(f)
     return out
+
+
+def list_blocking_findings(db: Session, *, run: ValidationRun) -> list[ValidationFinding]:
+    """Public wrapper over ``_unwaived_blocking_findings`` for the
+    self-validation loop (M4): the unwaived FAIL findings at error
+    level with a blocking severity (CRITICAL / MAJOR)."""
+    return _unwaived_blocking_findings(db, run)
 
 
 def _latest_approved_plan(db: Session, project_id: uuid.UUID) -> DocumentPlan | None:

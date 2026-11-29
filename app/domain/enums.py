@@ -211,6 +211,14 @@ class AuditEventType(str, enum.Enum):
     # P4: a caller past a rate limit or token budget — the call was
     # refused before any provider spend, and the refusal is audited.
     RATE_LIMITED = "rate_limited"
+    # M4: a self-validation loop finished (converged) or gave up and
+    # escalated to a human with the exact failing findings.
+    SELF_VALIDATION_CONVERGED = "self_validation.converged"
+    SELF_VALIDATION_ESCALATED = "self_validation.escalated"
+    # M5: plan-glossary maintenance — the shared term list changed.
+    GLOSSARY_TERM_ADDED = "glossary.term.added"
+    GLOSSARY_TERM_UPDATED = "glossary.term.updated"
+    GLOSSARY_TERM_REMOVED = "glossary.term.removed"
     # Fase 4 (spec sections 9, 10): validation / review / approval /
     # waiver / release-gate events.
     VALIDATION_COMPLETED = "validation.completed"

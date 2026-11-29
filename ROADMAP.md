@@ -80,13 +80,30 @@ running) and the cost accounting from R3.3 (or a minimal counter first).
 Goal: the engine drives a document to "valid" on its own, and escalates
 with evidence when it cannot.
 
-- **R2.1 Self-validation loop.** Generate → validate → findings →
-  auto-revise (bounded revision task) → re-validate. Max 3 iterations.
-  On exhaustion, escalate to a human with the findings, the diffs tried,
-  and the exact blocker.
-- **R2.2 Cross-document consistency.** A new revision is checked against
-  the brief, the sources, and its sibling documents (provider semantic
-  check). Contradictions become findings, not silent overwrites.
+- **R2.1 Self-validation loop — MCP DONE (29 Nov 2026, PR draft pending).**
+  Generate → validate → findings → auto-revise (bounded revision
+  task) → re-validate. Max 3 iterations. On exhaustion, escalate
+  to a human with the findings, the diffs tried, and the exact
+  blocker. Implemented in the service layer (`self_validation.py`)
+  + one MCP tool (`run_self_validation`); the loop never approves
+  anything. Template engine: deterministic text repairs for
+  `VAL-REQUIRED-SECTIONS`, `VAL-SECTION-ORDER`, `VAL-TERM-CONFLICT`,
+  `VAL-DATE-CONFLICT`, `VAL-NUMBER-CONFLICT`,
+  `VAL-CLAIM-SOURCE-UNKNOWN` (`VAL-PLACEHOLDER` is not repairable).
+  Provider engine: REVISE generation with the findings as the
+  instruction, one call per attempt. Provider path stub-tested
+  only — live verification still gated on a real provider key +
+  cost approval (see the gate below).
+- **R2.2 Cross-document consistency — MCP DONE (29 Nov 2026, PR draft pending).**
+  A new revision is checked against the brief, the sources, and
+  its sibling documents (provider semantic check). Contradictions
+  become findings, not silent overwrites. Implemented as a per-plan
+  glossary (`glossary_terms`, 4 MCP tools) + layer-C rules:
+  `VAL-TERM-CONFLICT` now also checks definitions against the plan
+  glossary, and new rule `VAL-NUMBER-CONFLICT` checks numbers that
+  must agree (against the glossary's canonical value and against
+  every sibling document). The provider semantic check itself is
+  still advisory only (layer E, `NOT_VERIFIED`).
 - **R2.3 Template-change impact.** When a template revision lands, the
   engine autonomously re-validates every document built on it.
   Regressions are flagged per document with the failing rule.

@@ -396,7 +396,7 @@ def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: Ge
 # ---------------------------------------------------------------------------
 
 def _save_revision(
-    db: Session, *, document: Document, context: dict, job: GenerationJob,
+    db: Session, *, document: Document, context: dict, job: GenerationJob | None = None,
     mode: GenerationMode, engine: GenerationEngine, content: str, fmt: str,
     instruction: str | None, actor: User, provider: object = None,
     markers: dict | None = None, notes: list | None = None,
@@ -411,7 +411,7 @@ def _save_revision(
         provider_name=getattr(provider, "provider_name", None) if provider else None,
         provider_model=getattr(provider, "model_name", None) if provider else None,
         provider_request_id=getattr(provider, "provider_request_id", None) if provider else None,
-        generation_job_id=job.id,
+        generation_job_id=job.id if job is not None else None,
         plan_id=context.get("plan_id"), plan_version=context.get("plan_version"),
         # Brief revision id is set below from context["brief_revision_id"]
         # when the context carries it (m9, PR #1: removed the dead
@@ -448,7 +448,8 @@ def _save_revision(
     _audit(db, event_type=AuditEventType.DOCUMENT_REVISION_CREATED, actor=actor,
            project_id=document.project_id, entity_type="document_revision", entity_id=revision.id,
            detail={"document_id": str(document.id), "version": version, "mode": mode.value,
-                   "engine": engine.value, "job_id": str(job.id)})
+                   "engine": engine.value,
+                   **({"job_id": str(job.id)} if job is not None else {})})
     return revision
 
 
