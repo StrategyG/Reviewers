@@ -389,7 +389,7 @@ def _persist_output(run: dict[str, Any], title: str, content: str, response_meta
         with connect() as conn:
             current = conn.execute("SELECT status FROM generation_runs WHERE id=? AND project_id=?",
                                    (run["id"], run["project_id"])).fetchone()
-            if not current or current["status"] == "CANCELLED":
+        if not current or current["status"] == "CANCELLED":
             return get_generation_run(run["project_id"], run["id"])
         # Put run identity and provider provenance into the immutable revision context.
         context["generation"]["generation_run_id"] = run["id"]
