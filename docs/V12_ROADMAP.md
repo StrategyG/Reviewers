@@ -89,3 +89,11 @@ The twelve AR capability contracts are grouped into seven engines: Executable Pl
 ## UACE / UUAB workstream
 
 Add the Universal Agent Connection Engine and Universal UI Agent Bridge as V12 roadmap targets: connection adapters, protocol bridge, capability discovery, scoped browser sessions, cloud browser worker, UI-state detection, task handoff/status, artifact collection/verification, evidence, recovery, human-intervention states and site-policy/security gates. See [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). These remain roadmap targets, not verified implementations.
+
+## UACE / UUAB — external agent and browser connectivity
+
+A dedicated workstream now covers **Universal Agent Connection Engine (UACE)** and **Universal UI Agent Bridge (UUAB)**. It supports two explicitly distinct paths: native API/A2A/MCP adapters and Reviewers-owned browser automation for authorized sites that permit it. The roadmap includes ChatGPT-as-MCP-client assumptions, session/login handoff, UI automation, task return channel, artifact capture/verification, policy controls and site-specific qualification.
+
+Detailed design and acceptance criteria: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md).
+
+Do not equate browser UI automation with native A2A. Do not claim access to ChatGPT's internal Cloud Browser. The feature remains PLANNED / NOT IMPLEMENTED.
