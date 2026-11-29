@@ -48,6 +48,7 @@ class FakeContext:
     def __init__(self):
         self.page = FakePage()
         self.route_handler = None
+        self.websocket_handler = None
         self.closed = False
 
     async def new_page(self):
@@ -55,6 +56,9 @@ class FakeContext:
 
     async def route(self, pattern, handler):
         self.route_handler = handler
+
+    async def route_web_socket(self, pattern, handler):
+        self.websocket_handler = handler
 
     async def close(self):
         self.closed = True
@@ -211,6 +215,22 @@ async def test_network_route_blocks_non_allowlisted_domains():
     allowed = Route("https://example.com/app.js")
     await handler(allowed)
     assert allowed.continued is True
+
+    class FakeWebSocket:
+        def __init__(self):
+            self.closed = False
+            self.code = None
+            self.reason = None
+
+        async def close(self, code=None, reason=None):
+            self.closed = True
+            self.code = code
+            self.reason = reason
+
+    websocket = FakeWebSocket()
+    await fake.chromium.browsers[0].context.websocket_handler(websocket)
+    assert websocket.closed is True
+    assert websocket.code == 1008
 
     await runtime.close_session(created["session_id"], "p1")
     await runtime.shutdown()
