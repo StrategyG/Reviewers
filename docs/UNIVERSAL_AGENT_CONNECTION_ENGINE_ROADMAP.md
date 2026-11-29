@@ -4,7 +4,7 @@
 **Target branch:** `spec-v2-universal-document-mcp`  
 **Workstream:** External agent and web-application connectivity  
 **Roadmap classification:** ADOPTED — formal Phase 13 / V12 Workstream W16 / Execution Batch B17.  
-**Implementation status:** PLANNED — not implemented or site-qualified.
+**Implementation status:** PARTIALLY IMPLEMENTED — initial read-only browser runtime and authenticated HTTP MCP resource-server code exist; NOT CLOUD-DEPLOYED / NOT SITE-QUALIFIED.
 
 
 ## Roadmap adoption
@@ -14,7 +14,7 @@ UACE/UUAB is an adopted product roadmap workstream, formally included in:
 - `docs/V12_ROADMAP.md` — Workstream W16.
 - `docs/V12_EXECUTION_PLAN.md` — Execution Batch B17.
 
-This specification is the authoritative design and acceptance reference for that workstream. It is not a draft proposal. Its implementation status remains PLANNED until code, tests, operational evidence and site qualification satisfy its exit criteria.
+This specification is the authoritative design and acceptance reference for that workstream. It is not a draft proposal. Its implementation status is tracked separately from roadmap adoption. Initial runtime code exists, but the workstream remains incomplete until all code, tests, operational evidence and site qualification satisfy its exit criteria.
 
 ## 1. Objective
 
