@@ -47,3 +47,35 @@ Each resource reads persistent state using explicit IDs and returns a bounded JS
 - `review_document_revision_prompt`
 
 Prompts supply reusable task framing to a compatible MCP host. They do not bypass tool authorization, server-side validation, or approval gates.
+
+
+## Proposed UACE / UUAB interface (NOT IMPLEMENTED)
+
+These tool contracts are proposed for the Universal Agent Connection Engine and Universal UI Agent Bridge. They must be implemented with service-layer authentication, authorization, tenant/project isolation, audit and evidence checks before being exposed to clients.
+
+### Connection management
+- `uace_list_connections` — list connections visible to the authenticated caller.
+- `uace_create_connection` — create a scoped API/A2A/MCP/UI-browser connection profile.
+- `uace_test_connection` — run a bounded health/capability check.
+- `uace_discover_capabilities` — return verified capabilities, protocol/version and trust metadata.
+- `uace_revoke_connection` — revoke a connection and its associated sessions.
+
+### Browser task management
+- `uuab_create_task` — submit a bounded browser task with allowed domains/actions, input references, output contract and timeout.
+- `uuab_get_task_status` — retrieve authoritative task status and blockers.
+- `uuab_request_user_handoff` — pause for user login or manual approval without collecting passwords in chat.
+- `uuab_cancel_task` — cancel a queued or running browser task.
+- `uuab_get_artifact` — retrieve metadata/reference for a verified, authorized artifact.
+- `uuab_get_evidence` — retrieve task-bound action and artifact evidence.
+
+### Proposed resources
+- `uace://connections/{connection_id}`
+- `uace://connections/{connection_id}/health`
+- `uuab://tasks/{task_id}`
+- `uuab://tasks/{task_id}/evidence`
+- `uuab://artifacts/{artifact_id}`
+
+### Contract requirements
+All IDs are explicit; all reads and mutations enforce caller authorization. Resources never expose passwords, cookies, access tokens or raw session data. A browser task is not reported successful until the artifact is captured and verified. Unknown UI state, CAPTCHA, MFA, access denial or policy restriction must stop the task as BLOCKED/NEEDS_USER; no access-control bypass is permitted.
+
+The browser runtime is hosted and operated by Reviewers. This does not expose ChatGPT's internal Cloud Browser. A compatible ChatGPT MCP client may request Reviewers services only where MCP connectivity is supported for that client/account and the user has authorized the connection. See [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md) for full design and acceptance criteria.
