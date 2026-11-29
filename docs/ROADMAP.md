@@ -208,3 +208,8 @@ The required capabilities are: executable dependency-aware planning; real worker
 ## Autonomous engine architecture targets
 
 The seven engine groups—Executable Planning, Worker Execution, Validation & Deterministic, Retry & Recovery, Revision & Consistency, Evidence & Audit, and Approval & Completion—are now explicit roadmap targets. Detailed AR-01…AR-12 acceptance contracts and baseline status are defined in [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). These are target capabilities; current implementation status remains PARTIAL or NOT VERIFIED as recorded in that document.
+
+
+## Universal Agent Connection & Cloud Browser Bridge
+
+Roadmap target: **Universal Agent Connection Engine (UACE)** and **Universal UI Agent Bridge (UUAB)**. These enable compatible MCP clients to invoke Reviewers-owned browser infrastructure, connecting to authorized external agent/web interfaces through supported protocols or UI automation. This does not expose ChatGPT internal Cloud Browser. Detailed UACE/UUAB contracts, security controls and qualification tests are in [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md).
