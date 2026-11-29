@@ -194,3 +194,12 @@ Otherwise report **NO-GO**, **BLOCKED**, **PARTIAL**, or **NOT VERIFIED**.
 - Full V2 implementation: **NOT VERIFIED**.
 - Production readiness: **NOT VERIFIED**.
 
+
+
+## Autonomous AI-agent execution readiness
+
+The twelve execution capabilities are specified with individual acceptance contracts in [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). This is a required execution-readiness layer across planning, generation, orchestration, validation, revision, governance and release.
+
+The required capabilities are: executable dependency-aware planning; real worker execution; deterministic non-AI operations; validation gates for every output; failure-classified bounded retries; checkpoint recovery; evidence-driven revision/repair; dependency-aware consistency checks; persisted evidence; critical-action approval; attributable audit history; and evidence-derived completion.
+
+**This roadmap addition does not claim implementation.** Autonomous execution readiness and production readiness remain NOT VERIFIED until the acceptance contracts pass on the candidate commit.
