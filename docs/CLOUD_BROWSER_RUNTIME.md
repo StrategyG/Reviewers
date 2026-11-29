@@ -98,6 +98,22 @@ Use TLS at the reverse proxy/load balancer, restrict inbound access, and enforce
 
 The dedicated `reviewers-browser-mcp` server exposes only the browser tools. `reviewers-mcp` remains the local document-generation server. The dedicated browser service still has no user login UI, browser login handoff, multi-tenant project RBAC, persistent browser sessions, click/fill/submit actions, task queue/recovery, downloads or artifact verifier. It is an authenticated read-only HTTP entry point, not a production-qualified browser automation product.
 
+
+## Container deployment
+
+The repository includes `Dockerfile.browser` and `compose.browser.yml`. The Compose profile builds the dedicated browser MCP service, runs it as UID/GID 10001, sets a read-only root filesystem, drops Linux capabilities, enables `no-new-privileges`, limits PIDs/memory/CPU and binds port 8001 to host loopback only.
+
+Create a deployment environment file with the OAuth and allowlist values shown above, then start the service:
+
+```bash
+docker compose -f compose.browser.yml up --build -d
+docker compose -f compose.browser.yml logs -f reviewers-browser-mcp
+```
+
+The Compose port binding is deliberately `127.0.0.1:8001`; terminate TLS and publish the MCP URL through a reverse proxy on the same host. Do not change the binding to `0.0.0.0` unless equivalent private ingress controls and TLS are supplied by the cloud platform. The container configuration does **not** create a network egress firewall; enforce an outbound hostname/IP policy separately, including cloud metadata, private/link-local address blocks and DNS-rebinding protection. Run one service replica for this in-memory session implementation; multiple replicas require session affinity or a distributed session/worker design that does not yet exist.
+
+Container image build, Chromium launch under this exact hardened profile, reverse-proxy setup, resource sizing and target-site behavior are **NOT VERIFIED** until the image is built and exercised in the deployment environment.
+
 ## Remote verification boundary
 
 Unit tests validate the JWT verifier using a mocked JWKS client and mocked token decoder; they do not make a live identity-provider request or prove deployment configuration. A real OAuth issuer, registered MCP client, public TLS endpoint, JWKS rotation, token revocation/introspection policy, network egress firewall, container isolation and real-site adapter still require integration and security testing.
