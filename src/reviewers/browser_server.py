@@ -109,27 +109,39 @@ if TRANSPORT not in {"stdio", "streamable-http"}:
     raise RuntimeError("REVIEWERS_BROWSER_MCP_TRANSPORT must be stdio or streamable-http")
 
 browser_runtime = BrowserRuntime(BrowserPolicy.from_env())
-if TRANSPORT == "streamable-http":
-    oauth_config = OAuthResourceConfig.from_env()
-    token_verifier = JWKSAccessTokenVerifier(oauth_config)
-    mcp = FastMCP(
+
+
+def build_mcp_server(
+    transport: str = TRANSPORT,
+    oauth_config: OAuthResourceConfig | None = None,
+    token_verifier: TokenVerifier | None = None,
+) -> FastMCP:
+    """Build a local stdio server or an OAuth-protected HTTP resource server."""
+    if transport == "stdio":
+        return FastMCP("Reviewers UUAB Cloud Browser (Local stdio)", host=HOST, port=PORT)
+    if transport != "streamable-http":
+        raise RuntimeError("transport must be stdio or streamable-http")
+
+    config = oauth_config or OAuthResourceConfig.from_env()
+    verifier = token_verifier or JWKSAccessTokenVerifier(config)
+    return FastMCP(
         "Reviewers UUAB Cloud Browser",
         host=HOST,
         port=PORT,
-        token_verifier=token_verifier,
+        token_verifier=verifier,
         auth=AuthSettings.model_validate(
             {
                 # Preserve exact issuer text; JWT iss comparison is character-sensitive.
-                "issuer_url": oauth_config.issuer_url,
-                "resource_server_url": oauth_config.resource_url,
-                "required_scopes": [oauth_config.required_scope],
+                "issuer_url": config.issuer_url,
+                "resource_server_url": config.resource_url,
+                "required_scopes": [config.required_scope],
                 "validate_token_resource": True,
             }
         ),
     )
-else:
-    # stdio inherits the trust boundary of the local process that launches it.
-    mcp = FastMCP("Reviewers UUAB Cloud Browser (Local stdio)", host=HOST, port=PORT)
+
+
+mcp = build_mcp_server()
 
 
 def _principal_id() -> str:
