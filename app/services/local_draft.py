@@ -98,61 +98,93 @@ def _section_is_covered(title: str, context: dict) -> bool:
 
 
 def _section_body(title: str, context: dict) -> str:
-    """Draft one section body from the assembled context."""
+    """Draft one section body from the assembled context.
+
+    M6: the label lines follow ``context["style"]`` (tone selects the
+    register; heading_depth 1 is the flat historical layout, 2
+    groups the body under ``###`` sub-headings, 3 adds a ``####``
+    heading per source fact / upstream reference). Formal + depth 1
+    reproduces the pre-M6 output byte-identically: quoted facts,
+    markers and section titles never change, only the connective
+    labels and the grouping do."""
+    from app.services import style as _style
+
     node = context["node"]
-    lines: list[str] = []
-    # M2: when a section is generated after earlier sections of the
-    # same document, name them so the section is written against its
-    # surrounding context instead of in isolation. The key is absent
-    # for whole-document renders (CREATE), so existing output is
-    # unchanged.
+    labels = _style.labels_for(context.get("style"))
+    depth = (context.get("style") or {}).get("heading_depth") or 1
+    # Groups are (sub-heading, line) pairs; the sub-heading is only
+    # used at depth 3 (per-fact ``####`` headings).
+    preceding_lines: list[tuple[str | None, str]] = []
     preceding = context.get("preceding_sections") or []
     if preceding:
-        lines.append(
-            "[GENERATED_PROPOSAL] This section follows: "
+        preceding_lines.append((None,
+            "[GENERATED_PROPOSAL] " + labels["follows"] + ": "
             + "; ".join(t for t, _b in preceding)
-            + "."
-        )
-    lines.append(f"[USER_REQUIREMENT] Purpose of this document: {node['purpose'] or 'not stated in the plan.'}")
+            + "."))
+    requirements: list[tuple[str | None, str]] = []
+    requirements.append((None,
+        f"[USER_REQUIREMENT] {labels['purpose']}: {node['purpose'] or 'not stated in the plan.'}"))
     if node["intended_reader"]:
-        lines.append(f"[USER_REQUIREMENT] Intended reader: {node['intended_reader']}.")
+        requirements.append((None,
+            f"[USER_REQUIREMENT] {labels['reader']}: {node['intended_reader']}."))
     brief = context["brief"]["snapshot"]
     for key in ("purpose", "scope", "background"):
         if brief.get(key):
-            lines.append(f"[USER_REQUIREMENT] Brief {key}: {brief[key]}")
+            requirements.append((None, f"[USER_REQUIREMENT] Brief {key}: {brief[key]}"))
+    for crit in node["acceptance_criteria"]:
+        requirements.append((None, f"[USER_REQUIREMENT] {labels['criterion']}: {crit}"))
     # Source facts, quoted with exact locators (max 2 per section).
+    sources: list[tuple[str | None, str]] = []
     quoted = 0
     for src in context["sources"]:
         if quoted >= 2:
             break
-        lines.append(
+        sources.append((f"Source: {src['title']}",
             f"[SOURCE_FACT] Source \"{src['title']}\" ({src['authority']}, "
-            f"locator {src['locator']}): \"{src['text'].strip()}\""
-        )
+            f"locator {src['locator']}): \"{src['text'].strip()}\""))
         quoted += 1
     if not context["sources"]:
-        lines.append("[NOT_VERIFIED] No source passages were available for this document.")
+        sources.append((None, "[NOT_VERIFIED] No source passages were available for this document."))
     # Upstream documents this section may build on.
+    upstream: list[tuple[str | None, str]] = []
     for up in context["upstream"]:
-        lines.append(
-            f"[GENERATED_PROPOSAL] Builds on upstream document {up['document_id']} "
-            f"({up['title']}, revision v{up['revision_version']}, status {up['status']})."
-        )
-    for crit in node["acceptance_criteria"]:
-        lines.append(f"[USER_REQUIREMENT] Acceptance criterion: {crit}")
+        upstream.append((f"Upstream: {up['document_id']}",
+            f"[GENERATED_PROPOSAL] {labels['builds_on']} {up['document_id']} "
+            f"({up['title']}, revision v{up['revision_version']}, status {up['status']})."))
+    notes: list[tuple[str | None, str]] = []
     for assumption in context["assumptions"]:
-        lines.append(f"[ASSUMPTION] Project assumption from the brief: {assumption}")
+        notes.append((None, f"[ASSUMPTION] {labels['assumption']}: {assumption}"))
     if context["open_questions"]:
-        lines.append(
-            "[NEEDS_INPUT] Open questions from the brief remain unanswered: "
-            + "; ".join(context["open_questions"])
-        )
+        notes.append((None,
+            "[NEEDS_INPUT] " + labels["open_questions"] + ": "
+            + "; ".join(context["open_questions"])))
     if not _section_is_covered(title, context):
-        lines.append(
+        notes.append((None,
             f"[NEEDS_INPUT] No brief or source material covers \"{title}\" — "
-            "a human must supply this content; it has not been invented."
-        )
-    return "\n\n".join(lines)
+            "a human must supply this content; it has not been invented."))
+    if depth <= 1:
+        flat = [line for group in
+                (preceding_lines, requirements, sources, upstream, notes)
+                for _sub, line in group]
+        return "\n\n".join(flat)
+    blocks: list[str] = []
+    if preceding_lines:
+        blocks.append("\n\n".join(line for _sub, line in preceding_lines))
+    for heading, group in (
+        ("Requirements", requirements),
+        ("Sources", sources),
+        ("Upstream", upstream),
+        ("Notes", notes),
+    ):
+        if not group:
+            continue
+        g: list[str] = [f"### {heading}"]
+        for sub, line in group:
+            if depth >= 3 and sub is not None:
+                g.append(f"#### {sub}")
+            g.append(line)
+        blocks.append("\n\n".join(g))
+    return "\n\n".join(blocks)
 
 
 def _template_sections(context: dict) -> list[dict]:

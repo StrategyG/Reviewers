@@ -437,10 +437,13 @@ def run_self_validation_loop(
             context = None
             if plan is not None and node is not None:
                 try:
+                    # M6: repairs preserve the style the revision was
+                    # written in (recorded in its provenance).
                     context, _tpl, _trev, _sch = generation_service._resolve_generation_context(
                         db, project=project, plan=plan, node=node, actor=actor,
                         instruction=None, template_id=None, template_version=None,
                         schema_id=None, schema_version=None,
+                        style=(revision.provenance or {}).get("style"),
                     )
                 except DomainError as exc:
                     result = _result("ESCALATED", document=document, revision=revision,
@@ -467,7 +470,9 @@ def run_self_validation_loop(
             claims = local_draft.extract_claims(
                 new_content, source_refs=list(revision.source_refs or []))
             revision = generation_service._save_revision(
-                db, document=document, context=context or _empty_context(document, plan),
+                db, document=document, context=context or _empty_context(
+                    document, plan,
+                    style=(revision.provenance or {}).get("style")),
                 job=None, mode=GenerationMode.REVISE, engine=GenerationEngine.TEMPLATE,
                 content=new_content, fmt=(revision.format or "markdown"),
                 instruction=instruction, actor=actor,
@@ -489,6 +494,8 @@ def run_self_validation_loop(
                 provider_name=provider_name,
                 instruction=_findings_instruction(blocking),
                 target_revision_id=revision.id,
+                # M6: a provider repair keeps the revision's style.
+                style=(revision.provenance or {}).get("style"),
             )
             if error is not None:
                 # A provider failure is a caller error, not an
@@ -520,7 +527,8 @@ def run_self_validation_loop(
     return result
 
 
-def _empty_context(document: Document, plan: DocumentPlan | None) -> dict:
+def _empty_context(document: Document, plan: DocumentPlan | None,
+                   *, style: dict | None = None) -> dict:
     """Minimal context for ``_save_revision`` when no generation
     context could be assembled (no plan/node): the revision still
     records its plan and source refs from the document itself."""
@@ -531,6 +539,8 @@ def _empty_context(document: Document, plan: DocumentPlan | None) -> dict:
         "plan_version": plan.version if plan else None,
         "brief_revision_id": plan.brief_revision_id if plan else None,
         "derived_from_revision_id": None,
+        # M6: the repair keeps the revision's style when known.
+        "style": style,
     }
 
 

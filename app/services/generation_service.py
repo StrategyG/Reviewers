@@ -70,7 +70,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, template_service
+from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, style as style_service, template_service
 from app.services.context_service import assemble_context
 
 _MAX_ATTEMPTS_DEFAULT = 3
@@ -268,6 +268,15 @@ def _provider_prompt(context: dict) -> str:
         "<claim>` instead. Never cite a source id or locator that is "
         "not listed above."
     )
+    # M6: the style this document must be written in.
+    if context.get("style") is not None:
+        lines.append(style_service.style_prompt_text(context["style"]))
+    # M4/M7: the caller's instruction (e.g. findings-as-instruction
+    # from a validation loop). This was previously assembled into the
+    # context but never reached the prompt, so a provider REVISE
+    # could not act on the findings it was given — fixed here.
+    if context.get("instruction"):
+        lines.append("Additional instruction: " + str(context["instruction"]))
     return "\n".join(lines)
 
 
@@ -318,6 +327,12 @@ def _provider_section_prompt(context: dict, title: str, preceding: list[tuple[st
         "<claim>` instead. Never cite a source id or locator that is "
         "not listed above."
     )
+    # M6: the style this section must be written in.
+    if context.get("style") is not None:
+        lines.append(style_service.style_prompt_text(context["style"]))
+    # M4/M7: the caller's instruction (same fix as _provider_prompt).
+    if context.get("instruction"):
+        lines.append("Additional instruction: " + str(context["instruction"]))
     return "\n".join(lines)
 
 
@@ -400,7 +415,7 @@ def _save_revision(
     mode: GenerationMode, engine: GenerationEngine, content: str, fmt: str,
     instruction: str | None, actor: User, provider: object = None,
     markers: dict | None = None, notes: list | None = None,
-    claims: list | None = None,
+    claims: list | None = None, provider_feedback: list | None = None,
 ) -> DocumentRevision:
     version = (max((r.version for r in document.revisions), default=0) + 1)
     tpl = context.get("template") or {}
@@ -429,6 +444,13 @@ def _save_revision(
             # M3: structured per-claim source record (extract_claims);
             # [] for revisions generated before M3 existed.
             "claims": claims or [],
+            # M6: the style this revision was written in (resolved
+            # style, so a later reader can reproduce the wording).
+            "style": context.get("style") or style_service.DEFAULT_STYLE,
+            # M7: provider advisory findings this revision was written
+            # against (advisory only — the findings keep their own
+            # NOT_VERIFIED status); [] when none were fed in.
+            "provider_feedback": provider_feedback or [],
         },
         instruction=instruction,
         created_by_id=actor.id,
@@ -461,6 +483,7 @@ def _generate_one(
     template_id: uuid.UUID | None, template_version: int | None,
     schema_id: uuid.UUID | None, schema_version: int | None,
     allow_unapproved_plan: bool,
+    style: dict | None = None, provider_feedback: list | None = None,
 ) -> DocumentRevision:
     """Generate one document revision. Raises DomainError on any
     failure; creates NO revision on failure (callers record the job
@@ -503,6 +526,16 @@ def _generate_one(
     context["plan_version"] = plan.version
     context["brief_revision_id"] = plan.brief_revision_id
     context["derived_from_revision_id"] = str(previous.id) if previous else None
+    # M6: resolve the effective style now (explicit call style wins;
+    # else, for a REVISE-family call, the style the target revision
+    # was written in; else the brief's tone when it names a known
+    # tone; else the default) — the template engine and the provider
+    # prompts both read it from the context, and _save_revision
+    # records it.
+    if style is None and previous is not None:
+        style = (previous.provenance or {}).get("style")
+    context["style"] = style_service.resolve_style(
+        style, brief_tone=(context.get("terminology") or {}).get("tone"))
     job.context_log = context["context_log"]
 
     fmt = "markdown"
@@ -582,6 +615,7 @@ def _generate_one(
         db, document=document, context=context, job=job, mode=mode, engine=engine,
         content=content, fmt=fmt, instruction=instruction, actor=actor,
         provider=provider_response, markers=markers, notes=notes, claims=claims,
+        provider_feedback=provider_feedback,
     )
     job.result_revision_id = revision.id
     return revision
@@ -618,6 +652,7 @@ def generate_single(
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     schema_id: uuid.UUID | None = None, schema_version: int | None = None,
     allow_unapproved_plan: bool = False,
+    style: dict | None = None, provider_feedback: list | None = None,
 ) -> tuple[GenerationJob, DocumentRevision | None, DomainError | None]:
     """Run one single-document generation. Returns (job, revision,
     error): on failure ``revision`` is None and ``error`` carries the
@@ -637,7 +672,8 @@ def generate_single(
                     "template_id": str(template_id) if template_id else None,
                     "template_version": template_version,
                     "schema_id": str(schema_id) if schema_id else None,
-                    "schema_version": schema_version},
+                    "schema_version": schema_version,
+                    "style": style},
         instruction=instruction, attempts=0,
         max_attempts=settings.generation_max_attempts,
         created_by_id=actor.id, started_at=_utcnow(),
@@ -658,6 +694,7 @@ def generate_single(
             template_id=template_id, template_version=template_version,
             schema_id=schema_id, schema_version=schema_version,
             allow_unapproved_plan=allow_unapproved_plan,
+            style=style, provider_feedback=provider_feedback,
         )
     except DomainError as exc:
         db.rollback()
@@ -689,6 +726,7 @@ def _create_batch_job(
     provider_name: str | None = None, instruction: str | None = None,
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     stop_after: int | None = None, allow_unapproved_plan: bool = False,
+    style: dict | None = None,
 ) -> tuple[GenerationJob, ProjectState]:
     """Validate the batch and persist the job row in status QUEUED
     (all items PENDING). Returns (job, previous project state). The
@@ -720,7 +758,8 @@ def _create_batch_job(
         parameters={"allow_unapproved_plan": allow_unapproved_plan,
                     "stop_after": stop_after,
                     "template_id": str(template_id) if template_id else None,
-                    "template_version": template_version},
+                    "template_version": template_version,
+                    "style": style},
         instruction=instruction, attempts=0,
         max_attempts=settings.generation_max_attempts,
         created_by_id=actor.id, started_at=_utcnow(),
@@ -741,7 +780,7 @@ def _run_batch_sync(
     actor: User, engine: GenerationEngine, provider_name: str | None,
     instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
     stop_after: int | None, allow_unapproved_plan: bool,
-    previous_state: ProjectState,
+    previous_state: ProjectState, style: dict | None = None,
 ) -> GenerationJob:
     """Run a batch job synchronously in the current process."""
     job.status = GenerationJobStatus.RUNNING
@@ -750,7 +789,7 @@ def _run_batch_sync(
                      engine=engine, provider_name=provider_name, instruction=instruction,
                      template_id=template_id, template_version=template_version,
                      stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
-                     previous_state=previous_state)
+                     previous_state=previous_state, style=style)
     db.refresh(job)
     # Single choke point for terminal events: sync runs, worker runs
     # and resumes all funnel through here (P2 push; best-effort).
@@ -764,7 +803,7 @@ def generate_batch(
     provider_name: str | None = None, instruction: str | None = None,
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     stop_after: int | None = None, allow_unapproved_plan: bool = False,
-    run_async: bool | None = None,
+    run_async: bool | None = None, style: dict | None = None,
 ) -> GenerationJob:
     """Create a batch job and run it. When a Redis queue is available
     (``REDIS_URL`` set and reachable, or ``run_async=True``) the job
@@ -785,6 +824,7 @@ def generate_batch(
         engine=engine, provider_name=provider_name, instruction=instruction,
         template_id=template_id, template_version=template_version,
         stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
+        style=style,
     )
     if async_mode and job_queue.enqueue_job(job.id):
         db.refresh(job)
@@ -794,7 +834,7 @@ def generate_batch(
         engine=engine, provider_name=provider_name, instruction=instruction,
         template_id=template_id, template_version=template_version,
         stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
-        previous_state=previous_state,
+        previous_state=previous_state, style=style,
     )
 
 
@@ -852,6 +892,9 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
         stop_after=params.get("stop_after"),
         allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
         previous_state=previous_state,
+        # M6: the worker reconstructs the call from the job row, so
+        # the style lives in job.parameters (set by _create_batch_job).
+        style=params.get("style"),
     )
 
 
@@ -860,7 +903,7 @@ def _run_batch_items(
     actor: User, engine: GenerationEngine, provider_name: str | None,
     instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
     stop_after: int | None, allow_unapproved_plan: bool,
-    previous_state: ProjectState,
+    previous_state: ProjectState, style: dict | None = None,
 ) -> None:
     """Process the job's PENDING/FAILED items in dependency order.
     Commits after every document (checkpoint). A failed document's
@@ -874,7 +917,7 @@ def _run_batch_items(
             engine=engine, provider_name=provider_name, instruction=instruction,
             template_id=template_id, template_version=template_version,
             allow_unapproved_plan=allow_unapproved_plan,
-            previous_state=previous_state,
+            previous_state=previous_state, style=style,
         )
     nodes_by_id = {n.node_id: n for n in plan.nodes}
     # ONE canonical items list for the whole run. It is mutated in
@@ -948,7 +991,7 @@ def _run_batch_items(
                 instruction=instruction, section=None, target_format=None,
                 target_revision_id=None, template_id=template_id,
                 template_version=template_version, schema_id=None, schema_version=None,
-                allow_unapproved_plan=allow_unapproved_plan,
+                allow_unapproved_plan=allow_unapproved_plan, style=style,
             )
         except DomainError as exc:
             db.rollback()
@@ -1006,6 +1049,7 @@ def _resolve_generation_context(
     actor: User, instruction: str | None,
     template_id: uuid.UUID | None, template_version: int | None,
     schema_id: uuid.UUID | None, schema_version: int | None,
+    style: dict | None = None,
 ):
     """Resolve template + schema and assemble the generation context
     for one node — the same resolution ``_generate_one`` performs,
@@ -1028,6 +1072,10 @@ def _resolve_generation_context(
     context["plan_id"] = plan.id
     context["plan_version"] = plan.version
     context["brief_revision_id"] = plan.brief_revision_id
+    # M6: same resolution as _generate_one (explicit style wins,
+    # else the brief's tone when it names a known tone).
+    context["style"] = style_service.resolve_style(
+        style, brief_tone=(context.get("terminology") or {}).get("tone"))
     return context, template, template_rev, schema_rev
 
 
@@ -1141,6 +1189,7 @@ def _run_sectional_items(
     actor: User, engine: GenerationEngine, provider_name: str | None,
     instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
     allow_unapproved_plan: bool, previous_state: ProjectState,
+    style: dict | None = None,
 ) -> None:
     """Run one long document section by section. Commits after every
     section (checkpoint). SUCCEEDED sections are never regenerated:
@@ -1168,6 +1217,9 @@ def _run_sectional_items(
         db, project=project, plan=plan, node=node, actor=actor, instruction=instruction,
         template_id=template_id, template_version=template_version,
         schema_id=schema_id, schema_version=schema_version,
+        # M6: the explicit call style wins; the job row (written by
+        # _create_batch_job) is the fallback for worker/resume runs.
+        style=style if style is not None else params.get("style"),
     )
     job.context_log = context["context_log"]
     job.parameters = {**params, "sections": checkpoints}
@@ -1294,7 +1346,7 @@ def generate_long_document(
     template_id: uuid.UUID | None = None, template_version: int | None = None,
     schema_id: uuid.UUID | None = None, schema_version: int | None = None,
     stop_after_sections: int | None = None, allow_unapproved_plan: bool = False,
-    run_async: bool | None = None,
+    run_async: bool | None = None, style: dict | None = None,
 ) -> GenerationJob:
     """Create a long-document job for ONE plan node and run it
     section by section (M2). The job is a BATCH job with one document
@@ -1314,10 +1366,12 @@ def generate_long_document(
         raise NotFoundError(f"node '{node_id}' not found in plan v{plan.version}")
     # Resolve the section list BEFORE creating the job row, so a
     # template/context failure leaves no dangling QUEUED job behind.
+    # M6: the style is resolved here too, so an invalid style fails
+    # before the job row is created (same as stop_after_sections).
     context, _tpl, _tpl_rev, _schema_rev = _resolve_generation_context(
         db, project=project, plan=plan, node=node, actor=actor, instruction=instruction,
         template_id=template_id, template_version=template_version,
-        schema_id=schema_id, schema_version=schema_version,
+        schema_id=schema_id, schema_version=schema_version, style=style,
     )
     titles = _section_titles(context)
     job, previous_state = _create_batch_job(
@@ -1325,6 +1379,7 @@ def generate_long_document(
         engine=engine, provider_name=provider_name, instruction=instruction,
         template_id=template_id, template_version=template_version,
         stop_after=None, allow_unapproved_plan=allow_unapproved_plan,
+        style=style,
     )
     params = dict(job.parameters or {})
     params["sectional"] = True
@@ -1347,7 +1402,7 @@ def generate_long_document(
         engine=engine, provider_name=provider_name, instruction=instruction,
         template_id=template_id, template_version=template_version,
         stop_after=None, allow_unapproved_plan=allow_unapproved_plan,
-        previous_state=previous_state,
+        previous_state=previous_state, style=style,
     )
 
 
@@ -1450,4 +1505,6 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
         template_version=params.get("template_version"),
         stop_after=None, allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
         previous_state=ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED else ProjectState.PLAN_DRAFT,
+        # M6: a resumed job keeps the style it was created with.
+        style=params.get("style"),
     )

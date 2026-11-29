@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (40)
+## Tools (41)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -171,13 +171,14 @@ form `[code] message`, using the same codes as the REST API
 | `create_document` | OWNER/ADMIN/EDITOR | Create (or return) the document for a plan node |
 | `list_documents` | any member | Project documents with current revisions |
 | `get_document` | any member | One document with its current revision |
-| `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README) |
-| `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT |
-| `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process and returns the finished job. `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate) |
-| `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan` |
+| `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README). `style` (optional, `{"tone", "heading_depth"}` — see "Style controls (M6)" below; recorded in the revision's provenance) |
+| `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT. `style` (optional; omit to keep the current revision's style) |
+| `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process and returns the finished job. `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate), `style` (optional; stored on the job, so a worker run or a resume keeps it) |
+| `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan`, `style` (optional; stored on the job, so a resume keeps it) |
 | `resume_job` | OWNER/ADMIN/EDITOR | Resume a PAUSED or FAILED batch / long-document job. SUCCEEDED documents — and, for a long-document job, SUCCEEDED sections — are never regenerated; only failed, skipped, or not-yet-attempted work runs again. A dead-lettered job cannot be resumed this way (requeue it from the dead-letter queue instead). With a Redis queue available the resumed job is re-enqueued for the worker; otherwise it runs synchronously in-process |
 | `run_validation` | OWNER/ADMIN/EDITOR | Deterministic validation (layers A–D) + advisory layer E; `semantic_mode="advisory"` (default) / `"provider"` (provider-backed JSON review; findings `E-PROVIDER-*`, always `NOT_VERIFIED`) |
 | `run_self_validation` | OWNER/ADMIN/EDITOR | Self-validation loop (M4): validate the document's current revision, deterministically repair the repairable blocking findings (template engine) or re-generate via the provider with the findings as instruction (provider engine), re-validate — at most 3 iterations, then escalate to a human with the exact failing findings attached. The loop never approves anything and never waives anything; every new revision is DRAFT. `engine` (`"template"` default / `"provider"`), `provider_name`, `max_iterations` (1–3) |
+| `revise_with_provider_feedback` | OWNER/ADMIN/EDITOR | Provider drafting feedback (M7): run a provider semantic review (`semantic_mode="provider"`) on the current revision, then revise the document with the review's `E-PROVIDER-*` findings as the revision instruction — automatically. Advisory only: the findings keep their `NOT_VERIFIED` status, and the findings the revision was written against are recorded in the new revision's `provenance["provider_feedback"]`. No findings → no revision (`feedback_applied: false`). No provider configured → `provider_not_configured`, nothing created. `engine` (`"template"` default / `"provider"`), `provider_name`, `style` (optional; omit to keep the current revision's style) |
 | `list_glossary_terms` | any member | The plan's glossary terms, ordered by term |
 | `add_glossary_term` | OWNER/ADMIN/EDITOR | Add one term to a plan's glossary (`term`, `definition`, optional `canonical_value` — a number the term must agree with, e.g. "100 requests per minute"); a term that already exists (case/whitespace-insensitive) is rejected (409) |
 | `update_glossary_term` | OWNER/ADMIN/EDITOR | Change a term's `definition` and/or `canonical_value` (the term text itself is immutable — rename by remove + add); clearing `canonical_value` with `""` removes the number rule |
@@ -399,6 +400,82 @@ validation rules:
   `NOT_VERIFIED (live)` until a real provider call is observed
   with a configured key and the user's approval of the spend.
 
+## Style controls (M6) + provider drafting feedback (M7)
+
+**Style (M6).** Every generation tool that creates revisions
+(`generate_document`, `revise_document`, `generate_batch`,
+`generate_long_document`) accepts an optional `style` object:
+
+```json
+{"tone": "formal" | "plain" | "concise", "heading_depth": 1 | 2 | 3}
+```
+
+- `tone` selects the register of the template engine's label
+  lines. `formal` (default) is the historical wording — a
+  `formal` draft is byte-identical to every draft generated
+  before M6. `plain` uses short, everyday phrasing
+  ("What this document is for: …"); `concise` uses short labels
+  ("Purpose: …"). Only the connective labels change — quoted
+  facts, markers and section titles never do.
+- `heading_depth` controls the heading structure inside each
+  section: `1` is flat (historical); `2` groups the body under
+  `###` sub-headings (Requirements, Sources, Upstream, Notes);
+  `3` adds a `####` heading per source fact / upstream
+  reference. Section titles themselves always stay `##`, so the
+  required-section checks keep working — a depth-2 draft
+  validates clean.
+- Precedence: an explicit per-call style wins; otherwise the
+  brief's `tone` is honoured when it names a known tone;
+  otherwise the default. For a REVISE-family call with no
+  explicit style, the style the target revision was written in
+  is kept (so revising a plain document stays plain). The
+  self-validation loop (M4) preserves the revision's style
+  through its repairs the same way. The style used is recorded
+  in every revision's `provenance["style"]`, and for batch /
+  long-document jobs it is stored on the job
+  (`job.parameters.style`), so a worker run or a resume keeps it.
+- Provider engine: the style is passed to the provider as a
+  "Style rule (M6)" paragraph in the prompt (same for the
+  section-scoped prompt). The provider is instructed, not
+  forced — its output is still checked by the post-generation
+  checks. The caller's `instruction` is likewise appended to
+  both provider prompts as "Additional instruction" — previously
+  the instruction was assembled into the context but never
+  reached the prompt, so a provider REVISE could not act on the
+  findings it was given (fixed here; this also makes M4's
+  provider path real).
+- An invalid style (unknown tone, `heading_depth` outside 1–3,
+  unknown key, non-object) is rejected with
+  `validation_error` before any job row or revision is created.
+
+**Provider feedback (M7).** `revise_with_provider_feedback`
+(ROADMAP R2.4) makes the provider semantic review a drafting
+input: it runs `run_validation(semantic_mode="provider")` on
+the current revision, takes the `E-PROVIDER-*` findings, builds
+the revision instruction from them, and generates a REVISE
+revision (template engine by default — deterministic; provider
+engine when asked, one generation call). The findings the
+revision was written against are recorded in the new revision's
+`provenance["provider_feedback"]` — that is the acceptance
+check. The review run itself is persisted before any
+generation, so it survives even if the revision that follows
+fails. When the review returns no findings, no revision is
+created. When no provider is configured the call fails with
+`provider_not_configured` and creates nothing. Advisory only:
+the findings keep their `NOT_VERIFIED` status, the tool never
+approves and never waives, and the new revision is DRAFT.
+
+**Provider gate (honest).** No live provider is configured in
+this deployment, so both provider paths (the M6 style paragraph
+in a provider prompt, the M7 review + provider REVISE) are
+designed and tested against test-only stub adapters only and
+remain `NOT_VERIFIED (live)` until a real provider call is
+observed with a configured key and the user's approval of the
+spend. R2.3 (template-change impact), which the roadmap lists as
+M6's template-side dependency, is NOT implemented here: M6 is
+the per-call style surface only; reacting to template changes
+remains open work.
+
 ## Rate limits, quotas, health, metrics, logs (P4/P5)
 
 No new MCP tool was added for this (still 35 tools at that time; M4/M5 later added 5 more, total 40). The limits
@@ -570,7 +647,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (35 / 4 / 2);
+- exact tool/resource/prompt inventory (41 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -695,8 +772,39 @@ a stub that always returns out-of-order content (3 provider
 calls, never more); bad parameters and a document with no revision
 are rejected.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (246 passed, 1 skipped).
+`tests/test_style.py` (9 tests, pure unit — no DB, no MCP):
+`resolve_style` (defaults, explicit-over-brief-tone precedence,
+unknown brief tone ignored, invalid explicit values rejected);
+the style prompt text; the template engine — formal + depth 1 is
+byte-identical to a style-less render, the three tones change
+only the labels (quoted facts and section titles unchanged),
+heading depth 2 groups sections under `###` (depth 3 adds a
+`####` per source fact), and the same style renders
+deterministically.
+
+`tests/test_mcp_m6_m7.py` (12 tests, in-memory FastMCP client):
+M6 — the three tones produce visibly different drafts and no
+style equals formal; heading depth 2 groups sections and the
+grouped draft validates with no `VAL-REQUIRED-SECTIONS`
+failure; depth 3 adds `#### Source:` headings; the style is
+recorded in `provenance["style"]` (`provider_feedback` is `[]`
+when none was fed in); invalid styles are rejected with no
+revision created; the style rule and the caller instruction
+reach the provider prompt (recording stub); batch and
+long-document jobs keep the style (`job.parameters.style`, and
+the revisions carry it); a revise with no style keeps the
+revision's style, an explicit style overrides it. M7 — the
+feedback tool revises against the stub review's two findings
+(`feedback_applied`, revision v2, both rule ids in
+`provenance["provider_feedback"]`, findings still
+`NOT_VERIFIED`, revision DRAFT, review run persisted with
+`semantic_mode="provider"`); with `engine="provider"` the
+generation prompt carries the findings as its instruction;
+no findings → no revision; no provider →
+`provider_not_configured` with no revision; REVIEWER forbidden.
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (267 passed, 1 skipped).
 
 ## Verifikasi live
 

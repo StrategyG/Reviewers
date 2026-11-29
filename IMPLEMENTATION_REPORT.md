@@ -1368,3 +1368,255 @@ membership). Serializer baru `glossary_term_to_dict`.
 - R2.1/R2.2 di ROADMAP.md ditandai MCP DONE di PR ini; bagian
   provider (R2.4, semantic check lintas-dokumen) tetap advisory
   dan belum terverifikasi live.
+
+## Addendum — M6+M7: style/template controls + provider drafting feedback — 29 Nov 2026 (branch `mcp/style-provider-feedback`)
+
+### Desain (temuan audit)
+
+- Tidak ada konsep style di jalur generasi. Satu-satunya `tone`
+  yang ada adalah field brief (disimpan di snapshot, ditaruh di
+  `context["terminology"]["tone"]`) — template engine TIDAK
+  membacanya. Brief tone = teks bebas.
+- `local_draft._section_body` menulis baris deterministik per
+  section (preceding-sections, purpose, reader, brief
+  purpose/scope/background, maks 2 source facts, upstream,
+  acceptance criteria, assumptions, open questions, NEEDS_INPUT
+  coverage); `_assemble_full` = judul + notice + `##` sections +
+  Provenance. `split_sections` split HANYA pada `^##\s+` —
+  baris `###` tidak match (karakter ke-3 `#`, bukan whitespace)
+  → aman dipakai untuk grouping heading depth 2/3.
+- `generation_service._save_revision` membangun provenance dict
+  {generation_mode, engine, markers, notes, context_log,
+  derived_from_revision_id, claims} — tempat `style` dan
+  `provider_feedback` dicatat. `_generate_one` →
+  `assemble_context`; `run_batch_job` (worker) merekonstruksi
+  argumen dari `job.parameters` → style HARUS disimpan di
+  job.parameters agar worker run / resume mempertahankannya;
+  `resume_job` juga membaca job.parameters. REST memanggil
+  generate_single/generate_batch tanpa style → default None =
+  perilaku lama (formal/depth 1).
+- Celah laten jalur provider M4 (diperbaiki di PR ini):
+  `_provider_prompt` / `_provider_section_prompt` TIDAK memuat
+  `context["instruction"]` — findings-as-instruction yang dikirim
+  M4 ke provider tidak pernah sampai ke prompt provider.
+  Provider engine M4 sebelumnya hanya bekerja di tes karena
+  stub test-only membaca instruction dari parameter fungsi,
+  bukan dari prompt. Kedua prompt provider kini menambahkan
+  paragraf style (bila `context["style"]` ada) DAN paragraf
+  `"Additional instruction: " + context["instruction"]` (bila
+  ada).
+- `validation_service.run_validation(..., semantic_mode="provider")`
+  → layer E `_provider_semantic_review`: findings rule_id
+  `E-PROVIDER-*`, status selalu NOT_VERIFIED, advisory=True.
+  Review tanpa provider → ProviderNotConfiguredError. Stub tes:
+  `SemanticStubAdapterTestOnly` di `tests/test_provider_semantic.py`.
+- MCP mirrors the service layer (roadmap §7): kapabilitas hidup
+  di service layer, tool MCP hanya wrapper tipis. R2.4 di roadmap
+  ditandai MCP DONE di PR ini. R2.3 (template-change impact)
+  tetap terbuka — M6 mengimplementasi permukaan style per-call
+  saja, bukan re-validasi saat template berubah.
+
+### Yang diimplementasi
+
+**M6 — `app/services/style.py` (baru) + threading style.**
+`TONES = ("formal", "plain", "concise")`;
+`DEFAULT_STYLE = {"tone": "formal", "heading_depth": 1}`;
+`resolve_style(style, *, brief_tone=None)` — validasi ketat
+(hanya dict; keys ⊆ {tone, heading_depth}; tone ∈ TONES;
+heading_depth int 1..3, bukan bool; selain itu ValidationError);
+precedence: explicit > brief tone bila dikenal
+(case-insensitive, strip) > default; brief tone tak dikenal
+DIABAIKAN (bukan error). `STYLE_LABELS` per tone (formal = wording
+historis persis: purpose "Purpose of this document", reader
+"Intended reader", criterion "Acceptance criterion", assumption
+"Project assumption from the brief", open_questions "Open
+questions from the brief remain unanswered", builds_on "Builds on
+upstream document", follows "This section follows"; plain: "What
+this document is for"/"Who reads this"/"What it must do"/"What we
+assume"/"Still open"/"Builds on"/"This section comes after";
+concise: "Purpose"/"Reader"/"Must"/"Assumption"/"Open"/"Builds
+on"/"After"). `labels_for(style)`; `style_prompt_text(style)` →
+paragraf "Style rule (M6): tone 'X', heading depth N...." untuk
+prompt provider.
+`local_draft._section_body` ditulis ulang memakai grup (preceding
+/ Requirements / Sources / Upstream / Notes) sebagai pasangan
+(sub-heading, line): depth 1 = flat (output formal byte-identik
+dengan pra-M6); depth 2 = grup di bawah `### Requirements|
+Sources|Upstream|Notes` (hanya grup non-kosong); depth 3 = depth
+2 + `#### Source: <title>` per source fact dan `#### Upstream:
+<document_id>` per upstream. Import style di dalam fungsi
+(`from app.services import style as _style`) untuk hindari
+siklus. Judul section tetap `##`.
+`generation_service.py`: import `style as style_service`;
+`generate_single(..., style=None, provider_feedback=None)`
+(raw style disimpan di job.parameters["style"]);
+`_generate_one(..., style=None, provider_feedback=None)` —
+setelah assemble_context: bila style None dan `previous` ada →
+style = previous.provenance["style"] (REVISE mempertahankan
+gaya revisi target); `context["style"] = resolve_style(style,
+brief_tone=terminology.tone)`; `_create_batch_job(...,
+style=None)` → parameters["style"]; `generate_batch` /
+`_run_batch_sync` / `_run_batch_items` meneruskan style;
+`run_batch_job` membaca `params.get("style")`; `resume_job`
+meneruskan `params.get("style")`; `_resolve_generation_context
+(..., style=None)` set context["style"] ter-resolve;
+`_run_sectional_items` memakai style eksplisit else
+`params.get("style")`; `generate_long_document(..., style=None)`
+resolve lebih dulu (style invalid gagal SEBELUM job row dibuat)
++ simpan di parameters; `_save_revision(...,
+provider_feedback=None)` → provenance + `"style":
+context.get("style") or DEFAULT_STYLE` + `"provider_feedback":
+provider_feedback or []`.
+`self_validation.py` (M4): loop mempertahankan style revisi
+current — template path `_resolve_generation_context(...,
+style=(revision.provenance or {}).get("style"))`; provider path
+`generate_single(..., style=...)`; `_empty_context(document,
+plan, *, style=None)` kini menyertakan style.
+MCP `server.py`: param `style: dict | None` di
+`generate_document`, `revise_document`, `generate_batch`,
+`generate_long_document`; `_generate` helper meneruskan style.
+
+**M7 — `app/services/provider_feedback.py` (baru).**
+`revise_with_provider_feedback(db, *, document, actor,
+engine="template", provider_name=None, style=None) -> dict`:
+(1) engine divalidasi via GenerationEngine (selain itu
+ValidationError); dokumen tanpa revisi → ConflictError;
+(2) `run_validation(semantic_mode="provider")` pada revisi
+current (ProviderNotConfiguredError merambat sebagai caller
+error); (3) findings = ValidationFinding run itu dengan rule_id
+LIKE `E-PROVIDER-%` urut created_at; **`db.commit()` setelah
+query** (run + findings + audit VALIDATION_COMPLETED persist
+meski generasi sesudahnya gagal/rollback); (4) tak ada findings
+→ return `{feedback_applied: False, ..., reason: "provider
+semantic review returned no findings; no revision was created"}`
+TANPA revisi; (5) plan via `db.get(DocumentPlan,
+document.plan_id)` (None → ConflictError), node via select
+DocumentNode (None → ConflictError); (6) instruction lokal
+`_feedback_instruction(findings)` (framing "Provider semantic
+review (advisory) flagged these findings on the current revision.
+Revise the document to address each one, changing nothing else:"
++ `- [RULE] message (suggested action:...)` per finding —
+SENGAJA tidak reuse `_findings_instruction` M4 agar sumber
+tidak salah label); (7) `generate_single(mode=REVISE, engine,
+provider_name, instruction,
+target_revision_id=document.current_revision_id, style,
+provider_feedback=[_finding_summary...])`; error dari
+generate_single DI-RAISE; (8) return `{feedback_applied: True,
+document_id, revision_id, revision_version, validation_run_id,
+findings, engine, job_id}`. `_finding_summary` = {rule_id,
+layer, severity, status, message, section, evidence}. **Tanpa
+migrasi, tanpa enum audit baru** (DOCUMENT_REVISION_CREATED +
+VALIDATION_COMPLETED sudah mencakup).
+
+**MCP — 40 → 41 tool** (`app/mcp/server.py`):
+`revise_with_provider_feedback(document_id,
+engine="template", provider_name=None, style=None)`
+(WRITE_ROLES via `_document_for`; provider_name HANYA untuk
+generasi — review selalu memakai default provider; Field
+description mendokumentasikan itu) → mengembalikan
+`{"provider_feedback": result}`. `tests/test_mcp_server.py`
+EXPECTED_TOOLS diperbarui 40 → 41.
+
+### Verifikasi
+
+- Tes baru 21/21 PASS: `tests/test_style.py` (9, unit murni
+  resolve_style + render template: default/precedence/penolakan
+  invalid, prompt text, formal==historis byte-identik, tone
+  hanya mengubah label, depth grouping, determinisme) +
+  `tests/test_mcp_m6_m7.py` (12, in-memory FastMCP client):
+  M6 — tiga tone berbeda nyata + default==formal (perbandingan
+  body menormalisasi baris "Generation job: <uuid>" di
+  Provenance), depth 2 grouping + validasi tanpa
+  VAL-REQUIRED-SECTIONS FAIL, depth 3 `#### Source:`, style di
+  provenance + provider_feedback [], style invalid ditolak tanpa
+  revisi, style+instruction sampai ke prompt provider (stub
+  perekam), batch + long-doc mempertahankan style, revise
+  mempertahankan style saat style diomit + override eksplisit;
+  M7 — stub gabungan `FeedbackStubAdapterTestOnly` (prompt review
+  → JSON `_VALID_FINDINGS` dari test_provider_semantic:
+  E-PROVIDER-UNCLEAR + E-PROVIDER-MISSING; prompt generasi →
+  dokumen whole-doc bersih; mencatat semua calls) terdaftar
+  sebagai `test-only-feedback` + `settings.ai_provider`
+  di-monkeypatch: feedback merevisi dokumen (v2, findings di
+  provenance, status tetap NOT_VERIFIED, run semantic_mode
+  provider persist, dokumen tetap DRAFT), engine provider
+  memasukkan findings ke prompt generasi ("Additional
+  instruction: Provider semantic review..." + E-PROVIDER-UNCLEAR),
+  findings kosong → feedback_applied False tanpa revisi, tanpa
+  provider → provider_not_configured, reviewer → forbidden.
+  Regresi targeted PENUH: 111 passed, 0 gagal, 129,64 dtk
+  (test_phase3_generation, test_phase4_validation,
+  test_mcp_long_document, test_mcp_batch, test_mcp_m4_m5,
+  test_mcp_rate_limits, test_self_validation,
+  test_provider_semantic, test_mcp_m6_m7, test_style,
+  test_mcp_server).
+- Live smoke 34/34 PASS (`/tmp/gde-m6m7-live-smoke.py`, uvicorn
+  asli :8128 + DB dev + Redis asli + MCP stdio asli via client.py):
+  list-tools 41 tool (tool baru terdaftar); 3 tone berbeda +
+  determinisme default==formal; depth 2 grouping + `##` titles +
+  validasi tanpa VAL-REQUIRED-SECTIONS FAIL; style di provenance;
+  style invalid ditolak tanpa revisi; **M7 tanpa provider →
+  provider_not_configured + tanpa revisi** (bukti gate; alur M7
+  live tetap NOT_VERIFIED — hanya stub); batch plain SUCCEEDED +
+  parameters["style"] tersimpan + revisi batch membawa style
+  plain. Konektor `custom.gde` diperbarui ke 41 tool (tools.json
+  dari list-tools live di branch + ALLOWED_TOOLS + CONNECTOR.md).
+- Full suite branch: **267 passed, 1 skipped, 2 warnings,
+  342,84 dtk** (baseline main 246 + 21 baru, 0 regresi; 268
+  terkumpul — 1 skip yang sama seperti baseline).
+
+### Diagnosis yang tercatat (bukan bug aplikasi)
+
+- **Bug nyata selama implementasi — def line termakan edit.**
+  Dua edit berurutan ke blok prompt di `generation_service.py`
+  memakai old_text yang berakhir dengan baris `def` fungsi
+  berikutnya tanpa mengembalikannya di new_text → baris
+  `def _provider_section_prompt(...)` dan
+  `def _extract_provider_section_body(...)` HILANG (bodi fungsi
+  jadi kode tak terjangkau di dalam fungsi sebelumnya; file
+  tetap parse). Terbongkar oleh 2 tes M2 provider
+  (`test_long_document_mid_run_failure_resumes_from_last_finished`,
+  `test_section_provider_citations_land_in_provenance`) dengan
+  NameError. Keduanya dipulihkan; verifikasi: `git diff` hunks
+  bersih (hanya tambahan) + cek AST semua fungsi kunci ada.
+  Pelajaran: setelah edit yang old_text-nya menyentuh batas
+  fungsi, cek `git diff` untuk penghapusan baris `def`.
+- **Dua kegagalan tes awal adalah bug TES (bukan aplikasi):**
+  (1) perbandingan body beda hanya di job-id Provenance →
+  dinormalisasi regex; (2) urutan batch-sebelum-long-doc →
+  dibalik (long-doc HARUS jalan sebelum batch — sectional
+  runner merekonsiliasi dari revisi yang ada).
+- **Koreksi skrip smoke (bukan aplikasi):** (1) `client.py
+  call-tool` butuh `--arguments-file` (bukan
+  `--arguments-json`); (2) `mcp()` harus unwrap
+  `content[0].text` sebagai JSON payload (bukan envelope
+  CallToolResult mentah); (3) `body()` membandingkan konten
+  PENUH termasuk front matter (timestamp beda) → front matter
+  di-strip dengan `local_draft.split_front_matter`; (4) cek
+  provenance SALAH ekspektasi: POST create dokumen kedua untuk
+  node N002 mengembalikan dokumen yang SAMA (`get_or_create_document`)
+  → generate depth-2 merevisi N002 menjadi v2 dengan style
+  formal/2 — ekspektasi cek diperbaiki dan ditambah cek
+  provenance N003 pasca-batch == plain; (5) panggilan M7 ditolak
+  client.py karena `revise_with_provider_feedback` belum ada di
+  ALLOWED_TOOLS konektor (cek "M7 gate creates no revision" lolos
+  secara vakum) — konektor diperbarui DULU, lalu smoke di-run
+  ulang sampai 34/34 nyata.
+- **Quirk `local_draft.split_front_matter` diimpor di skrip
+  smoke via `sys.path` repo** — sama seperti skrip smoke
+  sebelumnya, skrip ini bergantung pada kode repo untuk
+  membandingkan body tanpa front matter.
+
+### Keterbatasan (jujur)
+
+- Jalur provider M6 (style paragraph di prompt provider) dan M7
+  (review + REVISE provider) HANYA diuji dengan stub test-only
+  (NOT_VERIFIED live); butuh kunci provider + persetujuan biaya
+  user sebelum klaim live.
+- R2.3 (template-change impact) TETAP terbuka — M6 adalah
+  permukaan style per-call; re-validasi saat template berubah
+  bukan bagian PR ini.
+- Provider engine menerima style sebagai instruksi teks — tidak
+  ada enforcement bahwa output provider benar-benar mengikuti
+  tone/depth yang diminta; post-generation checks tetap jalan,
+  tapi tidak ada check yang meng-assert tone.
