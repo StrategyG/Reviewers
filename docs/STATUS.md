@@ -10,7 +10,7 @@
 - Server-side model provider gateway: NOT IMPLEMENTED.
 - Full semantic planning/validation: NOT IMPLEMENTED.
 - Authentication/role authorization and multi-tenant isolation: NOT IMPLEMENTED.
-- Remote HTTP transport and production hardening: NOT IMPLEMENTED.
+- Remote HTTP transport for the document-generation MCP: NOT IMPLEMENTED. A separate browser-only MCP entry point supports OAuth-protected Streamable HTTP, but no live identity provider or cloud deployment is configured.
 - MCP resources: overview, exact plan version, context bundle, and documents.
 - MCP prompts: brief analysis, context-bound drafting, and exact-revision review.
 - Production readiness: NOT VERIFIED.
@@ -68,10 +68,10 @@
 - Scope includes connection registry, capability discovery, isolated browser runtime, session/login handoff, site adapters, UI state detection, task lifecycle, artifact capture/verification, security, evidence, and site-specific qualification.
 - ChatGPT Free is considered only as a compatible MCP client where the actual client/account supports the connection. This does not grant access to ChatGPT's internal Cloud Browser.
 - Google Flow is a candidate site workflow only; no live connection or compatibility is claimed. Site automation remains conditional on technical feasibility, authorization and applicable site policy.
-- Feature status: **PLANNED / NOT IMPLEMENTED / NOT SITE-QUALIFIED**.
+- Historical status at initial roadmap adoption: PLANNED. Superseded by the runtime delivery recorded below: **PARTIALLY IMPLEMENTED / NOT CLOUD-DEPLOYED / NOT SITE-QUALIFIED**.
 - Production readiness remains **NOT VERIFIED / NO-GO**.
 
-- Added proposed UACE/UUAB MCP tools and read-resource contracts to `docs/MCP_INTERFACE.md`; these are interface proposals, not registered runtime tools yet.
+- Added proposed native UACE connection-management and durable browser-task tools to `docs/MCP_INTERFACE.md`; these remain proposals. The initial read-only browser tools listed separately are implemented.
 
 
 
