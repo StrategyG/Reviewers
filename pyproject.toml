@@ -6,11 +6,12 @@ name = "reviewers-universal-document-mcp"
 version = "0.5.1"
 description = "Domain-neutral MCP server for structured text document generation"
 requires-python = ">=3.10"
-dependencies = ["mcp>=1.0.0,<2.0.0"]
+dependencies = ["mcp>=1.30.0,<2.0.0"]
 [project.optional-dependencies]
 test = ["pytest>=8", "pytest-asyncio>=0.23"]
-browser = ["playwright>=1.49,<2.0"]
+browser = ["playwright>=1.49,<2.0", "PyJWT[crypto]>=2.8,<3.0"]
 [project.scripts]
 reviewers-mcp = "reviewers.server:mcp.run"
+reviewers-browser-mcp = "reviewers.browser_server:run"
 [tool.setuptools.packages.find]
 where = ["src"]
