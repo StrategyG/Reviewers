@@ -11,3 +11,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build isolated browser MCP image
         run: docker build --pull --file Dockerfile.browser --tag reviewers-browser-mcp:ci .
+      - name: Launch Chromium in hardened non-root container
+        run: |
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,nosuid,nodev,size=512m \
+            --shm-size=512m \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            -e REVIEWERS_BROWSER_ENABLED=1 \
+            -e REVIEWERS_BROWSER_ALLOWED_DOMAINS=example.com \
+            --entrypoint python \
+            reviewers-browser-mcp:ci -m reviewers.browser_smoke
