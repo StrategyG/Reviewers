@@ -35,6 +35,27 @@ class Settings(BaseSettings):
     storage_dir: str = "storage"  # local storage adapter root (gitignored)
     max_upload_bytes: int = 10 * 1024 * 1024  # 10 MB per uploaded source file
 
+    # --- Google Drive export sync ---
+    # When BOTH are set, every created export package is also uploaded
+    # to this Drive folder (service-account credentials; the folder
+    # must be shared with the service account's email). When either
+    # is unset, exports stay local-only — no behaviour change.
+    # The credential file is a service-account JSON key; it is read
+    # from disk at upload time and never logged or stored in the DB.
+    # drive_upload_on_export=False keeps the local export but skips
+    # the automatic upload (manual upload via MCP still works).
+    drive_service_account_file: str | None = None
+    drive_folder_id: str | None = None
+    drive_upload_on_export: bool = True
+
+    @property
+    def drive_enabled(self) -> bool:
+        """True when a Drive upload target is fully configured."""
+        return bool(
+            (self.drive_service_account_file or "").strip()
+            and (self.drive_folder_id or "").strip()
+        )
+
     # --- AI provider (Fase 3) ---
     # No provider is configured by default (spec section 0.6). When
     # unset, provider-engine generation fails with a clear

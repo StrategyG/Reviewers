@@ -62,6 +62,7 @@ from app.domain.enums import (
     ProjectState,
 )
 from app.domain.errors import ConflictError, NotFoundError, ValidationError
+from app.infra.drive import DriveError, build_drive_client
 from app.models.document import Document, DocumentRevision
 from app.models.export import (
     EXPORT_INTEGRITY_CORRUPT,
@@ -579,10 +580,16 @@ def create_export(
 ) -> tuple[ExportPackage, list[dict]]:
     """Build, verify, and persist one immutable export package.
 
-    Returns ``(package, excluded_documents)``. Raises ConflictError
+    Returns ``(package, excluded_documents, drive_upload)``. Raises ConflictError
     (409) when a required document is not exportable, ValidationError
     (422) on an unsafe path/format, NotFoundError (404) when a
     requested document does not belong to this project/plan.
+
+    ``drive_upload`` describes the Google Drive step (see
+    :func:`upload_export_to_drive`): ``uploaded`` / ``failed`` /
+    ``disabled`` / ``skipped`` / ``already_uploaded`` /
+    ``not_uploaded``. A failed or skipped upload never fails the
+    export itself — the local ZIP stays the source of truth.
     """
     if package_format != "zip":
         raise ValidationError(
@@ -597,7 +604,9 @@ def create_export(
             )
         ).scalars().first()
         if existing is not None:
-            return existing, []
+            # Idempotent repeat: no new side effects — no re-upload.
+            # Report the package's current Drive state instead.
+            return existing, [], _drive_status_for_existing(existing)
 
     plan = db.execute(
         select(DocumentPlan).where(
@@ -918,7 +927,129 @@ def create_export(
                 "size_bytes": package.size_bytes, "sha256": package.sha256,
                 "file_name": file_name},
     )
-    return package, excluded
+
+    # Google Drive copy (best-effort, never fails the export): when
+    # Drive is configured and automatic upload is on, upload the ZIP
+    # now; otherwise report why no upload happened.
+    if not settings.drive_enabled:
+        drive_upload = {
+            "status": "disabled",
+            "reason": (
+                "Google Drive is not configured "
+                "(drive_service_account_file + drive_folder_id unset)"
+            ),
+        }
+    elif not settings.drive_upload_on_export:
+        drive_upload = {
+            "status": "skipped",
+            "reason": "automatic Drive upload is disabled (drive_upload_on_export=false)",
+        }
+    else:
+        drive_upload = upload_export_to_drive(db, package=package, actor=actor)
+    return package, excluded, drive_upload
+
+
+def _drive_status_for_existing(package: ExportPackage) -> dict:
+    """Drive status for an idempotent repeat (no new side effects)."""
+    if package.drive_file_id:
+        return {
+            "status": "already_uploaded",
+            "drive_file_id": package.drive_file_id,
+            "drive_web_link": package.drive_web_link,
+        }
+    if not settings.drive_enabled:
+        return {
+            "status": "disabled",
+            "reason": (
+                "Google Drive is not configured "
+                "(drive_service_account_file + drive_folder_id unset)"
+            ),
+        }
+    return {
+        "status": "not_uploaded",
+        "reason": (
+            "package was created before Drive was configured; "
+            "upload it with upload_export_to_drive"
+        ),
+    }
+
+
+def upload_export_to_drive(
+    db: Session, *, package: ExportPackage, actor: User,
+    drive_client=None,
+) -> dict:
+    """Upload one export package's ZIP to the configured Drive folder.
+
+    Returns a ``drive_upload`` dict: ``uploaded`` (with
+    ``drive_file_id`` / ``drive_web_link`` / ``updated_existing``),
+    ``failed`` (with a short ``error``), or ``disabled`` (Drive not
+    configured). A failure NEVER raises and never touches the local
+    export — the ZIP on disk stays the source of truth; the failure
+    is audited (``export.drive.upload_failed``) and reported so the
+    caller can retry with this same function.
+
+    Re-uploading a package that already has a ``drive_file_id``
+    UPDATES that Drive file instead of creating a duplicate, so the
+    folder never litters with copies of one package version.
+    """
+    if not settings.drive_enabled:
+        return {
+            "status": "disabled",
+            "reason": (
+                "Google Drive is not configured "
+                "(drive_service_account_file + drive_folder_id unset)"
+            ),
+        }
+    try:
+        client = drive_client or build_drive_client()
+        if client is None:  # pragma: no cover - settings changed mid-call
+            raise DriveError("Google Drive is not configured")
+        zip_bytes = package_file_path(package).read_bytes()
+        result = client.upload_file(
+            name=package.file_name, data=zip_bytes,
+            existing_file_id=package.drive_file_id,
+        )
+    except DriveError as exc:
+        audit_service.record_event(
+            db, event_type=AuditEventType.EXPORT_DRIVE_UPLOAD_FAILED,
+            user_id=actor.id, project_id=package.project_id,
+            entity_type="export_package", entity_id=str(package.id),
+            detail={"version": package.version, "file_name": package.file_name,
+                    "error": str(exc)[:200]},
+        )
+        db.commit()
+        return {"status": "failed", "error": str(exc)[:200]}
+    except OSError as exc:
+        audit_service.record_event(
+            db, event_type=AuditEventType.EXPORT_DRIVE_UPLOAD_FAILED,
+            user_id=actor.id, project_id=package.project_id,
+            entity_type="export_package", entity_id=str(package.id),
+            detail={"version": package.version, "file_name": package.file_name,
+                    "error": f"local export file unreadable: {exc}"[:200]},
+        )
+        db.commit()
+        return {"status": "failed", "error": f"local export file unreadable: {exc}"[:200]}
+    updated_existing = package.drive_file_id is not None
+    package.drive_file_id = result.get("id")
+    package.drive_web_link = result.get("webViewLink")
+    package.drive_uploaded_at = datetime.now(timezone.utc)
+    audit_service.record_event(
+        db, event_type=AuditEventType.EXPORT_DRIVE_UPLOADED,
+        user_id=actor.id, project_id=package.project_id,
+        entity_type="export_package", entity_id=str(package.id),
+        detail={"version": package.version, "file_name": package.file_name,
+                "drive_file_id": package.drive_file_id,
+                "drive_web_link": package.drive_web_link,
+                "updated_existing": updated_existing,
+                "size_bytes": package.size_bytes, "sha256": package.sha256},
+    )
+    db.commit()
+    return {
+        "status": "uploaded",
+        "drive_file_id": package.drive_file_id,
+        "drive_web_link": package.drive_web_link,
+        "updated_existing": updated_existing,
+    }
 
 
 def delete_export(db: Session, *, package: ExportPackage, actor: User) -> dict:
@@ -930,6 +1061,11 @@ def delete_export(db: Session, *, package: ExportPackage, actor: User) -> dict:
         "version": package.version, "plan_version": package.plan_version,
         "size_bytes": package.size_bytes, "sha256": package.sha256,
         "file_name": package.file_name,
+        # The Drive copy is NOT deleted with the local package: the
+        # repository keeps its history. The file id is retained here
+        # so the Drive copy can be found (and removed, by hand) later.
+        "drive_file_id": package.drive_file_id,
+        "drive_web_link": package.drive_web_link,
     }
     try:
         path = package_file_path(package)

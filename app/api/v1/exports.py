@@ -81,7 +81,7 @@ def create_export_endpoint(project_id: uuid.UUID, payload: ExportCreateRequest,
             )
         ).scalars().first()
         is_repeat = existing is not None
-    package, excluded = export_service.create_export(
+    package, excluded, drive_upload = export_service.create_export(
         db, project=access.project, actor=access.user,
         document_ids=payload.document_ids,
         idempotency_key=payload.idempotency_key,
@@ -93,6 +93,7 @@ def create_export_endpoint(project_id: uuid.UUID, payload: ExportCreateRequest,
     # original excluded list from the manifest), not a fresh one.
     resp = _response(db, package, include_manifest=True,
                      excluded=None if is_repeat else excluded)
+    resp.drive_upload = drive_upload
     # Idempotent repeat: 200 with the original package, not a new version.
     from fastapi.responses import JSONResponse
     return JSONResponse(

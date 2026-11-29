@@ -231,6 +231,11 @@ class AuditEventType(str, enum.Enum):
     EXPORT_CREATED = "export.created"
     EXPORT_DOWNLOADED = "export.downloaded"
     EXPORT_DELETED = "export.deleted"
+    # Google Drive export sync: a package ZIP was uploaded to Drive,
+    # or the upload was attempted and failed (the local export is
+    # unaffected — the ZIP on disk stays the source of truth).
+    EXPORT_DRIVE_UPLOADED = "export.drive.uploaded"
+    EXPORT_DRIVE_UPLOAD_FAILED = "export.drive.upload_failed"
 
 
 class ValidationStatus(str, enum.Enum):

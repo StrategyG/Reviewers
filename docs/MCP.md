@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (41)
+## Tools (42)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -188,8 +188,9 @@ form `[code] message`, using the same codes as the REST API
 | `submit_review` | OWNER/ADMIN/EDITOR | Submit one exact revision for review, assign a reviewer |
 | `decide_review` | assigned reviewer or OWNER/ADMIN | APPROVE / REQUEST_CHANGES / COMMENT; APPROVE binds to the exact revision. A reviewer may not approve their own revision (403), except a project OWNER — an OWNER self-approval is recorded explicitly as `self_approval_override` in the audit detail |
 | `create_waiver` | OWNER/ADMIN | Waiver with reason + scope (FINDING / RULE / DOCUMENT); optional `target_revision_id` binds the waiver to one exact revision — it never waives the same finding on a later revision |
-| `create_export` | OWNER/ADMIN/EXPORTER | Immutable versioned ZIP (real SHA-256 manifest); required docs must be ready or the export is blocked with the blocker list |
-| `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) |
+| `create_export` | OWNER/ADMIN/EXPORTER | Immutable versioned ZIP (real SHA-256 manifest); required docs must be ready or the export is blocked with the blocker list. When Google Drive is configured (see "Google Drive export sync" below) the ZIP is also uploaded to the Drive folder and the response carries `drive_upload` (`uploaded` / `failed` / `disabled` / `skipped`) plus `drive_file_id` / `drive_web_link` on the package |
+| `upload_export_to_drive` | OWNER/ADMIN/EXPORTER | Upload one export package's ZIP to the configured Google Drive folder (manual upload / retry). A re-upload UPDATES the existing Drive file instead of creating a duplicate. A failed upload never touches the local export — the ZIP on disk stays the source of truth |
+| `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) — including `drive_file_id` / `drive_web_link` / `drive_uploaded_at` when the package has a Drive copy |
 | `get_job` | any member | Generation job status, per-document items, error |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
@@ -476,6 +477,62 @@ M6's template-side dependency, is NOT implemented here: M6 is
 the per-call style surface only; reacting to template changes
 remains open work.
 
+## Google Drive export sync
+
+Export packages are immutable ZIPs on local disk by default. When
+Google Drive is configured, every created package is *also* uploaded
+to a Drive folder, so Drive becomes the repository copy of the
+release — the local ZIP stays the source of truth either way.
+
+**Configuration** (env vars, no `GDE_` prefix; all three live in
+`.env.example`):
+
+| Setting | Meaning |
+|---|---|
+| `DRIVE_SERVICE_ACCOUNT_FILE` | Path to a service-account JSON key (Google Cloud → IAM → service account → key). Read from disk at upload time; never logged, never stored in the DB |
+| `DRIVE_FOLDER_ID` | The Drive folder the ZIPs go into. The folder must be **shared with the service account's email** (Drive → folder → Share) — the account can only write where it has been granted access |
+| `DRIVE_UPLOAD_ON_EXPORT` | `true` (default): upload automatically on every `create_export`. `false`: skip the automatic upload; manual upload via `upload_export_to_drive` still works |
+
+When either of the first two is unset, Drive is **disabled** and
+exports behave exactly as before (local-only, no behaviour change).
+The server never acts as the user's own Google account: uploads run
+under the service account, with the least-privilege `drive.file`
+scope (only files this app creates or opens).
+
+**Behaviour.**
+
+- `create_export` (REST + MCP) uploads the ZIP right after writing
+  it locally, and the response carries `drive_upload`:
+  `uploaded` (with `drive_file_id` / `drive_web_link` /
+  `updated_existing`), `failed` (with a short `error`), `disabled`
+  (Drive not configured), or `skipped`
+  (`drive_upload_on_export=false`). The package row records
+  `drive_file_id` / `drive_web_link` / `drive_uploaded_at`, visible
+  via `get_export` and the REST export endpoints.
+- A failed upload **never fails the export**: the local ZIP is
+  created and downloadable as usual, the failure is audited
+  (`export.drive.upload_failed`, with the short error), and the
+  caller retries with `upload_export_to_drive`.
+- A re-upload of a package that already has a `drive_file_id`
+  **updates that Drive file** (same id + link) instead of creating
+  a duplicate, so one package version never litters the folder.
+- An idempotent `create_export` repeat never re-uploads: it reports
+  `already_uploaded` (or `not_uploaded` when the package predates
+  the Drive configuration — upload it manually).
+- `delete_export` removes the local ZIP + row but **does not**
+  delete the Drive copy: the repository keeps its history. The
+  retained audit detail carries `drive_file_id` /
+  `drive_web_link` so the Drive copy can be found (and removed by
+  hand) later.
+
+**Live verification status.** The upload path is verified against
+a fake Drive API in the test suite (`tests/test_drive_export.py`)
+and against the real server with a *missing* credential file (the
+fail-soft path: export 201 + `drive_upload=failed` + audit, 9/9
+smoke checks). A successful upload against real Drive is
+**NOT_VERIFIED (live)** until a service-account key + shared
+folder are configured and an upload is observed end to end.
+
 ## Rate limits, quotas, health, metrics, logs (P4/P5)
 
 No new MCP tool was added for this (still 35 tools at that time; M4/M5 later added 5 more, total 40). The limits
@@ -647,7 +704,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (41 / 4 / 2);
+- exact tool/resource/prompt inventory (42 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -803,8 +860,23 @@ generation prompt carries the findings as its instruction;
 no findings → no revision; no provider →
 `provider_not_configured` with no revision; REVIEWER forbidden.
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (267 passed, 1 skipped).
+`tests/test_drive_export.py` (11 tests): Google Drive export sync
+against a fake Drive API service object (the real Drive API is
+never touched): create with Drive unconfigured → local-only,
+`drive_upload=disabled`; create with Drive configured → one
+`files.create` into the configured folder with the ZIP bytes,
+`drive_file_id`/`drive_web_link`/`drive_uploaded_at` on the row
+and an `export.drive.uploaded` audit event; a failing Drive call →
+export still 201, `drive_upload=failed`, `export.drive.upload_failed`
+audited; re-upload updates the existing Drive file (no duplicate);
+idempotent repeat does not re-upload (`already_uploaded`);
+`drive_upload_on_export=false` skips the upload; MCP
+`upload_export_to_drive` (update path) + REVIEWER forbidden;
+`DriveClient` unit behaviour (missing key file → `DriveError`,
+transport errors wrapped).
+
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py tests/test_drive_export.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (278 passed, 1 skipped).
 
 ## Verifikasi live
 

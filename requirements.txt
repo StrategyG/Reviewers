@@ -26,3 +26,8 @@ httpx==0.28.1
 PyJWT==2.10.1
 bcrypt==4.3.0
 email-validator==2.2.0
+# Google Drive export sync: Drive API v3 client + service-account auth.
+# Only used when drive_service_account_file + drive_folder_id are set
+# (see app/core/config.py); exports stay local otherwise.
+google-api-python-client==2.202.0
+google-auth==2.63.1

@@ -1620,3 +1620,163 @@ EXPECTED_TOOLS diperbarui 40 → 41.
   ada enforcement bahwa output provider benar-benar mengikuti
   tone/depth yang diminta; post-generation checks tetap jalan,
   tapi tidak ada check yang meng-assert tone.
+
+## Addendum — Google Drive export sync — 29 Nov 2026 (branch `feature/google-drive-exports`)
+
+Permintaan user 29 Nov 2026 ~20:36 WIB ("Apakah setelah di
+generated melakukan penyimpanan ke google drive atau dropbox
+sebagai repository" → "Ya — buatkan untuk Google Drive").
+
+### Desain (temuan audit)
+
+- Sebelum fitur ini, GDE TIDAK menyimpan hasil generate ke
+  Drive/Dropbox (grep seluruh repo: nol pemanggilan API Drive/
+  Dropbox). Revisi dokumen tersimpan di PostgreSQL
+  (`document_revisions.content`), export ZIP ditulis ke disk lokal
+  (`storage/exports/<project_id>/<uuid>.zip`), dan adapter storage
+  (`app/infra/storage.py`, `LocalStorageAdapter`) hanya melayani
+  file sumber — interface-nya memang dirancang agar bisa diganti
+  adapter S3-compatible suatu hari, tapi hanya adapter lokal yang
+  ada.
+- `create_export` (service) mengembalikan `(package, excluded)` —
+  diubah jadi `(package, excluded, drive_upload)` agar hasil
+  langkah Drive terlihat pemanggil; kedua pemanggil (REST +
+  MCP) diperbarui.
+- Server TIDAK boleh bertindak sebagai akun Google user: upload
+  jalan di bawah service account (JSON key di
+  `drive_service_account_file`), scope least-privilege
+  `drive.file` (hanya file yang dibuat/dibuka aplikasi ini),
+  folder target (`drive_folder_id`) harus di-share ke email
+  service account tersebut. Kredensial tidak pernah dicatat di
+  log, tidak disimpan di DB, dan tidak dikembalikan di respons
+  mana pun — hanya id + link file hasil upload yang
+  dipersisten (di baris package).
+- Keputusan desain: (1) upload GAGAL tidak pernah menggagalkan
+  export — ZIP lokal tetap source of truth; kegagalan diaudit
+  (`export.drive.upload_failed`) dan dilaporkan agar bisa
+  di-retry. (2) Re-upload UPDATE file Drive yang sama (bukan
+  membuat duplikat). (3) Repeat idempotency TIDAK re-upload
+  (tanpa side effect baru) — melaporkan `already_uploaded` /
+  `not_uploaded`. (4) `delete_export` TIDAK menghapus copy
+  Drive — repository menyimpan historinya; id file Drive
+  dipertahankan di detail audit penghapusan. (5) Upload
+  sinkron di dalam `create_export` (export kecil; durasi
+  upload beberapa detik) — tidak ada worker/async baru.
+
+### Yang diimplementasi
+
+- BARU `app/infra/drive.py`: `DriveClient` (service-account
+  auth + `build("drive", "v3")`, `service` injectable untuk
+  tes), `upload_file` (create atau update via
+  `MediaIoBaseUpload` resumable), `get_file`, `DriveError`,
+  `build_drive_client()` (None bila tidak terkonfigurasi).
+- `app/core/config.py`: `drive_service_account_file`,
+  `drive_folder_id`, `drive_upload_on_export` (default true),
+  properti `drive_enabled` (keduanya terisi). Nama env TANPA
+  prefix `GDE_` (konvensi P4).
+- `app/domain/enums.py`: `EXPORT_DRIVE_UPLOADED`,
+  `EXPORT_DRIVE_UPLOAD_FAILED`.
+- `app/models/export.py` + migrasi
+  `e5f6a7b8c9d0_drive_export_fields.py` (down_revision
+  `f4a5b6c7d8e9`): kolom nullable `drive_file_id`,
+  `drive_web_link`, `drive_uploaded_at` + 2 nilai enum audit.
+- `app/services/export_service.py`:
+  `upload_export_to_drive(db, *, package, actor, drive_client=None)`
+  (mengembalikan dict `drive_upload`: `uploaded` /
+  `failed` / `disabled`; commit sendiri untuk audit + update
+  baris), hook di `create_export` setelah audit
+  EXPORT_CREATED (status `disabled` / `skipped` /
+  hasil upload), `_drive_status_for_existing` untuk repeat
+  idempotency, detail `delete_export` diperkaya id/link Drive.
+- `app/schemas/export.py`: `ExportResponse` + `drive_file_id`,
+  `drive_web_link`, `drive_uploaded_at`, `drive_upload`.
+- `app/mcp/server.py`: tool baru `upload_export_to_drive`
+  (EXPORT_ROLES) → total tool **41 → 42**; `create_export`
+  mengembalikan `drive_upload` juga.
+- `requirements.txt`: `google-api-python-client==2.202.0`,
+  `google-auth==2.63.1`.
+- `.env.example`: blok Drive.
+- `tests/test_drive_export.py` (11 tes, fake Drive service —
+  API Drive asli tidak pernah disentuh).
+- Konektor `custom.gde` diperbarui ke 42 tool (tools.json dari
+  list-tools live + `upload_export_to_drive` di ALLOWED_TOOLS
+  client.py + CONNECTOR.md).
+
+### Verifikasi
+
+- **Tes baru 11/11 PASS** (`tests/test_drive_export.py`):
+  tanpa konfigurasi → local-only + `disabled`; terkonfigurasi
+  → satu `files.create` ke folder yang dikonfigurasi dengan
+  byte ZIP, field baris + audit `export.drive.uploaded`;
+  kegagalan Drive → export tetap 201 + `failed` + audit;
+  re-upload → update (bukan create); repeat idempotency →
+  `already_uploaded` tanpa create ke-2; `drive_upload_on_export=false`
+  → `skipped`; MCP tool + REVIEWER forbidden; unit
+  `DriveClient` (key hilang → `DriveError`, error transport
+  dibungkus).
+- **Regresi targeted 35/35 PASS**: `test_drive_export.py` (11)
+  + `test_mcp_server.py` + `test_phase5_export.py`.
+- **Live smoke 9/9 PASS** (`/tmp/gde-drive-live-smoke.py`,
+  uvicorn asli :8129 + DB dev + Redis + MCP stdio asli via
+  client.py): list-tools 42 tool; export v1 tanpa Drive →
+  201 + `disabled`, ZIP lokal terunduh; export v2 dengan
+  credential file TIDAK ADA → 201 + `failed` (error menyebut
+  file yang hilang), field Drive null, audit
+  `export.drive.upload_failed` 1 baris; MCP
+  `upload_export_to_drive` → `failed`, package utuh;
+  `get_export` menunjukkan field Drive null; MCP
+  `create_export` membawa `drive_upload=failed`.
+- **Full suite branch: 278 passed, 1 skipped, 2 warnings,
+  426,00 dtk** (baseline main 267 + 11 baru, 0 regresi).
+
+### Diagnosis yang tercatat (bukan bug aplikasi)
+
+- **Skrip smoke mengimpor `tests.*` → conftest menimpa
+  `os.environ["DATABASE_URL"]` ke `gde_test`**: server smoke
+  memakai DB tes yang tabelnya sudah di-drop (`relation
+  "users" does not exist`). Perbaikan: skrip TIDAK mengimpor
+  tests (BRIEF di-inline), dan `start_server` mem-pin
+  DATABASE_URL dev dari `.env` secara eksplisit. Pelajaran:
+  skrip smoke live JANGAN pernah mengimpor modul tes.
+- **MCP fail-fast user tidak ada**: `list-tools` sebelum user
+  smoke dibuat → server exit 2 tanpa output JSON. Perbaikan:
+  `list-tools` dipindah setelah `setup_ready_project`.
+- **Envelope `call-tool` harus di-unwrap**: hasil tool ada di
+  `content[0].text`, bukan di envelope — tanpa unwrap,
+  `get_export` sempat "lolos" secara vakum (cek `drive_file_id
+  is None` benar karena dict kosong). Perbaikan: unwrap +
+  `isError` di skrip.
+- **Konektor menolak tool baru**: `upload_export_to_drive`
+  ditolak client.py (usage error) sampai ALLOWED_TOOLS +
+  tools.json diperbarui — sama seperti pelajaran M6/M7.
+  Konektor diperbarui DULU, lalu smoke di-run ulang sampai
+  9/9 nyata.
+- **Dua bug edit (diperbaiki saat implementasi):** (1) satu
+  edit menimpa baris import `Document` di
+  `export_service.py` (NameError, terbongkar tes pertama);
+  (2) fake Drive client di tes dibuat tanpa `folder_id`
+  sehingga `parents == [None]` (bug TES, bukan aplikasi).
+- **VM berganti di tengah pengerjaan** (Postgres + Redis
+  mati, `/tmp/gde-restore-db.py` hilang): dipulihkan dengan
+  resep C5; skrip restore kini disimpan permanen di
+  `~/workspace/gde-restore-db.py` agar tidak hilang lagi
+  saat `/tmp` terhapus.
+
+### Keterbatasan (jujur)
+
+- **Upload sukses ke Drive ASLI = NOT_VERIFIED (live).**
+  Yang terverifikasi live adalah jalur fail-soft (tanpa
+  konfigurasi + credential hilang). Upload nyata butuh
+  kredensial service account + folder yang di-share — dari
+  user — lalu satu upload end-to-end diamati.
+- Upload berjalan sinkron di dalam `create_export`: export
+  besar + jaringan lambat akan memperlambat respons create
+  (bukan timeout transport — upload ZIP dokumen berukuran
+  puluhan KB selesai dalam hitungan detik).
+- Scope `drive.file`: server hanya bisa menyentuh file yang
+  dibuatnya sendiri (atau dibuka bersamanya) — file Drive
+  lain milik user tidak bisa diakses, sengaja.
+- Belum ada: sinkronisasi ke Dropbox (user memilih Drive),
+  penghapusan copy Drive saat `delete_export` (sengaja
+  tidak), dan daftar/unduh dari Drive lewat MCP (unduhan
+  tetap lewat endpoint REST lokal).

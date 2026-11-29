@@ -1231,11 +1231,38 @@ def create_export(
         ids = None
         if document_ids is not None:
             ids = [_uuid(d, "document_ids[]") for d in document_ids]
-        package, excluded = export_service.create_export(
+        package, excluded, drive_upload = export_service.create_export(
             db, project=project, actor=user,
             document_ids=ids, idempotency_key=idempotency_key,
         )
-        return {"package": export_to_dict(package), "excluded_documents": excluded}
+        return {"package": export_to_dict(package), "excluded_documents": excluded,
+                "drive_upload": drive_upload}
+
+
+@mcp.tool()
+def upload_export_to_drive(
+    export_id: Annotated[str, Field(description="Export package UUID.")],
+) -> dict:
+    """Upload one export package's ZIP to the configured Google Drive
+    folder (OWNER/ADMIN/EXPORTER). Returns the package plus a
+    ``drive_upload`` outcome (uploaded / failed / disabled).
+
+    A re-upload of a package that already has a Drive file UPDATES
+    that file instead of creating a duplicate. A failed upload never
+    touches the local export — the ZIP on disk stays the source of
+    truth, and the failure is audited so the caller can retry.
+    """
+    with _session("upload_export_to_drive") as (db, user):
+        package = db.get(ExportPackage, _uuid(export_id, "export_id"))
+        if package is None:
+            raise NotFoundError("export package not found")
+        require_membership(db, project_id=package.project_id, user=user, allowed_roles=EXPORT_ROLES)
+        _check_project_rate_limit(user, package.project_id)
+        drive_upload = export_service.upload_export_to_drive(
+            db, package=package, actor=user
+        )
+        db.refresh(package)
+        return {"package": export_to_dict(package), "drive_upload": drive_upload}
 
 
 @mcp.tool()
