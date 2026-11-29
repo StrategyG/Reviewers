@@ -40,3 +40,12 @@
 - Atomic requirement mapping and code/test verification: **IN PROGRESS / NOT VERIFIED**.
 - Test suite not executed during this documentation batch; no new code implementation is claimed.
 - Autonomous execution and production readiness: **NOT VERIFIED**.
+
+
+## Autonomous AI-agent execution readiness roadmap added
+- Added `docs/AGENT_EXECUTION_READINESS_ROADMAP.md` with AR-01…AR-12 capability contracts and acceptance tests.
+- Linked the twelve capabilities into `docs/V12_ROADMAP.md`, the general `docs/ROADMAP.md`, and `docs/V12_EXECUTION_PLAN.md`.
+- Covered executable dependency-aware planning, real worker execution, deterministic non-AI operations, mandatory validation, bounded retries, checkpoint recovery, revision repair, dependency-aware consistency, persisted evidence, critical-action approval, audit history, and evidence-derived completion.
+- This is a roadmap/backlog update only. No capability is newly claimed as implemented by this documentation change.
+- Autonomous execution readiness: **NOT VERIFIED**.
+- Production readiness: **NOT VERIFIED / NO-GO**.
