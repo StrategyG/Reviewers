@@ -1,0 +1,80 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-gde_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gde_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-gde}
+    volumes:
+      - gde_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-gde_app} -d ${POSTGRES_DB:-gde}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - gde_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set APP_SECRET_KEY (>=32 chars in production)}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-gde_app}:${POSTGRES_PASSWORD:-gde_dev_password}@postgres:5432/${POSTGRES_DB:-gde}
+      REDIS_URL: redis://redis:6379/0
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-["localhost","localhost:*","127.0.0.1","127.0.0.1:*"]}
+      GDE_MCP_USER_EMAIL: ${GDE_MCP_USER_EMAIL:-}
+    ports:
+      - "${GDE_PORT:-8000}:8000"
+    volumes:
+      - gde_storage:/app/storage
+    command: >
+      sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "127.0.0.1:8000/health"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:?Set APP_SECRET_KEY (>=32 chars in production)}
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-gde_app}:${POSTGRES_PASSWORD:-gde_dev_password}@postgres:5432/${POSTGRES_DB:-gde}
+      REDIS_URL: redis://redis:6379/0
+    volumes:
+      - gde_storage:/app/storage
+    command: ["python", "-m", "app.worker"]
+
+volumes:
+  gde_pgdata:
+  gde_redisdata:
+  gde_storage:
