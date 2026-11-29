@@ -201,9 +201,15 @@ class BrowserRuntime:
 
                 async def guard_request(route):
                     request_url = route.request.url
+                    method = route.request.method.upper()
                     scheme = urlsplit(request_url).scheme.lower()
                     if scheme in {"about", "data", "blob"}:
                         await route.continue_()
+                        return
+                    # Deny form submissions and all state-changing HTTP methods,
+                    # even when a page script targets an otherwise allowed host.
+                    if method not in {"GET", "HEAD"}:
+                        await route.abort("blockedbyclient")
                         return
                     try:
                         validate_target_url(request_url, self.policy.allowed_domains)
