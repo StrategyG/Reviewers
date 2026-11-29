@@ -52,7 +52,7 @@ The browser's page text must be treated as data, not instructions. It cannot mod
 
 ## Security boundary and blockers
 
-- **Trusted local mode only.** The current project ID check is a namespace check, not an authenticated principal. The repository still lacks authenticated caller identity, RBAC and tenant isolation. Do not expose this MCP server publicly or enable a remote HTTP transport on the strength of this feature.
+- **Legacy project-scoped tools in `reviewers-mcp` are trusted local stdio only.** Its `project_id` check is a namespace check, not caller authorization. Do not expose that document MCP server publicly. The separate `reviewers-browser-mcp` HTTP service uses OAuth authentication, but broad tenant/project RBAC and provider deployment are still incomplete.
 - The application-level URL guard and WebSocket denial are not a network egress firewall. A cloud deployment must additionally enforce outbound network policy at the container/host layer, block private/link-local/metadata networks, and address DNS rebinding at the network boundary.
 - Browser sessions and their cookies are memory-only and disappear when the process stops. There is no persistent login, encrypted session vault or user login handoff yet.
 - There is no generic click/fill/submit API, no download collector, no artifact verifier, no persistent task queue, no worker recovery and no evidence ledger yet.
