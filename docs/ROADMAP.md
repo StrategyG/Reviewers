@@ -174,7 +174,46 @@
 | M9 | Security | Security review/remediation |
 | M10 | Reliability | Load/recovery/observability |
 | M11 | Evaluation | Reproducible benchmark |
-| M12 | Release | Production gate |
+| M12 | Release | Production gate |\n| M13 | UACE/UUAB connectivity | Native adapter and site-specific browser end-to-end qualification, security review and artifact evidence |
+
+
+## Phase 13 — Universal Agent Connection & Cloud Browser Bridge (UACE/UUAB)
+**ADOPTED ROADMAP SCOPE — PLANNED IMPLEMENTATION**
+
+This is a formal product workstream in the Reviewers roadmap, not an optional concept or draft. It provides two governed connection paths:
+
+1. **Native Agent Connectivity (UACE):** connection profiles and adapters for supported API, A2A and MCP endpoints, with capability discovery, authentication, authorization and task handoff.
+2. **Reviewers-owned UI Agent Bridge (UUAB):** isolated cloud-browser workers and site-specific UI adapters for user-authorized web applications when no suitable supported API/protocol exists and automation is permitted.
+
+### Required scope
+- [ ] Connection registry: profiles, owner/tenant, protocol, endpoint, version, capabilities, health, trust and revocation.
+- [ ] Protocol adapter framework: API, A2A and MCP adapters with explicit compatibility contracts.
+- [ ] Capability discovery and routing based on verified capability, policy, health, cost and latency.
+- [ ] Reviewers-owned cloud browser runtime, isolated browser contexts and bounded worker pool.
+- [ ] Session lifecycle: explicit user login handoff, encrypted session state, expiry and revocation; persistent sessions disabled by default.
+- [ ] Site adapter framework with versioned selectors, UI-state detector and allowlisted navigation/actions.
+- [ ] Asynchronous task lifecycle: create, queue, run, pause, resume, cancel, timeout, block and reconcile.
+- [ ] Human-intervention states for authentication, CAPTCHA, MFA, ambiguous UI and consequential actions; no bypass of access controls.
+- [ ] Artifact collection, safe download handling, file/type/hash verification, task association and return channel to MCP client.
+- [ ] Evidence, audit, checkpoint, retry, recovery, rate-limit handling and browser resource controls.
+- [ ] Security: caller authentication, RBAC, tenant/project isolation, domain/action allowlists, prompt-injection defense, secrets redaction and retention policy.
+- [ ] First site-specific adapter qualification; Google Flow is a candidate only and must pass technical feasibility, authorization and site-policy review.
+
+### Dependencies
+Phase 1 security/identity and MCP contracts; Phase 4 generation/task lifecycle; Phase 7 provider/adapter contracts; Phase 8 external handoff; Phase 9 security/governance; Phase 10 reliability/observability. UACE/UUAB must reuse the general task DAG, worker, evidence, approval and completion engines rather than creating a parallel state authority.
+
+### Acceptance / exit gate
+- Authenticated MCP caller can create, test, use and revoke only authorized connections.
+- Native protocol adapters pass contract and interoperability tests.
+- Browser tasks execute in isolated Reviewers-owned processes; cross-user/session leakage tests pass.
+- Domain/action allowlists, user handoff, CAPTCHA/MFA stop states and prompt-injection defenses pass adversarial tests.
+- Worker lifecycle, cancellation, timeout, crash recovery, bounded retry and duplicate-submission tests pass.
+- Artifacts are captured and verified by file metadata/hash and are bound to the exact task and evidence record.
+- The first target site/workflow is qualified against a documented UI version; no universal site compatibility is claimed.
+- End-to-end test proves MCP request → authorized connection → task execution → artifact capture → validation → evidence → result returned to the caller.
+- Security, privacy, site-policy and operations reviews approve the specific deployment.
+
+**Limitations:** this workstream operates a browser owned by Reviewers. It does not expose ChatGPT's internal Cloud Browser. ChatGPT Free may act as an MCP client only where its actual client/account supports the connection. UI automation is not native A2A and must be reported as UI automation. The feature is adopted in the roadmap but remains **NOT IMPLEMENTED / NOT SITE-QUALIFIED** until the exit gate passes.
 
 ## Production GO/NO-GO gate
 
