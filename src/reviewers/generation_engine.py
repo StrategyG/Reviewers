@@ -11,6 +11,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Protocol
@@ -83,7 +84,7 @@ class GenerationProvider(Protocol):
         ...
 
 
-_PROVIDER_REGISTRY: dict[str, GenerationProvider] = {}
+_PROVIDER_REGISTRY: dict[str, GenerationProvider] = {}\n_ACTIVE_SERVER_RUNS: set[str] = set()
 
 
 def register_provider(name: str, provider: GenerationProvider) -> None:
@@ -110,7 +111,7 @@ def list_providers() -> list[str]:
 
 def _json(value: Any) -> str:
     try:
-        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise GenerationError("INVALID_INPUT", "generation input must be JSON serializable") from exc
 
@@ -461,7 +462,7 @@ async def _run_provider(run: dict[str, Any]) -> dict[str, Any]:
         max_cost_usd=run["request"].get("max_cost_usd"),
         model_name=run["request"].get("model_name"),
     )
-    for attempt in range(1, run["max_attempts"] + 1):
+    for attempt in range(run["attempt_count"] + 1, run["max_attempts"] + 1):
         _set_run(run["id"], run["project_id"], status="RUNNING", attempt_count=attempt,
                  checkpoint={"stage": "PROVIDER_CALL", "attempt": attempt, "max_attempts": run["max_attempts"]})
         with connect() as conn:
@@ -471,9 +472,16 @@ async def _run_provider(run: dict[str, Any]) -> dict[str, Any]:
             response = await asyncio.wait_for(provider.generate(provider_request), timeout=limits["timeout_seconds"])
             if not isinstance(response, ProviderResponse):
                 raise ProviderError("PROVIDER_RESPONSE_INVALID", "provider adapter must return ProviderResponse", False)
-            if response.cost_usd is not None and run["request"].get("max_cost_usd") is not None:
+            if response.cost_usd is not None and (
+                isinstance(response.cost_usd, bool) or not isinstance(response.cost_usd, (int, float))
+                or not math.isfinite(response.cost_usd) or response.cost_usd < 0
+            ):
+                raise ProviderError("PROVIDER_RESPONSE_INVALID", "provider returned invalid cost metadata", False)
+            if run["request"].get("max_cost_usd") is not None:
+                if response.cost_usd is None:
+                    raise ProviderError("COST_NOT_VERIFIED", "provider did not return cost metadata required by max_cost_usd", False)
                 if response.cost_usd > run["request"]["max_cost_usd"]:
-                    raise ProviderError("COST_LIMIT_EXCEEDED", "provider response exceeded max_cost_usd", False)
+                    raise ProviderError("COST_LIMIT_EXCEEDED", "provider response exceeded max_cost_usd", False) 
             metadata = {
                 "provider_name": response.provider_name or provider_name,
                 "model_name": response.model_name or provider_request.model_name,
@@ -519,7 +527,7 @@ async def start_generation(project_id: str, plan_id: str, document_code: str, *,
         raise GenerationError("BASE_REVISION_REQUIRED", f"{operation} requires base_revision_id")
     if operation == "GENERATE" and base_revision_id:
         raise GenerationError("INVALID_INPUT", "GENERATE does not accept base_revision_id; use REVISE for an existing document")
-    if max_cost_usd is not None and (isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float)) or max_cost_usd < 0):
+    if max_cost_usd is not None and (isinstance(max_cost_usd, bool) or not isinstance(max_cost_usd, (int, float)) or not math.isfinite(max_cost_usd) or max_cost_usd < 0):
         raise GenerationError("INVALID_INPUT", "max_cost_usd must be a non-negative number")
     limits_value = _validate_limits(limits)
     fmt = _normalise_format(output_format or "markdown")
@@ -593,7 +601,11 @@ async def start_generation(project_id: str, plan_id: str, document_code: str, *,
         except GenerationError as exc:
             return _mark_failed(run, exc.code, str(exc), False)
 
-    return await _run_provider(run)
+    _ACTIVE_SERVER_RUNS.add(run["id"])
+    try:
+        return await _run_provider(run)
+    finally:
+        _ACTIVE_SERVER_RUNS.discard(run["id"])
 
 
 def submit_generation_output(project_id: str, run_id: str, title: str, content: str) -> dict[str, Any]:
@@ -619,11 +631,88 @@ def get_generation_run(project_id: str, run_id: str) -> dict[str, Any]:
 
 def resume_generation_run(project_id: str, run_id: str) -> dict[str, Any]:
     run = get_generation_run(project_id, run_id)
-    if run["mode"] != "HOST_ASSISTED" or run["status"] != "AWAITING_HOST_OUTPUT":
-        raise GenerationError("RUN_NOT_RESUMABLE", "only an awaiting HOST_ASSISTED run can be resumed; server jobs require an explicit retry")
-    run["context"] = get_run_context(project_id, run_id)
-    run["resume_status"] = "AWAITING_HOST_OUTPUT"
-    return run
+    if run["mode"] == "HOST_ASSISTED" and run["status"] == "AWAITING_HOST_OUTPUT":
+        run["context"] = get_run_context(project_id, run_id)
+        run["resume_status"] = "AWAITING_HOST_OUTPUT"
+        return run
+    if run["mode"] == "SERVER_MODEL":
+        if run["id"] in _ACTIVE_SERVER_RUNS:
+            run["resume_status"] = "RUNNING"
+            run["active_in_this_process"] = True
+            return run
+        if run["status"] in {"QUEUED", "RUNNING", "RETRY_WAIT"}:
+            can_retry = run["attempt_count"] < run["max_attempts"] and bool(run["request"].get("provider_name"))
+            with connect() as conn:
+                conn.execute(
+                    "UPDATE generation_runs SET status='FAILED',error_code='GENERATION_INTERRUPTED',"
+                    "error_message='server process stopped before generation completed',retryable=?,updated_at=CURRENT_TIMESTAMP "
+                    "WHERE id=? AND project_id=?",
+                    (1 if can_retry else 0, run_id, project_id),
+                )
+                conn.execute(
+                    "UPDATE generation_tasks SET status='FAILED' WHERE id=? AND project_id=? AND status IN ('QUEUED','RUNNING')",
+                    (run["generation_task_id"], project_id),
+                )
+                core._audit(conn, project_id, "GENERATION_RUN_INTERRUPTED", {
+                    "run_id": run_id, "retryable": can_retry, "attempt_count": run["attempt_count"],
+                })
+            recovered = get_generation_run(project_id, run_id)
+            recovered["recovery_action"] = "RETRY_AVAILABLE" if can_retry else "RETRY_UNAVAILABLE"
+            return recovered
+        if run["status"] == "FAILED" and run["retryable"] and run["attempt_count"] < run["max_attempts"]:
+            run["recovery_action"] = "RETRY_AVAILABLE"
+            return run
+    if run["mode"] == "DETERMINISTIC_ONLY" and run["status"] in {"QUEUED", "RUNNING"}:
+        request = run["request"]
+        with connect() as conn:
+            conn.execute("UPDATE generation_tasks SET status='RUNNING' WHERE id=? AND project_id=? AND status IN ('QUEUED','RUNNING')",
+                         (run["generation_task_id"], project_id))
+        try:
+            content, rendered_format = _render_deterministic(
+                run["operation"], request.get("input_data"), request.get("template"), run["output_format"]
+            )
+            if rendered_format != run["output_format"]:
+                raise GenerationError("OUTPUT_FORMAT_MISMATCH", "deterministic resume output format mismatch")
+            return _persist_output(run, run["document_code"], content, {
+                "provider_name": "DETERMINISTIC_ENGINE", "model_name": None,
+                "request_id": None, "usage": {}, "cost_usd": 0,
+            })
+        except GenerationError as exc:
+            return _mark_failed(run, exc.code, str(exc), False)
+    raise GenerationError("RUN_NOT_RESUMABLE", "run is terminal or cannot be resumed in its current mode/state")
+
+
+async def retry_generation_run(project_id: str, run_id: str) -> dict[str, Any]:
+    run = get_generation_run(project_id, run_id)
+    if run["mode"] != "SERVER_MODEL":
+        raise GenerationError("RUN_NOT_RETRYABLE", "only SERVER_MODEL runs support provider retry")
+    if run["status"] != "FAILED" or not run["retryable"]:
+        raise GenerationError("RUN_NOT_RETRYABLE", "generation run is not marked retryable")
+    if run["attempt_count"] >= run["max_attempts"]:
+        raise GenerationError("RETRY_LIMIT_EXCEEDED", "generation run exhausted max_attempts")
+    if run["id"] in _ACTIVE_SERVER_RUNS:
+        raise GenerationError("RUN_ALREADY_ACTIVE", "generation run is still active in this process")
+    if run["request"].get("provider_name") not in _PROVIDER_REGISTRY:
+        raise GenerationError("PROVIDER_NOT_CONFIGURED", "retry provider adapter is not registered")
+    with connect() as conn:
+        conn.execute(
+            "UPDATE generation_runs SET status='QUEUED',error_code=NULL,error_message=NULL,retryable=0,"
+            "checkpoint_json=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?",
+            (_json({"stage": "MANUAL_RETRY_SCHEDULED", "next_attempt": run["attempt_count"] + 1}), run_id, project_id),
+        )
+        conn.execute(
+            "UPDATE generation_tasks SET status='RUNNING' WHERE id=? AND project_id=? AND status='FAILED'",
+            (run["generation_task_id"], project_id),
+        )
+        core._audit(conn, project_id, "GENERATION_RUN_RETRY_REQUESTED", {
+            "run_id": run_id, "next_attempt": run["attempt_count"] + 1,
+        })
+    run = get_generation_run(project_id, run_id)
+    _ACTIVE_SERVER_RUNS.add(run_id)
+    try:
+        return await _run_provider(run)
+    finally:
+        _ACTIVE_SERVER_RUNS.discard(run_id)
 
 
 def cancel_generation_run(project_id: str, run_id: str) -> dict[str, Any]:
