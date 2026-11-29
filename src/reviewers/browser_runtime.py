@@ -93,6 +93,7 @@ class BrowserPolicy:
     enabled: bool = False
     allowed_domains: tuple[str, ...] = ()
     max_sessions: int = 2
+    max_sessions_per_owner: int = 1
     session_ttl_seconds: int = 900
     max_actions_per_session: int = 60
     navigation_timeout_ms: int = 15_000
@@ -104,7 +105,7 @@ class BrowserPolicy:
         object.__setattr__(self, "allowed_domains", normalized)
         if self.enabled and not normalized:
             raise BrowserPolicyError("browser runtime requires a non-empty explicit domain allowlist")
-        for name in ("max_sessions", "session_ttl_seconds", "max_actions_per_session", "navigation_timeout_ms", "snapshot_max_chars", "screenshot_max_bytes"):
+        for name in ("max_sessions", "max_sessions_per_owner", "session_ttl_seconds", "max_actions_per_session", "navigation_timeout_ms", "snapshot_max_chars", "screenshot_max_bytes"):
             if getattr(self, name) < 1:
                 raise BrowserPolicyError(f"{name} must be at least 1")
 
@@ -116,6 +117,7 @@ class BrowserPolicy:
             enabled=enabled,
             allowed_domains=domains,
             max_sessions=int(os.getenv("REVIEWERS_BROWSER_MAX_SESSIONS", "2")),
+            max_sessions_per_owner=int(os.getenv("REVIEWERS_BROWSER_MAX_SESSIONS_PER_OWNER", "1")),
             session_ttl_seconds=int(os.getenv("REVIEWERS_BROWSER_SESSION_TTL", "900")),
             max_actions_per_session=int(os.getenv("REVIEWERS_BROWSER_ACTION_LIMIT", "60")),
             navigation_timeout_ms=int(os.getenv("REVIEWERS_BROWSER_NAVIGATION_TIMEOUT_MS", "15000")),
@@ -183,6 +185,9 @@ class BrowserRuntime:
             await self._expire_idle_sessions()
             if len(self._sessions) >= self.policy.max_sessions:
                 raise BrowserRuntimeError("browser session capacity reached")
+            owner_sessions = sum(1 for item in self._sessions.values() if item.owner_id == owner_id.strip())
+            if owner_sessions >= self.policy.max_sessions_per_owner:
+                raise BrowserRuntimeError("per-owner browser session limit reached")
             playwright = await self._get_playwright()
             browser = await playwright.chromium.launch(headless=True)
             try:
@@ -235,6 +240,7 @@ class BrowserRuntime:
             "mode": "READ_ONLY",
             "allowed_domains": list(self.policy.allowed_domains),
             "expires_after_seconds": self.policy.session_ttl_seconds,
+            "owner_session_limit": self.policy.max_sessions_per_owner,
             "download_enabled": False,
             "persistent_profile": False,
         }
