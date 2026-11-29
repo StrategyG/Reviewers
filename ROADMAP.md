@@ -107,9 +107,21 @@ with evidence when it cannot.
 - **R2.3 Template-change impact.** When a template revision lands, the
   engine autonomously re-validates every document built on it.
   Regressions are flagged per document with the failing rule.
-- **R2.4 Provider semantic review, first pass.** Provider review runs as
-  an advisory reviewer; its findings are advisory (`NOT_VERIFIED` by
-  default). Human review still gates approval.
+  (Still open — M6's per-call style surface does not depend on it;
+  see the M6 note in `docs/MCP.md`.)
+- **R2.4 Provider semantic review, first pass — MCP DONE (29 Nov 2026, PR draft pending).**
+  Provider review runs as an advisory reviewer; its findings are
+  advisory (`NOT_VERIFIED` by default). Human review still gates
+  approval. Implemented as `revise_with_provider_feedback`
+  (`provider_feedback.py` + one MCP tool): the provider review's
+  `E-PROVIDER-*` findings feed the next revision's instruction
+  automatically and are recorded in the new revision's
+  `provenance["provider_feedback"]`. Provider path stub-tested
+  only — live verification still gated on a real provider key +
+  cost approval (see the gate below). M6 (style/template controls)
+  is also done in the same PR: a per-call `style` object
+  (`tone` formal/plain/concise, `heading_depth` 1–3) on the four
+  generation tools, recorded in `provenance["style"]`.
 - **R2.5 Batch generation orchestration.** `generate-batch` runs nodes in
   dependency order, tolerates partial failure (failed nodes become
   revision tasks, the rest proceed), and reports a per-node outcome

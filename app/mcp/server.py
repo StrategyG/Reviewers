@@ -99,6 +99,7 @@ from app.services import (
     job_queue,
     plan_service,
     project_service,
+    provider_feedback,
     review_service,
     self_validation,
     source_service,
@@ -805,7 +806,7 @@ def _generate(
     db: Session, user, *, document_id: str, mode: GenerationMode,
     engine: GenerationEngine, instruction: str | None,
     section: str | None = None, provider_name: str | None = None,
-    allow_unapproved_plan: bool = False,
+    allow_unapproved_plan: bool = False, style: dict | None = None,
 ) -> dict:
     doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
     plan = plan_service.get_plan(db, plan_id=doc.plan_id)
@@ -814,7 +815,7 @@ def _generate(
         db, project=plan.project, plan=plan, node=node, actor=user,
         mode=mode, engine=engine, provider_name=provider_name,
         instruction=instruction, section=section,
-        allow_unapproved_plan=allow_unapproved_plan,
+        allow_unapproved_plan=allow_unapproved_plan, style=style,
     )
     if error is not None:
         # A failed job never creates a revision; surface the error
@@ -837,6 +838,7 @@ def generate_document(
     section: Annotated[str | None, Field(description="Single section to regenerate (REGENERATE_SECTION).")] = None,
     provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
     allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+    style: Annotated[dict | None, Field(description="Style for this generation, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. Tone: 'formal' (default, historical wording), 'plain', or 'concise'. heading_depth: 1 (flat, default), 2 (### sub-headings per section), or 3 (+ #### per source fact). Omit for the default; an explicit style overrides the brief's tone. The style used is recorded in the revision's provenance.")] = None,
 ) -> dict:
     """Generate one document revision (OWNER/ADMIN/EDITOR).
 
@@ -855,6 +857,7 @@ def generate_document(
             instruction=instruction, section=section,
             provider_name=provider_name,
             allow_unapproved_plan=allow_unapproved_plan,
+            style=style,
         )
 
 
@@ -865,6 +868,7 @@ def revise_document(
     section: Annotated[str | None, Field(description="Single section to replace (preserves the rest).")] = None,
     engine: Annotated[str, Field(description="Engine: 'template' (default) or 'provider'.")] = "template",
     provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
+    style: Annotated[dict | None, Field(description="Style for this revision, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. See generate_document for the shape. Omit to keep the current revision's style.")] = None,
 ) -> dict:
     """Revise a document from an explicit instruction (OWNER/ADMIN/EDITOR).
 
@@ -878,7 +882,7 @@ def revise_document(
             mode=GenerationMode.REVISE,
             engine=_enum(engine, GenerationEngine, "engine"),
             instruction=instruction, section=section,
-            provider_name=provider_name,
+            provider_name=provider_name, style=style,
         )
 
 
@@ -893,6 +897,7 @@ def generate_batch(
     template_version: Annotated[int | None, Field(description="Template version to render with (default: latest).")] = None,
     stop_after: Annotated[int | None, Field(description="Process at most this many documents, then PAUSE the job (resumable via the HTTP resume endpoint or a worker requeue; must be >= 1).")] = None,
     allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+    style: Annotated[dict | None, Field(description="Style for every document in this batch, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. See generate_document for the shape. Omit for the default; the style is stored on the job, so a worker run or a resume keeps it.")] = None,
 ) -> dict:
     """Generate a whole plan (or a subset of its nodes) as one batch
     job (OWNER/ADMIN/EDITOR) — the MCP form of
@@ -927,6 +932,7 @@ def generate_batch(
             template_version=template_version,
             stop_after=stop_after,
             allow_unapproved_plan=allow_unapproved_plan,
+            style=style,
         )
         return {"job": job_to_dict(job)}
 
@@ -942,6 +948,7 @@ def generate_long_document(
     template_version: Annotated[int | None, Field(description="Template version to render with (default: latest).")] = None,
     stop_after_sections: Annotated[int | None, Field(description="Generate at most this many sections, then PAUSE the job (resumable via resume_job; must be >= 1).")] = None,
     allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
+    style: Annotated[dict | None, Field(description="Style for this long document, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. See generate_document for the shape. Omit for the default; the style is stored on the job, so a resume keeps it.")] = None,
 ) -> dict:
     """Generate ONE long document section by section (M2, OWNER/ADMIN/EDITOR).
 
@@ -979,6 +986,7 @@ def generate_long_document(
             template_version=template_version,
             stop_after_sections=stop_after_sections,
             allow_unapproved_plan=allow_unapproved_plan,
+            style=style,
         )
         return {"job": job_to_dict(job)}
 
@@ -1039,6 +1047,38 @@ def run_self_validation(
             provider_name=provider_name, max_iterations=max_iterations,
         )
         return {"self_validation": result}
+
+
+@mcp.tool()
+def revise_with_provider_feedback(
+    document_id: Annotated[str, Field(description="Document UUID.")],
+    engine: Annotated[str, Field(description="Engine for the revision: 'template' (deterministic local draft, default) or 'provider' (findings become the revision instruction; requires a configured AI provider).")] = "template",
+    provider_name: Annotated[str | None, Field(description="Provider adapter name for the revision when engine='provider'. The semantic review itself always uses the configured default provider.")] = None,
+    style: Annotated[dict | None, Field(description="Style for the new revision, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. See generate_document for the shape. Omit to keep the current revision's style.")] = None,
+) -> dict:
+    """Revise a document against its provider semantic review (M7, OWNER/ADMIN/EDITOR).
+
+    Runs ``run_validation(semantic_mode='provider')`` on the current
+    revision, then revises the document with the review's findings
+    as the revision instruction — automatically. The findings are
+    advisory only: they keep their NOT_VERIFIED status, and the
+    findings the revision was written against are recorded in the
+    new revision's ``provenance["provider_feedback"]``.
+
+    When the review returns no findings, no revision is created
+    (``feedback_applied`` is False). When no provider is configured
+    the call fails with ``provider_not_configured`` and creates
+    nothing. Every revision created is DRAFT — never approved, never
+    waived.
+    """
+    with _session("revise_with_provider_feedback") as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        result = provider_feedback.revise_with_provider_feedback(
+            db, document=doc, actor=user,
+            engine=_enum(engine, GenerationEngine, "engine").value,
+            provider_name=provider_name, style=style,
+        )
+        return {"provider_feedback": result}
 
 
 @mcp.tool()
