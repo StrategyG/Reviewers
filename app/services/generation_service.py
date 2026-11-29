@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.domain.enums import (
     AuditEventType,
+    DeadLetterState,
     DocumentStatus,
     GenerationEngine,
     GenerationJobKind,
@@ -60,6 +61,7 @@ from app.domain.errors import (
     ValidationError,
 )
 from app.infra.providers.registry import resolve_adapter
+from app.models.dead_letter import DeadLetterJob
 from app.models.document import Document, DocumentRevision
 from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
@@ -695,6 +697,13 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
     params = job.parameters or {}
     previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
                       else ProjectState.PLAN_DRAFT)
+    # Count this worker delivery before running: worker_attempts is
+    # the number of deliveries started, so the redelivery decision
+    # (``redelivery.handle_worker_failure``) can compare it directly
+    # against ``worker_max_attempts``. The count is committed here so
+    # it survives even if the run itself raises mid-document.
+    job.worker_attempts = (job.worker_attempts or 0) + 1
+    db.commit()
     return _run_batch_sync(
         db, job=job, project=project, plan=plan, actor=actor,
         engine=job.engine, provider_name=job.provider_name, instruction=job.instruction,
@@ -878,6 +887,20 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
         raise ConflictError("only a batch job can be resumed; re-request a failed single generation")
     if job.status not in (GenerationJobStatus.PAUSED, GenerationJobStatus.FAILED):
         raise ConflictError(f"only a PAUSED or FAILED batch job can be resumed; job is {job.status.value}")
+    # A dead-lettered job comes back only through the dead-letter
+    # requeue (which marks the row REQUEUED); a plain resume would
+    # leave the dead-letter row claiming DEAD while the job runs again.
+    dead = db.execute(
+        select(DeadLetterJob).where(
+            DeadLetterJob.job_id == job.id,
+            DeadLetterJob.state == DeadLetterState.DEAD,
+        )
+    ).scalars().first()
+    if dead is not None:
+        raise ConflictError(
+            "job is dead-lettered; requeue it from the dead-letter queue "
+            "(worker requeue command), not via resume"
+        )
     plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
     if plan is None:
         raise NotFoundError("the batch job's plan no longer exists")
@@ -885,6 +908,11 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     job.finished_at = None
     job.error_code = None
     job.error_message = None
+    # A manual resume is a fresh delivery run: reset the worker
+    # redelivery counters (a previously dead-lettered job re-enters
+    # through requeue_dead_letter, which resets them the same way).
+    job.worker_attempts = 0
+    job.next_retry_at = None
     # FAILED/SKIPPED items go back to PENDING so they are retried;
     # SUCCEEDED items stay as they are.
     job.items = [

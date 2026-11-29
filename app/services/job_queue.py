@@ -108,6 +108,64 @@ def queue_depth() -> int | None:
         return None
 
 
+def schedule_retry(client, job_id: uuid.UUID, delay_seconds: float,
+                   *, at: datetime | None = None) -> bool:
+    """Park a job id in the retry sorted set (``redis_retry_key``) so
+    it becomes eligible again after ``delay_seconds``. The score is
+    the epoch second of eligibility. Returns False (never raises)
+    when Redis is unavailable — the job row still carries
+    ``status=RETRY_QUEUED`` + ``next_retry_at`` in PostgreSQL, so the
+    worker's startup reconcile re-adds it once Redis is back."""
+    try:
+        when = at or datetime.now(timezone.utc)
+        score = when.timestamp() + max(0.0, float(delay_seconds))
+        client.zadd(settings.redis_retry_key, {str(job_id): score})
+        return True
+    except Exception as exc:
+        logger.warning("Failed to schedule retry for job %s: %s", job_id, exc)
+        return False
+
+
+def retry_depth(client=None) -> int | None:
+    """Number of jobs parked in the retry sorted set, or None when
+    Redis is unavailable."""
+    if client is None:
+        client = get_redis_client()
+    if client is None:
+        return None
+    try:
+        return int(client.zcard(settings.redis_retry_key))
+    except Exception:
+        return None
+
+
+def promote_due_retries(client, now: datetime | None = None) -> int:
+    """Move every retry whose eligibility time has arrived from the
+    retry sorted set onto the main queue. Claims each entry with
+    ``ZREM`` first, so two workers promoting concurrently can never
+    enqueue the same job twice. Returns the number promoted; never
+    raises (a Redis hiccup just delays the next promotion pass)."""
+    try:
+        when = now or datetime.now(timezone.utc)
+        due = client.zrangebyscore(settings.redis_retry_key, "-inf", when.timestamp())
+        promoted = 0
+        for member in due:
+            # ZREM returns 1 only to the worker that claimed it.
+            if client.zrem(settings.redis_retry_key, member) != 1:
+                continue
+            payload = json.dumps({
+                "job_id": member,
+                "enqueued_at": when.isoformat(),
+                "retry": True,
+            })
+            client.lpush(settings.redis_queue_key, payload)
+            promoted += 1
+        return promoted
+    except Exception as exc:
+        logger.warning("Failed to promote due retries: %s", exc)
+        return 0
+
+
 def dequeue_job_id(client, timeout: int = 5) -> uuid.UUID | None:
     """Blocking pop of one job id (``BLPOP``). Returns None on timeout
     or for a malformed payload (logged and skipped — a malformed

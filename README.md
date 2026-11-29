@@ -359,6 +359,38 @@ Behaviour notes:
   revision for that document (both unapproved; a human approves one).
   Completed documents are checkpointed and never repeated.
 
+### Redelivery + dead-letter queue
+
+A job whose worker run raises an unexpected exception is retried at
+the job level (this is separate from the bounded provider-call retry
+inside one delivery): each delivery is counted in PostgreSQL
+(`worker_attempts`), and while attempts remain (`worker_max_attempts`,
+default 3) the job is parked as `RETRY_QUEUED` with a delayed entry
+in the Redis retry sorted set (`gde:jobs:retry`; backoff
+`worker_backoff_seconds`, default `5,15,45` — 5s after the 1st
+failure, 15s after the 2nd). The worker promotes due retries on
+every loop pass and, on startup, reconciles `RETRY_QUEUED` rows back
+into the sorted set, so a job survives a Redis loss or a worker
+restart — PostgreSQL is the source of truth, Redis only the timer.
+
+After the last attempt the job goes to the dead-letter table
+(`dead_letter_jobs`) with a payload snapshot, and the job row ends
+`FAILED` with `error_code=worker_attempts_exhausted`. There is no
+automatic retry from dead-letter — only a human requeues it:
+
+```bash
+.venv/bin/python -m app.worker list-dead            # list dead-lettered jobs
+.venv/bin/python -m app.worker requeue <job-id>     # manual requeue (QUEUED, fresh attempt count)
+.venv/bin/python -m app.worker reconcile            # dry run: list RUNNING jobs orphaned by a dead worker
+.venv/bin/python -m app.worker reconcile --apply    # retry/dead-letter those stale jobs
+```
+
+A dead-lettered job cannot come back through the normal resume API
+(`POST /jobs/{id}/resume` returns 409) — requeue is the only way
+back, so the dead-letter row never claims `DEAD` while the job runs
+again. Requeued jobs resume from their checkpoints; generated
+revisions stay `DRAFT` until a human approves them.
+
 ## Auth (Fase 1)
 
 ```bash

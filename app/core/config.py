@@ -71,6 +71,32 @@ class Settings(BaseSettings):
     # returns the created revision).
     redis_url: str | None = None
     redis_queue_key: str = "gde:jobs:queue"
+    # Sorted set holding delayed worker retries: member = job id,
+    # score = epoch seconds when the job becomes eligible again
+    # (``job_queue.schedule_retry`` / ``promote_due_retries``).
+    redis_retry_key: str = "gde:jobs:retry"
+    # Worker-level redelivery: max delivery attempts for one job
+    # (distinct from ``generation_max_attempts``, which bounds
+    # provider-call retries inside a single delivery). After the last
+    # attempt fails the job goes to the dead-letter queue — never an
+    # automatic retry from there; only a human requeues it.
+    worker_max_attempts: int = 3
+    # Backoff between worker delivery attempts, comma-separated
+    # seconds: delay after failure #k (1-based, k < max attempts) is
+    # backoff[k-1]. Default 5/15/45: after the 1st failure wait 5s,
+    # after the 2nd wait 15s; the 3rd entry applies if
+    # ``worker_max_attempts`` is raised above 3.
+    worker_backoff_seconds: str = "5,15,45"
+    # A RUNNING job untouched longer than this is presumed orphaned by
+    # a worker that died mid-job; the manual ``worker reconcile``
+    # command (never automatic) may retry or dead-letter it.
+    worker_stale_running_minutes: int = 15
+
+    @property
+    def worker_backoff(self) -> tuple[int, ...]:
+        """Parsed ``worker_backoff_seconds`` (at least one entry)."""
+        values = tuple(int(p.strip()) for p in self.worker_backoff_seconds.split(",") if p.strip())
+        return values or (5,)
 
     # --- Seed admin (Fase 1) ---
     # Read by `python -m app.scripts.seed_admin`. Never hard-code here.

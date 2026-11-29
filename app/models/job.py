@@ -65,6 +65,14 @@ class GenerationJob(Base):
     # Bounded retry: attempts used so far / max allowed (transient only).
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    # Worker-level redelivery (delivery attempts, distinct from the
+    # provider-call ``attempts`` above): how many times the worker has
+    # tried to run this job and failed with an unexpected exception.
+    # ``next_retry_at`` is when a RETRY_QUEUED job becomes eligible
+    # again; PostgreSQL is the source of truth, the Redis retry sorted
+    # set is only the wake-up timer.
+    worker_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    next_retry_at: Mapped[object | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     result_revision_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("document_revisions.id"), nullable=True

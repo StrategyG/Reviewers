@@ -63,7 +63,7 @@ def _create_tables():
             "document_status", "generation_mode", "generation_engine",
             "generation_job_status", "generation_job_kind", "template_scope",
             "validation_status", "validation_severity", "review_status",
-            "review_decision", "waiver_scope_type",
+            "review_decision", "waiver_scope_type", "dead_letter_state",
         ):
             conn.execute(text(f"DROP TYPE IF EXISTS {enum_name} CASCADE"))
     Base.metadata.create_all(TEST_ENGINE)

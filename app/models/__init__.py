@@ -6,6 +6,7 @@ Importing this package registers every model with ``Base.metadata``
 
 from app.models.audit import AuditEvent  # noqa: F401
 from app.models.brief import Brief, BriefRevision  # noqa: F401
+from app.models.dead_letter import DeadLetterJob  # noqa: F401
 from app.models.document import Document, DocumentRevision  # noqa: F401
 from app.models.export import ExportPackage  # noqa: F401
 from app.models.job import GenerationJob  # noqa: F401
@@ -24,6 +25,7 @@ __all__ = [
     "AuditEvent",
     "Brief",
     "BriefRevision",
+    "DeadLetterJob",
     "Dependency",
     "Document",
     "DocumentNode",
