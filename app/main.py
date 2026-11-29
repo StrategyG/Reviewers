@@ -8,6 +8,7 @@ generation jobs). Feature routers for reviews/exports land in Fase 4+.
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from app.api.v1 import (
     auth,
@@ -28,6 +29,7 @@ from app.core.config import settings, validate_production_secret
 from app.core.errors import register_error_handlers
 from app.infra.db.session import check_db_connection
 from app.mcp.http import McpExactPathEndpoint, mcp_http_app, mcp_http_lifespan
+from app.mcp.observability import mcp_health_status, metrics
 
 
 @asynccontextmanager
@@ -68,6 +70,21 @@ app.include_router(validation.router, prefix="/api/v1")
 app.include_router(reviews.router, prefix="/api/v1")
 app.include_router(exports.router, prefix="/api/v1")
 app.include_router(ops.router, prefix="/api/v1")
+@app.get("/mcp/health")
+def mcp_health():
+    """MCP service liveness, DB/Redis connectivity, and metrics snapshot (P5)."""
+    payload = mcp_health_status()
+    status_code = 200 if payload["status"] == "ok" else 503
+    return JSONResponse(content=payload, status_code=status_code)
+
+
+@app.get("/mcp/metrics")
+def mcp_metrics():
+    """Prometheus exposition metrics for the MCP service (P5)."""
+    return PlainTextResponse(
+        content=metrics.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 # MCP streamable-HTTP transport (same FastMCP server as the stdio
 # entrypoint, app/mcp/server.py). Per-request JWT auth is enforced
