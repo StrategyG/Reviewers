@@ -79,3 +79,8 @@ A1 executable planning contract → A2 deterministic operation boundary → A3 r
 Each batch must include implementation, negative and positive tests, test/CI evidence, status update and rollback notes. Detailed dependencies and acceptance tests are defined in the dedicated roadmap.
 
 **Gate:** The label AUTONOMOUS EXECUTION READY is forbidden until all twelve AR-01…AR-12 acceptance contracts pass. PRODUCTION READY additionally requires security, operational, reliability, deployment and independent GO evidence.
+
+
+## Seven autonomous engine target groups
+
+The twelve AR capability contracts are grouped into seven engines: Executable Planning; Worker Execution; Validation & Deterministic; Retry & Recovery; Revision & Consistency; Evidence & Audit; Approval & Completion. Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md) for current baseline and acceptance contracts. These are target capabilities, not implementation claims.
