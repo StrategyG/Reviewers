@@ -58,7 +58,11 @@ These MCP tools are implemented behind `REVIEWERS_BROWSER_ENABLED=1` and a non-e
 - `uuab_browser_screenshot(project_id, session_id)` — return bounded PNG/base64 and SHA-256 metadata.
 - `uuab_close_browser_session(project_id, session_id)` — destroy the session.
 
-This is a **read-only, trusted single-user stdio** surface. It does not implement authenticated principals, RBAC, tenant isolation, remote HTTP deployment, persistent browser storage, login handoff, clicks/forms, downloads, task queue/recovery or artifact verification. Project ID scoping is not authorization. Do not expose the server publicly until the identity and authorization requirements are implemented and tested. See [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+The project-scoped tools above remain a **read-only, trusted single-user stdio** surface; project ID scoping is not authorization.
+
+A separate `reviewers-browser-mcp` entry point now exposes equivalent browser operations over authenticated Streamable HTTP. It uses a configured external OAuth 2.1 Authorization Server, validates signed RS256 access tokens through JWKS, requires a stable subject and `uuab:browser` scope, verifies issuer/audience/expiration and validates the token resource URL. Reviewers itself does not issue tokens or provide login. The public service still requires TLS termination, network egress controls, deployment hardening and real OAuth/MCP client integration tests. See [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+
+Neither transport implements browser login handoff, clicks/forms, downloads, task queue/recovery, artifact verification or site qualification.
 
 
 ## Proposed UACE / UUAB capabilities (remaining work NOT IMPLEMENTED)
