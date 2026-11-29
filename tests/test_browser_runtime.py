@@ -193,12 +193,13 @@ async def test_network_route_blocks_non_allowlisted_domains():
     handler = fake.chromium.browsers[0].context.route_handler
 
     class Request:
-        def __init__(self, url):
+        def __init__(self, url, method="GET"):
             self.url = url
+            self.method = method
 
     class Route:
-        def __init__(self, url):
-            self.request = Request(url)
+        def __init__(self, url, method="GET"):
+            self.request = Request(url, method)
             self.aborted = False
             self.continued = False
 
@@ -216,6 +217,15 @@ async def test_network_route_blocks_non_allowlisted_domains():
     allowed = Route("https://example.com/app.js")
     await handler(allowed)
     assert allowed.continued is True
+
+    blocked_post = Route("https://example.com/submit", method="POST")
+    await handler(blocked_post)
+    assert blocked_post.aborted is True
+    assert blocked_post.continued is False
+
+    blocked_delete = Route("https://example.com/api/item", method="DELETE")
+    await handler(blocked_delete)
+    assert blocked_delete.aborted is True
 
     class FakeWebSocket:
         def __init__(self):
