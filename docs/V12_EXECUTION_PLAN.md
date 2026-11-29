@@ -104,3 +104,23 @@ No item is marked complete solely because its schema or documentation exists.
 - Evidence & Audit Engine: A7 / AR-09, AR-11.
 - Approval & Completion Engine: A8–A9 / AR-10, AR-12.
 - A10 autonomous qualification validates the integrated system; no engine is marked PASS without evidence.
+
+
+## UACE / UUAB execution batches
+
+- UACE-01: Connection profiles, adapters and capability manifests.
+- UACE-02: Session/authentication and revocation, securely managed.
+- UACE-03: Capability discovery and health.
+- UACE-04: Protocol/message gateway.
+- UACE-05: Delegation, task lifecycle and return channel.
+- UUAB-01: Isolated cloud browser runtime.
+- UUAB-02: Scoped browser worker and automation.
+- UUAB-03: UI state detector.
+- UUAB-04: Task contract, domain/action allowlists.
+- UUAB-05: Progress, cancel and human-intervention states.
+- UUAB-06: Artifact collection and verification.
+- UUAB-07: Evidence, checkpoint, retry and recovery.
+- UUAB-08: Security, privacy, site policy and prompt-injection tests.
+- UUAB-09: End-to-end qualification for specific site/workflows; site-specific qualification only.
+
+Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md) for full contracts and acceptance criteria. No implementation completion is implied.
