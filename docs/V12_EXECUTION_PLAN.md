@@ -144,6 +144,16 @@ Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMA
 Depends on the general executable planning, real worker, retry/recovery, evidence/audit, authorization and completion engines. Detailed contracts: [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md).
 
 
+
+### UUAB implementation progress — 2026-11-29
+- [x] Initial opt-in, read-only Playwright browser runtime and MCP session/navigation/snapshot/screenshot/close tools added.
+- [x] Exact-host HTTPS allowlist, session TTL/capacity/action limits and fake-browser unit tests added.
+- [ ] Cloud deployment, authenticated caller identity, RBAC, tenant isolation and network egress policy.
+- [ ] User login handoff, safe UI action adapter, durable task worker, cancellation/recovery and evidence.
+- [ ] Secure download collection, artifact verification and site-specific E2E qualification.
+
+The two checked items are initial implementation slices only; they do not complete UACE-03 or B17 acceptance criteria. Details: [CLOUD_BROWSER_RUNTIME.md](CLOUD_BROWSER_RUNTIME.md).
+
 ### B17 execution rules and release criteria
 - [ ] Treat UACE/UUAB as an adopted V12 workstream, not an optional design draft.
 - [ ] Reuse the authoritative Reviewers task DAG, worker, identity/RBAC, evidence, approval and completion services.
