@@ -73,6 +73,7 @@ from app.domain.errors import UnauthorizedError
 from app.infra.db.session import SessionLocal
 from app.mcp.auth import mcp_user_context
 from app.mcp.server import mcp as fastmcp_app
+from app.mcp import session_store
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -293,11 +294,161 @@ class McpAuthMiddleware:
                 await _respond_json(
                     scope, send, 401, {"detail": "invalid access token"})
                 return
+            authed_scope = {**scope, "mcp_user_id": str(user.id)}
             with mcp_user_context(user.id):
-                await self.app(scope, receive, send)
+                await self.app(authed_scope, receive, send)
         finally:
             db.close()
 
+
+class McpSessionMiddleware:
+    """Pure-ASGI Redis-backed shared session middleware for ``/mcp`` (P1)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not session_store.session_store_available():
+            await self.app(scope, receive, send)
+            return
+
+        method = (scope.get("method") or "").upper()
+        user_id = scope.get("mcp_user_id")
+        raw_headers = list(scope.get("headers") or [])
+        incoming_session_id: str | None = None
+        for k, v in raw_headers:
+            if k.lower() == b"mcp-session-id":
+                incoming_session_id = v.decode("latin-1").strip() or None
+                break
+
+        if method == "DELETE":
+            if not incoming_session_id:
+                await self.app(scope, receive, send)
+                return
+            try:
+                deleted = session_store.delete_session(
+                    incoming_session_id, user_id=str(user_id)
+                )
+            except session_store.SessionStoreUnavailableError:
+                await _respond_json(
+                    scope, send, 503, {"detail": "mcp session store unavailable"}
+                )
+                return
+            if not deleted:
+                await _respond_json(
+                    scope, send, 404, {"detail": "mcp session not found"}
+                )
+                return
+            await _respond_json(
+                scope,
+                send,
+                200,
+                {"status": "terminated", "session_id": incoming_session_id},
+            )
+            return
+
+        if method != "POST":
+            await self.app(scope, receive, send)
+            return
+
+        if incoming_session_id is not None:
+            try:
+                existing = session_store.get_and_touch_session(
+                    incoming_session_id, user_id=str(user_id)
+                )
+            except session_store.SessionStoreUnavailableError:
+                await _respond_json(
+                    scope, send, 503, {"detail": "mcp session store unavailable"}
+                )
+                return
+            if existing is None:
+                await _respond_json(
+                    scope, send, 404, {"detail": "mcp session not found"}
+                )
+                return
+
+            filtered_headers = [
+                (k, v) for (k, v) in raw_headers if k.lower() != b"mcp-session-id"
+            ]
+            downstream_scope = {**scope, "headers": filtered_headers}
+
+            async def send_with_existing_session(message):
+                if message["type"] == "http.response.start":
+                    hdrs = list(message.get("headers") or [])
+                    if not any(k.lower() == b"mcp-session-id" for k, _ in hdrs):
+                        hdrs.append(
+                            (b"mcp-session-id", incoming_session_id.encode("ascii"))
+                        )
+                    message = {**message, "headers": hdrs}
+                await send(message)
+
+            await self.app(downstream_scope, receive, send_with_existing_session)
+            return
+
+        body_chunks: list[bytes] = []
+        while True:
+            msg = await receive()
+            if msg["type"] == "http.request":
+                body_chunks.append(msg.get("body", b""))
+                if not msg.get("more_body", False):
+                    break
+            elif msg["type"] == "http.disconnect":
+                return
+        raw_body = b"".join(body_chunks)
+
+        is_initialize = False
+        protocol_version: str | None = None
+        client_name: str | None = None
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
+            if isinstance(payload, dict) and payload.get("method") == "initialize":
+                is_initialize = True
+                params = payload.get("params") or {}
+                if isinstance(params, dict):
+                    pv = params.get("protocolVersion")
+                    if isinstance(pv, str):
+                        protocol_version = pv
+                    ci = params.get("clientInfo")
+                    if isinstance(ci, dict) and isinstance(ci.get("name"), str):
+                        client_name = ci["name"]
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            pass
+
+        body_sent = False
+
+        async def replay_receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": raw_body, "more_body": False}
+            return await receive()
+
+        if not is_initialize:
+            await self.app(scope, replay_receive, send)
+            return
+
+        async def send_with_new_session(message):
+            if (
+                message["type"] == "http.response.start"
+                and 200 <= int(message.get("status", 500)) < 300
+            ):
+                try:
+                    created = session_store.create_session(
+                        user_id=str(user_id),
+                        protocol_version=protocol_version,
+                        client_name=client_name,
+                    )
+                    hdrs = list(message.get("headers") or [])
+                    if not any(k.lower() == b"mcp-session-id" for k, _ in hdrs):
+                        hdrs.append(
+                            (b"mcp-session-id", created.session_id.encode("ascii"))
+                        )
+                    message = {**message, "headers": hdrs}
+                except session_store.SessionStoreUnavailableError:
+                    pass
+            await send(message)
+
+        await self.app(scope, replay_receive, send_with_new_session)
 
 # ---------------------------------------------------------------------------
 # The mounted ASGI app
@@ -315,7 +466,7 @@ async def _dispatch(scope: Scope, receive: Receive, send: Send) -> None:
 
 # Mounted at /mcp in app/main.py. Auth runs before dispatch, so an
 # unauthenticated request never reaches the MCP transport.
-mcp_http_app = McpAuthMiddleware(_dispatch)
+mcp_http_app = McpAuthMiddleware(McpSessionMiddleware(_dispatch))
 
 
 class McpExactPathEndpoint:
