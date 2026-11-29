@@ -92,3 +92,15 @@ Detailed definitions and acceptance evidence: [AGENT_EXECUTION_READINESS_ROADMAP
 - [ ] Publish candidate-commit CI and production GO/NO-GO record.
 
 No item is marked complete solely because its schema or documentation exists.
+
+
+## Seven-engine implementation mapping
+
+- Executable Planning Engine: A1 / AR-01.
+- Worker Execution Engine: A3 / AR-02.
+- Validation & Deterministic Engine: A2–A4 / AR-03–AR-04.
+- Retry & Recovery Engine: A5 / AR-05–AR-06.
+- Revision & Consistency Engine: A6 / AR-07–AR-08.
+- Evidence & Audit Engine: A7 / AR-09, AR-11.
+- Approval & Completion Engine: A8–A9 / AR-10, AR-12.
+- A10 autonomous qualification validates the integrated system; no engine is marked PASS without evidence.
