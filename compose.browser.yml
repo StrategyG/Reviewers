@@ -1,0 +1,37 @@
+services:
+  reviewers-browser-mcp:
+    build:
+      context: .
+      dockerfile: Dockerfile.browser
+    image: reviewers-browser-mcp:local
+    init: true
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=512m
+    shm_size: 512mb
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 2g
+    cpus: 1.5
+    stop_grace_period: 20s
+    ports:
+      # Bind to loopback only. Put a TLS reverse proxy in front of this port.
+      - "127.0.0.1:8001:8001"
+    environment:
+      REVIEWERS_BROWSER_ENABLED: "1"
+      REVIEWERS_BROWSER_ALLOWED_DOMAINS: "${REVIEWERS_BROWSER_ALLOWED_DOMAINS:?set explicit comma-separated hostnames}"
+      REVIEWERS_BROWSER_MAX_SESSIONS: "${REVIEWERS_BROWSER_MAX_SESSIONS:-2}"
+      REVIEWERS_BROWSER_SESSION_TTL: "${REVIEWERS_BROWSER_SESSION_TTL:-900}"
+      REVIEWERS_BROWSER_ACTION_LIMIT: "${REVIEWERS_BROWSER_ACTION_LIMIT:-60}"
+      REVIEWERS_BROWSER_MCP_TRANSPORT: "streamable-http"
+      REVIEWERS_BROWSER_MCP_HOST: "0.0.0.0"
+      REVIEWERS_BROWSER_MCP_PORT: "8001"
+      REVIEWERS_OAUTH_ISSUER_URL: "${REVIEWERS_OAUTH_ISSUER_URL:?set external OAuth issuer URL}"
+      REVIEWERS_OAUTH_JWKS_URL: "${REVIEWERS_OAUTH_JWKS_URL:?set external OAuth JWKS URL}"
+      REVIEWERS_OAUTH_AUDIENCE: "${REVIEWERS_OAUTH_AUDIENCE:?set JWT audience}"
+      REVIEWERS_OAUTH_RESOURCE_URL: "${REVIEWERS_OAUTH_RESOURCE_URL:?set public MCP resource URL}"
+      REVIEWERS_OAUTH_REQUIRED_SCOPE: "${REVIEWERS_OAUTH_REQUIRED_SCOPE:-uuab:browser}"
