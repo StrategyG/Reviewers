@@ -51,3 +51,31 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 
 ## Production gate
 GO only when mandatory requirement coverage is evidenced; isolation/security controls are tested; task recovery and reliability meet thresholds; providers are bounded and audited; asset and release integrity are verified; benchmarks are reproducible; operator/migration/rollback documentation exists; and an explicit release approval is recorded. Otherwise status is NO-GO, BLOCKED, PARTIAL or NOT VERIFIED.
+
+
+## Autonomous AI-agent execution readiness — mandatory acceptance overlay
+
+The twelve capability contracts and testable exit criteria are maintained in [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). These are not optional enhancements: they define the boundary between a document generator and an autonomous execution system.
+
+| Capability | V12 workstream | Required gate |
+|---|---|---|
+| Planning — executable plan and dependencies | W2 Planner | Typed DAG, dependency validation, immutable plan snapshot and deterministic dry-run |
+| Execution — actual worker execution | W4 Orchestrator | Separate worker claims, executes and persists a real task result |
+| Determinism — non-AI operations in code | W3/W4 | Golden tests and repeatable outputs/hashes; LLM cannot set authoritative states |
+| Validation — every output validated | W8 Independent QC | Exact artifact/revision validation required before downstream use |
+| Retry — bounded by failure class | W4/W6 | Retryable/permanent error tests, attempt cap and idempotency |
+| Recovery — checkpoint resume | W4/W13 | Crash/restart resumes from last verified checkpoint without duplicate side effects |
+| Revision — repair from findings | W9 Revision/Repair | New revision, scoped diff, revalidation and canon protection |
+| Consistency — affected documents checked | W7/W9 | Upstream mutation marks transitive descendants stale; release is blocked until revalidated |
+| Evidence — results and provenance stored | W8/W10 | Trace from source and plan to exact output hash, validator and approval |
+| Approval — critical-action gates | W12/W10 | Authenticated role checks; unauthorized/self-approval denied |
+| Audit — every change attributable | W12/W13 | Append-only or tamper-resistant event history with actor, timestamp and correlation ID |
+| Completion — no unsupported success claim | W10/W14 | Completion calculated from persisted mandatory task, validation, approval and release evidence |
+
+### Required execution batches
+
+A1 executable planning contract → A2 deterministic operation boundary → A3 real worker execution → A4 universal validation gates → A5 bounded retry and checkpoint recovery → A6 revision repair and consistency propagation → A7 evidence ledger and audit → A8 approval enforcement → A9 evidence-derived completion → A10 autonomous qualification.
+
+Each batch must include implementation, negative and positive tests, test/CI evidence, status update and rollback notes. Detailed dependencies and acceptance tests are defined in the dedicated roadmap.
+
+**Gate:** The label AUTONOMOUS EXECUTION READY is forbidden until all twelve AR-01…AR-12 acceptance contracts pass. PRODUCTION READY additionally requires security, operational, reliability, deployment and independent GO evidence.
