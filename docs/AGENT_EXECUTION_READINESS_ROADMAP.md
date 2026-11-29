@@ -91,3 +91,35 @@ This readiness label is separate from **PRODUCTION READY**. Production additiona
 ## Current status
 
 All twelve capabilities are **roadmap requirements** in this document. This roadmap update does not implement them. Their baseline status is recorded individually in the capability table; the overall autonomous execution and production readiness status remains **NOT VERIFIED / NO-GO** until acceptance evidence exists.
+
+
+## Updated baseline assessment from repository review
+
+This subsection records the latest baseline assessment and must not be interpreted as completion evidence.
+
+| Capability | Current baseline | Roadmap gap |
+|---|---|---|
+| Determinism | PARTIAL — deterministic operations exist | Expand deterministic boundaries, golden/repeatability tests and explicit authority separation. |
+| Validation | PARTIAL — basic validation exists | Universal artifact gates and semantic validation are incomplete. |
+| Retry | NOT VERIFIED | Failure taxonomy, bounded retry behavior, idempotency and exhaustion behavior require tests. |
+| Recovery | NOT VERIFIED | Durable checkpoints and crash/restart recovery require implementation and fault-injection evidence. |
+| Revision | PARTIAL — revision workflow exists | Finding-driven automated repair, scoped revision, revalidation and canon protections require evidence. |
+| Consistency | PARTIAL — dependency structure exists | Transitive impact detection, stale marking, contradiction checks and release blocking require implementation/evidence. |
+| Evidence | PARTIAL — hash/provenance foundations exist | Complete trace from source and plan to task, output, validation, approval and release must be persisted and verifiable. |
+| Approval | PARTIAL — document approval exists | Authenticated RBAC, separation of duties, exact revision/action binding and service-layer enforcement are not established. |
+| Audit | PARTIAL — basic audit exists | Complete transition coverage, append-only/tamper-resistance and attribution must be proven. |
+| Completion | NOT IMPLEMENTED / NOT VERIFIED | Evidence-derived completion evaluator and truthful incomplete-state reporting must be implemented. |
+
+## Engine-level roadmap grouping
+
+The individual AR contracts are grouped into seven implementation engines to simplify execution planning while preserving AR-level traceability:
+
+1. **Executable Planning Engine** — AR-01; create a persisted executable task DAG with dependencies, typed contracts, deterministic dry-run and plan validation.
+2. **Worker Execution Engine** — AR-02; execute real tasks through workers and persist authoritative outputs and state.
+3. **Validation & Deterministic Engine** — AR-03, AR-04; deterministic non-AI operations, repeatability checks and universal output gates.
+4. **Retry & Recovery Engine** — AR-05, AR-06; failure-classified bounded retries, idempotency, checkpoints and crash recovery.
+5. **Revision & Consistency Engine** — AR-07, AR-08; repair findings in new revisions and propagate changes through impacted dependencies.
+6. **Evidence & Audit Engine** — AR-09, AR-11; evidence chain, provenance, attributable event ledger and integrity safeguards.
+7. **Approval & Completion Engine** — AR-10, AR-12; critical-action gates, separation of duties and completion computed solely from verified evidence.
+
+The seven engines are grouping labels, not seven newly implemented subsystems. Their acceptance is determined by the underlying AR contracts and test evidence.
