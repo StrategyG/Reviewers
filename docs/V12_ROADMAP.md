@@ -84,3 +84,8 @@ Each batch must include implementation, negative and positive tests, test/CI evi
 ## Seven autonomous engine target groups
 
 The twelve AR capability contracts are grouped into seven engines: Executable Planning; Worker Execution; Validation & Deterministic; Retry & Recovery; Revision & Consistency; Evidence & Audit; Approval & Completion. Refer to [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md) for current baseline and acceptance contracts. These are target capabilities, not implementation claims.
+
+
+## UACE / UUAB workstream
+
+Add the Universal Agent Connection Engine and Universal UI Agent Bridge as V12 roadmap targets: connection adapters, protocol bridge, capability discovery, scoped browser sessions, cloud browser worker, UI-state detection, task handoff/status, artifact collection/verification, evidence, recovery, human-intervention states and site-policy/security gates. See [AGENT_EXECUTION_READINESS_ROADMAP.md](AGENT_EXECUTION_READINESS_ROADMAP.md). These remain roadmap targets, not verified implementations.
