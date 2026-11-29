@@ -38,6 +38,7 @@
 | B0-30 | Prompt/resource contracts | contracts/* | MCP server | docs and regression test | PARTIAL | client interoperability |
 
 ## Audit notes
+- Initial atomic audit slice created at `docs/V12_ATOMIC_TRACEABILITY.md`; it is explicitly not a full atomization and mapped test evidence was inspected, not freshly executed.
 - This is a specification-to-subsystem mapping, not exhaustive atomic traceability within every paragraph.
 - Status labels reflect evidence noted in the current repository documentation; this batch has not executed the repository's test suite.
 - A status of DOCUMENTED or PARTIAL is not a production readiness claim.
@@ -47,6 +48,6 @@
 - [x] Identify the full numbered specification inventory.
 - [x] Map numbered specification areas and supplemental schema/contracts to implementation surfaces and test expectations.
 - [x] Record conservative statuses and next actions.
-- [ ] Atomize individual MUST/SHOULD requirements within each spec.
-- [ ] Validate mappings against source code and test inventory.
-- [ ] Run CI/test suite and record commit-linked evidence.
+- [x] Create an initial atomic MUST/SHOULD traceability slice (`docs/V12_ATOMIC_TRACEABILITY.md`) and inspect mapped source/test paths.
+- [ ] Expand atomization to every requirement in specs 02–27 and supplemental schemas/contracts.
+- [ ] Execute mapped tests on the candidate commit and capture commit-linked evidence.
