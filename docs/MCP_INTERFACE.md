@@ -55,6 +55,7 @@ These MCP tools are implemented behind `REVIEWERS_BROWSER_ENABLED=1` and a non-e
 - `uuab_create_browser_session(project_id)` — allocate an ephemeral browser process/context scoped to a project.
 - `uuab_browser_navigate(project_id, session_id, url)` — navigate to an HTTPS URL whose hostname is explicitly allowlisted.
 - `uuab_browser_snapshot(project_id, session_id)` — return bounded page text marked `UNTRUSTED_WEB_CONTENT`.
+- `uuab_browser_detect_state(session_id)` — classify common login/MFA/CAPTCHA/access-denied/unknown states and request human intervention; no bypass.
 - `uuab_browser_screenshot(project_id, session_id)` — return bounded PNG/base64 and SHA-256 metadata.
 - `uuab_close_browser_session(project_id, session_id)` — destroy the session.
 
