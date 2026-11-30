@@ -11,6 +11,7 @@ A domain-neutral MCP server specification for dynamic, structured, traceable doc
 - Context bundles, provenance, revisions and validation
 - Approval gates and immutable releases
 - Markdown, JSON, CSV, TXT and ZIP export contracts
+- Visual Storyboard & Start/End Keyframe Editor (adopted roadmap scope; planned, not implemented)
 
 ## Status
 MVP document-generation workflows are implemented in part. The repository is not production-ready; see [Status](docs/STATUS.md) for evidence and known gaps.
