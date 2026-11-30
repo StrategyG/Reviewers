@@ -16,6 +16,12 @@ The MCP server is a **thin adapter** over the existing service layer
 no domain rule: every tool calls the same service function the HTTP
 route calls, and returns the same Pydantic response shape.
 
+Roadmap for this server — advanced text-document generation and
+production readiness — lives in
+[`MCP_ROADMAP.md`](MCP_ROADMAP.md) (Track A: generation, Track B:
+operations). The engine-wide roadmap is
+[`../ROADMAP.md`](../ROADMAP.md).
+
 ## Run
 
 ```bash
