@@ -187,6 +187,7 @@ Remaining Phase 4 work:
 | M11 | Evaluation | Reproducible benchmark |
 | M12 | Release | Production gate |
 | M13 | UACE/UUAB connectivity | Native adapter and site-specific browser end-to-end qualification, security review and artifact evidence |
+| M14 | Visual Storyboard & Keyframe Editor | 20-clip storyboard editor E2E; Start/End frame pairing, continuity review, approval and hash-verified export |
 
 
 ## Phase 13 — Universal Agent Connection & Cloud Browser Bridge (UACE/UUAB)
@@ -282,3 +283,31 @@ Roadmap target: **Universal Agent Connection Engine (UACE)** and **Universal UI 
 Added a dedicated roadmap for connecting external agents and web applications to Reviewers. It defines native API/A2A/MCP adapters and a Reviewers-owned cloud browser path for authorized UI automation when no supported API exists. It includes connection registry, session manager, browser workers, UI state detection, artifact verification, security, task lifecycle and site-specific qualification.
 
 See [UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md](UNIVERSAL_AGENT_CONNECTION_ENGINE_ROADMAP.md). The workstream is formally adopted and partially implemented: the initial read-only browser runtime, UI-state detector, OAuth/JWKS resource-server code and hardened CI Chromium smoke test exist. Cloud deployment, native adapters, task workers, login handoff, artifact pipeline and site qualification remain open. It does not provide access to ChatGPT's internal Cloud Browser.
+
+
+## Phase 14 — Visual Storyboard & Start/End Keyframe Editor
+**FORMALLY ADOPTED / PLANNED / NOT IMPLEMENTED**
+
+Build a first-class visual editor so users can organize stories into ordered scenes and clips, then arrange and display an actual Start Keyframe and End Keyframe for each clip.
+
+- [ ] Storyboard workspace with project/sequence selector, ordered scene list and visual clip timeline/strip.
+- [ ] Create, rename, duplicate, delete and reorder scenes/clips with deterministic order and confirmation for destructive actions.
+- [ ] Per-clip editor showing Start Keyframe and End Keyframe image previews simultaneously, side by side on desktop and responsive on narrow screens.
+- [ ] Import/attach/replace/remove keyframe image assets; show actual preview, role, frame/timecode, dimensions, aspect ratio, file size, MIME type and SHA-256.
+- [ ] Fit/zoom/pan inspection without changing source image; explicit missing/loading/invalid/stale/rejected/approved states.
+- [ ] Separate Start prompt, End prompt, action/motion/transition, camera, duration/timebase and character/environment/prop references.
+- [ ] Continuity viewer comparing previous End → current Start and current End → next Start against locked character/environment/prop references.
+- [ ] Immutable clip/keyframe revisions, exact-revision approval/rejection and stale propagation after asset/canon changes.
+- [ ] Deterministic storyboard JSON manifest, human-readable contact sheet/overview and keyframe asset package with hash verification.
+- [ ] UI, API/MCP, accessibility, migration, security, 20-clip performance, reorder, replacement, continuity and export E2E tests.
+
+**Dependencies:** W5 Asset/Storage, W7 Continuity, W8 Independent QC, W9 Revision/Repair, W10 Assembly/Release, W11 MCP/Integrations, W12 Security/Governance and Phase 4 Generation Engine.
+
+**Non-goal for the initial release:** this editor does not imply AI image generation, automatic video interpolation, final video rendering, or lip-sync. It must work with manually imported/existing images first. Optional generation integrations must return actual asset IDs and verified evidence before a keyframe is considered present.
+
+**Execution plan:** B18.1 data model/assets → B18.2 storyboard workspace/timeline → B18.3 Start/End Keyframe viewer → B18.4 continuity/approval → B18.5 manifest/export → B18.6 integration/qualification. Full scope and acceptance criteria: [KEYFRAME_EDITOR_ROADMAP.md](KEYFRAME_EDITOR_ROADMAP.md).
+
+**Exit gate:** a user can create and reorder a sequence of at least 20 clips; every clip displays its exact Start/End Keyframe pair; image metadata and hashes validate; continuity findings bind to exact revisions; approval becomes stale after replacement; deterministic export preserves ordering and both frames; candidate-commit UI/API/security/accessibility/E2E tests pass.
+
+**Current status:** PLANNED / NOT IMPLEMENTED. No storyboard editor or keyframe viewer is claimed to exist until code and acceptance evidence are committed.
+
