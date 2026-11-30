@@ -331,9 +331,12 @@ redis-cli ping   # PONG
 
 # 3. Run the worker as a separate process (same DATABASE_URL as the API):
 REDIS_URL=redis://127.0.0.1:6379/0 .venv/bin/python -m app.worker
-#    --once     process a single queued job, then exit (smoke tests)
-#    --timeout  BLPOP poll timeout in seconds (default 5)
-#    SIGINT/SIGTERM stop cleanly after the current job finishes.
+#    --once        process a single queued job, then exit (smoke tests)
+#    --timeout     BLPOP poll timeout in seconds (default 5)
+#    --concurrency N jobs at once in this process (default
+#                  WORKER_CONCURRENCY=1); run several worker processes
+#                  for more — all of them are safe (see below).
+#    SIGINT/SIGTERM stop cleanly after the in-flight jobs finish.
 ```
 
 Behaviour notes:
@@ -348,8 +351,17 @@ Behaviour notes:
   limit is consumed on resume, so a resumed job runs to completion.
 - Pause/cancel keep working while a job is queued: a worker that
   dequeues a `PAUSED`/`CANCELLED` job leaves it untouched.
+- **Multi-worker (R1.1):** queues are per-project
+  (`{queue_key}:{project_id}`) and popped round-robin with `BLMPOP`,
+  so no project starves another; within a project the queue is strict
+  FIFO. A worker claims its job atomically in PostgreSQL (one
+  `UPDATE ... WHERE status IN (QUEUED, RETRY_QUEUED) RETURNING`), so
+  two workers racing for the same job id run it exactly once — run as
+  many worker processes, or as high a `--concurrency`, as you like.
+  A payload in the pre-R1.1 single queue still drains (last).
 - `GET /api/v1/ops/status` reports `queue_mode` (`redis` /
-  `in-process`) and `redis_queue_depth` (Redis `LLEN`, `null`
+  `in-process`) and `redis_queue_depth` (total payloads waiting
+  across the per-project queues plus the legacy queue, `null`
   without Redis).
 - If Redis dies between the availability check and the enqueue, the
   batch falls back to the synchronous run — a request never fails

@@ -164,7 +164,8 @@ def _record_failure(db, *, job: GenerationJob, error: Exception | str,
         })
         db.flush()
         if client is not None:
-            job_queue.schedule_retry(client, job.id, delay, at=now)
+            job_queue.schedule_retry(client, job.id, delay, at=now,
+                                     project_id=job.project_id)
         return "retry"
     row = _dead_letter(db, job=job, error=error, now=now)
     _audit(db, event_type=AuditEventType.JOB_DEAD_LETTERED, job=job, detail={
@@ -229,7 +230,8 @@ def reconcile_retries(*, client=None) -> int:
             for job in jobs:
                 at = job.next_retry_at or _utcnow()
                 delay = max(0.0, (at - _utcnow()).total_seconds())
-                if job_queue.schedule_retry(client, job.id, delay, at=_utcnow()):
+                if job_queue.schedule_retry(client, job.id, delay, at=_utcnow(),
+                                            project_id=job.project_id):
                     count += 1
             if count:
                 logger.info("reconcile: re-added %d RETRY_QUEUED job(s) to the retry set", count)
@@ -348,7 +350,7 @@ def requeue_dead_letter(job_id: uuid.UUID, *, client=None) -> GenerationJob:
         db.refresh(job)
         if client is None:
             client = job_queue.get_redis_client()
-        enqueued = job_queue.enqueue_job(job.id) if client is not None else False
+        enqueued = job_queue.enqueue_job(job.id, job.project_id) if client is not None else False
         if not enqueued:
             logger.warning(
                 "requeued job %s is QUEUED but Redis is unavailable; "

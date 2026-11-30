@@ -36,29 +36,36 @@ human requeues it (``python -m app.worker requeue <job-id>``).
 ``python -m app.worker list-dead`` lists dead-lettered jobs and
 ``python -m app.worker reconcile`` reports (``--apply`` handles)
 RUNNING jobs orphaned by a dead worker.
+
+Multi-worker (R1.1): run several worker processes, or one process
+with ``--concurrency N`` (``WORKER_CONCURRENCY``), and jobs are
+still never double-run: a worker claims its job atomically in
+PostgreSQL (``generation_service.claim_job_for_worker`` — one
+``UPDATE ... WHERE status IN (QUEUED, RETRY_QUEUED) RETURNING``),
+so two workers racing for the same job id get exactly one row back.
+Queues are per-project (``{queue_key}:{project_id}``) and the worker
+pops them round-robin with ``BLMPOP``, so no project starves
+another. SIGINT/SIGTERM stop the loop cleanly after the in-flight
+jobs finish.
 """
 
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import logging
 import signal
 import sys
+import threading
 import uuid
 
 from app.core.config import settings
 from app.core.logging import configure_json_logging
 from app.infra.db.session import SessionLocal
+from app.models.job import GenerationJob
 from app.services import generation_service, job_queue, redelivery
 
 logger = logging.getLogger("gde.worker")
-
-_STOP = False
-
-
-def _request_stop(*_args) -> None:
-    global _STOP
-    _STOP = True
 
 
 def process_next(client, *, timeout: int = 5) -> bool:
@@ -105,6 +112,70 @@ def connect_or_raise():
             "to synchronous in-process runs."
         )
     return client
+
+
+def _resolve_project(job_id) -> uuid.UUID | None:
+    """Project id for a job id — used only to route legacy retry
+    members (bare job ids, from before R1.1) at promotion time.
+    Never raises: None means "cannot route", and the caller leaves
+    the member for the next startup reconcile."""
+    try:
+        job_uuid = job_id if isinstance(job_id, uuid.UUID) else uuid.UUID(str(job_id))
+    except (ValueError, TypeError):
+        return None
+    try:
+        with SessionLocal() as db:
+            job = db.get(GenerationJob, job_uuid)
+            return job.project_id if job is not None else None
+    except Exception:
+        logger.exception("could not resolve project for job %s", job_id)
+        return None
+
+
+def _slot_loop(client, *, timeout: int, stop_event: threading.Event) -> int:
+    """One worker slot: promote due retries, then process jobs until
+    the stop event is set. Returns 0 on a clean stop, 1 when the
+    Redis client breaks (fatal — the supervisor should restart the
+    process). A slot never dies on one bad job: ``process_next``
+    handles worker failures through redelivery and keeps going."""
+    while not stop_event.is_set():
+        try:
+            # Promote due retries before every poll: a retry whose
+            # eligibility time arrived while BLMPOP was blocking must
+            # not wait for the next queue event.
+            job_queue.promote_due_retries(client, resolve_project=_resolve_project)
+            process_next(client, timeout=timeout)
+        except Exception:  # noqa: BLE001 - a broken Redis client is fatal; exit for the supervisor
+            logger.exception("worker: Redis client failed; exiting")
+            return 1
+    return 0
+
+
+def run_worker(client, *, timeout: int = 5, concurrency: int = 1,
+               stop_event: threading.Event | None = None) -> int:
+    """Run ``concurrency`` worker slots until ``stop_event`` is set
+    (a fresh event is created when none is given, so the call then
+    runs until a slot dies — pass an event to stop it). Returns 0
+    when every slot stopped cleanly, 1 when a slot died on a broken
+    Redis client (the rest are stopped and the in-flight jobs are
+    allowed to finish first). With ``concurrency=1`` this is exactly
+    the historical single-job loop."""
+    concurrency = max(1, int(concurrency))
+    stop = stop_event or threading.Event()
+    with concurrent.futures.ThreadPoolExecutor(
+            max_workers=concurrency, thread_name_prefix="gde-worker") as pool:
+        slots = [pool.submit(_slot_loop, client, timeout=timeout, stop_event=stop)
+                 for _ in range(concurrency)]
+        while not stop.is_set():
+            done, _ = concurrent.futures.wait(
+                slots, timeout=0.2,
+                return_when=concurrent.futures.FIRST_COMPLETED)
+            if done:
+                # A slot died on a broken Redis client: stop the rest.
+                stop.set()
+                results = [f.result() for f in done]
+                return 1 if any(r != 0 for r in results) else 0
+    return 0
 
 
 def _cmd_list_dead() -> int:
@@ -179,6 +250,9 @@ def main(argv: list[str] | None = None) -> int:
                         help="process a single queued job, then exit")
     parser.add_argument("--timeout", type=int, default=5,
                         help="BLPOP poll timeout in seconds (default 5)")
+    parser.add_argument("--concurrency", type=int, default=None,
+                        help="jobs to run at once in this process "
+                             f"(default WORKER_CONCURRENCY={settings.worker_concurrency})")
     args = parser.parse_args(argv)
     # P5: structured JSON logs on stderr (same format as the API).
     configure_json_logging()
@@ -193,26 +267,30 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(f"worker: {exc}", file=sys.stderr)
         return 2
+    concurrency = max(1, args.concurrency if args.concurrency is not None
+                      else settings.worker_concurrency)
+    stop_event = threading.Event()
+
+    def _request_stop(*_args) -> None:
+        stop_event.set()
+
     signal.signal(signal.SIGINT, _request_stop)
     signal.signal(signal.SIGTERM, _request_stop)
-    logger.info("worker: listening on queue=%s", settings.redis_queue_key)
+    logger.info("worker: listening on queue=%s concurrency=%d",
+                settings.redis_queue_key, concurrency)
     redelivery.reconcile_retries(client=client)
-    while not _STOP:
-        # Promote due retries before every poll: a retry whose
-        # eligibility time arrived while BLPOP was blocking must not
-        # wait for the next queue event.
-        job_queue.promote_due_retries(client)
+    if args.once:
+        job_queue.promote_due_retries(client, resolve_project=_resolve_project)
         try:
-            processed = process_next(client, timeout=args.timeout)
+            process_next(client, timeout=args.timeout)
         except Exception:  # noqa: BLE001 - a broken Redis client is fatal; exit for the supervisor
             logger.exception("worker: Redis client failed; exiting")
             return 1
-        if args.once:
-            return 0
-        if not processed:
-            continue
+        return 0
+    rc = run_worker(client, timeout=args.timeout, concurrency=concurrency,
+                    stop_event=stop_event)
     logger.info("worker: stopping")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":

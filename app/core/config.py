@@ -117,6 +117,15 @@ class Settings(BaseSettings):
     # a worker that died mid-job; the manual ``worker reconcile``
     # command (never automatic) may retry or dead-letter it.
     worker_stale_running_minutes: int = 15
+    # Worker concurrency (R1.1): how many jobs one ``python -m
+    # app.worker`` process runs at once (``--concurrency`` overrides
+    # this). 1 is the historical single-job behaviour; raise it for
+    # an I/O-bound provider workload, or run several worker processes
+    # instead — both are safe once claiming is atomic in PostgreSQL
+    # (see ``generation_service.claim_job_for_worker``). Per-project
+    # fairness is structural (round-robin over per-project queues),
+    # not a separate knob.
+    worker_concurrency: int = 1
 
     @property
     def worker_backoff(self) -> tuple[int, ...]:

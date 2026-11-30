@@ -195,7 +195,7 @@ def test_retry_backoff_schedule_uses_configured_delays(
     client, fake_redis, monkeypatch
 ):
     monkeypatch.setattr(settings, "worker_backoff_seconds", "5,15,45")
-    headers, _project, plan = _setup_approved(client)
+    headers, project, plan = _setup_approved(client)
     job = _batch(client, headers, plan)
     flaky, _calls = _flaky_run_batch_items(1)
     monkeypatch.setattr(generation_service, "_run_batch_items", flaky)
@@ -203,7 +203,9 @@ def test_retry_backoff_schedule_uses_configured_delays(
     assert process_next(fake_redis, timeout=1) is True
     row = _job_row(job["id"])
     assert row.status == GenerationJobStatus.RETRY_QUEUED
-    score = fake_redis.zscore(settings.redis_retry_key, job["id"])
+    # Retry members carry the project (R1.1): "<project_id>:<job_id>".
+    score = fake_redis.zscore(
+        settings.redis_retry_key, f"{project['id']}:{job['id']}")
     assert score is not None
     # First failure waits ~5s (the first backoff entry).
     assert 4.0 <= score - time.time() <= 6.0

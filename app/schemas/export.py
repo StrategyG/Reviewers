@@ -84,8 +84,9 @@ class OpsStatusResponse(BaseModel):
     # Worker queue (Item A): "redis" when a Redis queue is reachable
     # (batch jobs are processed by `python -m app.worker`),
     # "in-process" when batch jobs run synchronously in the API
-    # process. redis_queue_depth is the Redis LLEN, None when Redis
-    # is not configured/unreachable.
+    # process. redis_queue_depth is the total payloads waiting across
+    # the per-project queues (R1.1) plus the legacy queue, None when
+    # Redis is not configured/unreachable.
     queue_mode: str = "in-process"
     redis_queue_depth: int | None = None
     storage: dict
