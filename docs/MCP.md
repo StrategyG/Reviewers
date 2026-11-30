@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (46)
+## Tools (47)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -200,6 +200,7 @@ form `[code] message`, using the same codes as the REST API
 | `list_agent_tokens` | any user | The caller's agent tokens (metadata only — secrets are never shown again) |
 | `revoke_agent_token` | any user | Revoke one of the caller's tokens; a revoked token is refused immediately (401 at the HTTP edge and in the scope check). Revocation is permanent |
 | `rotate_agent_token` | any user | Rotate one of the caller's tokens: the old token is revoked and a new one with the same name, scopes, and expiry is created; returns the new `secret` (shown once). The old secret stops working immediately |
+| `get_tool_versions` | any user | Version manifest (P7): every tool with its semantic version + status (`stable` / `deprecated`); see "Tool versioning (P7)" below |
 
 ## Push notifications (P2)
 
@@ -545,7 +546,7 @@ stored, and it is shown exactly once at creation / rotation.
 Tokens act as their owner (project roles still apply per tool)
 and carry scopes — `read` (read tools only) or `write` (read +
 write tools). Scope enforcement is an explicit `WRITE_TOOLS`
-set (31 of 46 tools) checked in `_session` after the rate
+set (31 of 47 tools) checked in `_session` after the rate
 limit; a read-scoped token calling a write tool gets
 `[forbidden]`, a revoked/expired token id gets `[unauthorized]`
 (the row is re-loaded in the tool's own session, so a token
@@ -562,6 +563,46 @@ created over stdio). Rotation revokes the old token and creates
 a new one with the same name, scopes, and expiry. Tokens have
 no project scope — a token's owner still needs a project
 membership (with the right role) for every project-scoped tool.
+
+## Tool versioning (P7) + deployment & recovery (P8)
+
+**Tool versioning (P7).** Every tool carries a semantic version
+in its FastMCP `meta` (`meta.tool_version`, e.g. `1.0.0`, plus
+`meta.status`: `stable` or `deprecated`) — the MCP spec has no
+`version` field on tools, so the version rides in `meta`
+(verified against the FastMCP 1.21 decorator signature). The
+registry `app/mcp/tool_versions.py` is the single source of truth
+(a tool without a registry entry fails fast at import); the
+read-only tool `get_tool_versions` (any user, no project needed)
+returns the manifest. Baseline `1.0.0` was stamped on all 47
+tools when P7 landed. Backwards-compatible changes bump MINOR,
+breaking changes bump MAJOR — and a breaking change must first
+spend one release as `deprecated` (with `replaced_by` +
+`removal_version`), announced in `CHANGELOG.md`. Clients pin by
+reading `meta.tool_version` from `list_tools` and applying
+`is_compatible` (same MAJOR, actual >= pinned); the server never
+rejects a call for a version mismatch, because the protocol has
+no version negotiation. Full policy:
+`docs/MCP_TOOL_VERSIONS.md`.
+
+**Deployment & recovery (P8).** Production image `Dockerfile`
+(Python 3.12-slim, non-root, `/health` healthcheck) and
+`docker-compose.yml` (api, worker, postgres:16, redis:7; the MCP
+endpoint is `http://<host>:8000/mcp` on the api service;
+frontend is an opt-in `frontend` profile — Phase 0 placeholder
+only). Backups: `scripts/backup_db.sh` writes a pg_dump +
+a `storage/` tarball with one shared timestamp (retention 7);
+`scripts/backup_db.sh --test-restore` is the restore drill
+(scratch DB `gde_restore_test` + storage-snapshot verification,
+never touches live data). `scripts/setup_db.sh` creates the
+role/databases idempotently on a bare-metal machine. The whole
+fresh-machine procedure — Compose path and bare-metal path,
+backup/restore, drill, common failures, rollback — is
+`docs/RUNBOOK.md`. Adjusted acceptance (agreed with the user):
+no second/scratch VM exists, so the "fresh VM" acceptance is a
+fresh checkout + scratch DB drill run from the runbook alone,
+and the image build is proven in the CI `docker` job
+(`docker compose config` + `docker build` for both images).
 
 ## Google Drive export sync
 
@@ -801,7 +842,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (46 / 4 / 2);
+- exact tool/resource/prompt inventory (47 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -852,13 +893,36 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 31 write tools of 46),
+inventory (`WRITE_TOOLS` = exactly the 31 write tools of 47),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired
 `gde_` → 401, read token forbidden on writes, write token
 generates, rotation invalidates the old secret immediately,
 `last_used_at` advances on auth).
+
+`tests/test_mcp_tool_versions.py` (6 tests, P7, in-memory FastMCP
+client): every registered tool exposes `meta.tool_version` (valid
+semver) + `meta.status` via `list_tools`, registry == live tool
+set (47 tools); `get_tool_versions` manifest matches the registry;
+an old-shape call (only the originally required arguments) still
+works after the versioning change; `is_compatible` pin check
+(same MAJOR, actual >= pinned; rejects major bumps and older
+servers); deprecation entry shape (`deprecated_since` /
+`replaced_by` / `removal_version`); `tool_meta` fails fast on an
+unknown tool.
+
+`tests/test_p8_deployment.py` (7 tests, P8, static — no Docker
+daemon): Compose file parses with all four core services +
+healthchecks, pinned images, MCP endpoint wiring (`/mcp` on the
+api service), opt-in frontend profile; Dockerfile is
+production-shaped (python:3.12-slim, non-root, `/health`
+healthcheck, no baked secrets); `.dockerignore` excludes secrets
+and state; postgres-init creates the app role; backup script
+covers storage + retention 7; runbook covers fresh-machine setup,
+backup/restore and the restore drill. Image build + `docker
+compose config` are proven by the CI `docker` job, and the
+restore drill by `scripts/backup_db.sh --test-restore` (live).
 
 `tests/test_mcp_event_store.py` (5 tests, fakeredis): store +
 replay in order, unknown/synthetic ids → no replay, stream cap,

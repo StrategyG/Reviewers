@@ -28,6 +28,7 @@ from contextvars import ContextVar
 from typing import Annotated
 
 from mcp.server.fastmcp import Context, FastMCP
+from app.mcp.tool_versions import tool_meta
 from mcp.server.fastmcp.exceptions import ToolError
 from pydantic import Field
 from sqlalchemy import select
@@ -425,10 +426,30 @@ def build_server() -> FastMCP:
 
 
 # ---------------------------------------------------------------------------
+# Tool versioning (P7)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("get_tool_versions"))
+def get_tool_versions() -> dict:
+    """List every MCP tool with its semantic version and status (P7).
+
+    Any MCP user may read it (no project membership needed): it is
+    server metadata, not project data. Clients pin the versions they
+    were built against and compare with ``is_compatible`` — see
+    ``app/mcp/tool_versions.py`` and ``docs/MCP_TOOL_VERSIONS.md``.
+    A deprecated tool keeps working until its ``removal_version``.
+    """
+    from app.mcp.tool_versions import build_manifest
+
+    with _session("get_tool_versions"):
+        return build_manifest()
+
+
+# ---------------------------------------------------------------------------
 # Projects
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_projects"))
 def list_projects() -> dict:
     """List the projects the configured MCP user is a member of.
 
@@ -440,7 +461,7 @@ def list_projects() -> dict:
         return {"projects": [project_to_dict(p) for p in projects]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_project"))
 def get_project(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
@@ -450,7 +471,7 @@ def get_project(
         return {"project": project_to_dict(project)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("create_project"))
 def create_project(
     name: Annotated[str, Field(description="Project name (1-255 chars).", min_length=1, max_length=255)],
     description: Annotated[str | None, Field(description="Optional project description.")] = None,
@@ -468,7 +489,7 @@ def create_project(
         return {"project": project_to_dict(project)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("add_project_member"))
 def add_project_member(
     project_id: Annotated[str, Field(description="Project UUID.")],
     role: Annotated[str, Field(description="Role to grant: OWNER, ADMIN, EDITOR, REVIEWER, VIEWER, or EXPORTER.")],
@@ -503,7 +524,7 @@ def add_project_member(
         return {"member": member_to_dict(member, email=target.email)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_project_members"))
 def list_project_members(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
@@ -520,7 +541,7 @@ def list_project_members(
         return {"members": out}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("remove_project_member"))
 def remove_project_member(
     project_id: Annotated[str, Field(description="Project UUID.")],
     member_id: Annotated[str, Field(description="Membership UUID (the 'id' from list_project_members, not the user id).")],
@@ -541,7 +562,7 @@ def remove_project_member(
 # Brief
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_brief"))
 def get_brief(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
@@ -554,7 +575,7 @@ def get_brief(
         return {"brief": brief_to_dict(db, brief)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("update_brief"))
 def update_brief(
     project_id: Annotated[str, Field(description="Project UUID.")],
     free_text: Annotated[str | None, Field(description="Free-form brief text.")] = None,
@@ -600,7 +621,7 @@ def update_brief(
 # Sources
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_sources"))
 def list_sources(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
@@ -611,7 +632,7 @@ def list_sources(
         return {"sources": [source_to_dict(s) for s in sources]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("add_source"))
 def add_source(
     project_id: Annotated[str, Field(description="Project UUID.")],
     title: Annotated[str, Field(description="Source title.")],
@@ -662,7 +683,7 @@ def add_source(
 # Document plans
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("propose_plan"))
 def propose_plan(
     project_id: Annotated[str, Field(description="Project UUID.")],
     category: Annotated[str | None, Field(description="Advisory category (explanatory, operational, technical, creative, analytical, policy, mixed).")] = None,
@@ -689,7 +710,7 @@ def propose_plan(
         return {"plan": plan_to_dict(plan, include_validation=True)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_plan"))
 def get_plan(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
 ) -> dict:
@@ -701,7 +722,7 @@ def get_plan(
         return {"plan": plan_to_dict(plan, include_validation=True)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("approve_plan"))
 def approve_plan(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
 ) -> dict:
@@ -717,7 +738,7 @@ def approve_plan(
         return {"plan": plan_to_dict(plan, include_validation=True)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_plan_validations"))
 def list_plan_validations(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
     limit: Annotated[int, Field(description="Maximum runs to return (1-100, default 10).")] = 10,
@@ -742,7 +763,7 @@ def list_plan_validations(
 # Plan glossary (M5)
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_glossary_terms"))
 def list_glossary_terms(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
 ) -> dict:
@@ -757,7 +778,7 @@ def list_glossary_terms(
                 "terms": [glossary_term_to_dict(t) for t in terms]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("add_glossary_term"))
 def add_glossary_term(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
     term: Annotated[str, Field(description="Term as written (e.g. 'API rate limit').")],
@@ -775,7 +796,7 @@ def add_glossary_term(
         return {"term": glossary_term_to_dict(row)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("update_glossary_term"))
 def update_glossary_term(
     term_id: Annotated[str, Field(description="Glossary term UUID.")],
     definition: Annotated[str | None, Field(description="New canonical definition (omit to leave unchanged).")] = None,
@@ -795,7 +816,7 @@ def update_glossary_term(
         return {"term": glossary_term_to_dict(row)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("remove_glossary_term"))
 def remove_glossary_term(
     term_id: Annotated[str, Field(description="Glossary term UUID.")],
 ) -> dict:
@@ -813,7 +834,7 @@ def remove_glossary_term(
 # Documents + generation
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("create_document"))
 def create_document(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
     node_id: Annotated[str, Field(description="Node ID inside the plan (e.g. 'N001').")],
@@ -837,7 +858,7 @@ def create_document(
         return {"document": document_to_dict(db, document)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_documents"))
 def list_documents(
     project_id: Annotated[str, Field(description="Project UUID.")],
 ) -> dict:
@@ -849,7 +870,7 @@ def list_documents(
         return {"documents": [document_to_dict(db, d) for d in docs]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_document"))
 def get_document(
     document_id: Annotated[str, Field(description="Document UUID.")],
 ) -> dict:
@@ -924,7 +945,7 @@ def _generate(
     }
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("generate_document"))
 def generate_document(
     document_id: Annotated[str, Field(description="Document UUID.")],
     mode: Annotated[str, Field(description="Generation mode: CREATE, REVISE, EXPAND, SUMMARIZE, TRANSFORM, RECONCILE, REGENERATE_SECTION.")] = "CREATE",
@@ -961,7 +982,7 @@ def generate_document(
         )
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("revise_document"))
 def revise_document(
     document_id: Annotated[str, Field(description="Document UUID.")],
     instruction: Annotated[str, Field(description="Explicit revision instruction (required; recorded in provenance).")],
@@ -991,7 +1012,7 @@ def revise_document(
         )
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("generate_batch"))
 def generate_batch(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
     node_ids: Annotated[list[str] | None, Field(description="Plan node ids to generate (default: every node of the plan, in dependency order).")] = None,
@@ -1043,7 +1064,7 @@ def generate_batch(
         return _job_result(job)
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("generate_long_document"))
 def generate_long_document(
     plan_id: Annotated[str, Field(description="Document plan UUID.")],
     node_id: Annotated[str, Field(description="Plan node id of the long document (e.g. 'N002').")],
@@ -1102,7 +1123,7 @@ def generate_long_document(
 # Validation
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("run_validation"))
 def run_validation(
     document_id: Annotated[str, Field(description="Document UUID.")],
     semantic_mode: Annotated[str, Field(description="'advisory' (default): labelled heuristic review, never PASS. 'provider': provider-backed semantic review — fails with provider_not_configured when no provider is configured.")] = "advisory",
@@ -1123,7 +1144,7 @@ def run_validation(
         return {"run": run_to_dict(run, findings=list(findings))}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("run_self_validation"))
 def run_self_validation(
     document_id: Annotated[str, Field(description="Document UUID.")],
     engine: Annotated[str, Field(description="Engine: 'template' (deterministic local repair, default) or 'provider' (findings become the revision instruction; requires a configured AI provider).")] = "template",
@@ -1159,7 +1180,7 @@ def run_self_validation(
         return {"self_validation": result}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("revise_with_provider_feedback"))
 def revise_with_provider_feedback(
     document_id: Annotated[str, Field(description="Document UUID.")],
     engine: Annotated[str, Field(description="Engine for the revision: 'template' (deterministic local draft, default) or 'provider' (findings become the revision instruction; requires a configured AI provider).")] = "template",
@@ -1191,7 +1212,7 @@ def revise_with_provider_feedback(
         return {"provider_feedback": result}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_findings"))
 def list_findings(
     document_id: Annotated[str, Field(description="Document UUID.")],
 ) -> dict:
@@ -1214,7 +1235,7 @@ def list_findings(
                 "findings": [finding_to_dict(f) for f in findings]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("mark_ready_for_export"))
 def mark_ready_for_export(
     document_id: Annotated[str, Field(description="Document UUID.")],
 ) -> dict:
@@ -1235,7 +1256,7 @@ def mark_ready_for_export(
 # Review / approval / waiver
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("submit_review"))
 def submit_review(
     document_id: Annotated[str, Field(description="Document UUID.")],
     reviewer_id: Annotated[str, Field(description="User UUID of the assigned reviewer (must be a project member with role REVIEWER, OWNER, or ADMIN).")],
@@ -1259,7 +1280,7 @@ def submit_review(
         return {"review": review_to_dict(review)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("decide_review"))
 def decide_review(
     review_id: Annotated[str, Field(description="Review UUID.")],
     decision: Annotated[str, Field(description="Decision: APPROVE, REQUEST_CHANGES, or COMMENT.")],
@@ -1289,7 +1310,7 @@ def decide_review(
         }
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("create_waiver"))
 def create_waiver(
     project_id: Annotated[str, Field(description="Project UUID.")],
     scope_type: Annotated[str, Field(description="Waiver scope: FINDING (one finding), RULE (one rule, optionally on one document), or DOCUMENT (all findings on one document).")],
@@ -1323,7 +1344,7 @@ def create_waiver(
 # Export + jobs
 # ---------------------------------------------------------------------------
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("create_export"))
 def create_export(
     project_id: Annotated[str, Field(description="Project UUID.")],
     document_ids: Annotated[list[str] | None, Field(description="Exact document UUIDs to export (default: every document of the approved plan that is ready).")] = None,
@@ -1349,7 +1370,7 @@ def create_export(
                 "drive_upload": drive_upload}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("upload_export_to_drive"))
 def upload_export_to_drive(
     export_id: Annotated[str, Field(description="Export package UUID.")],
 ) -> dict:
@@ -1375,7 +1396,7 @@ def upload_export_to_drive(
         return {"package": export_to_dict(package), "drive_upload": drive_upload}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_export"))
 def get_export(
     export_id: Annotated[str, Field(description="Export package UUID.")],
 ) -> dict:
@@ -1393,7 +1414,7 @@ def get_export(
         return {"package": export_to_dict(package)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("get_job"))
 def get_job(
     job_id: Annotated[str, Field(description="Generation job UUID.")],
 ) -> dict:
@@ -1406,7 +1427,7 @@ def get_job(
         return {"job": job_to_dict(job)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("resume_job"))
 def resume_job(
     job_id: Annotated[str, Field(description="Generation job UUID.")],
 ) -> dict:
@@ -1480,7 +1501,7 @@ def _register_current_live_session(user) -> None:
         live_sessions.register(str(user.id), session)
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("subscribe_to_job"))
 def subscribe_to_job(
     job_id: Annotated[str, Field(description="Generation job UUID to subscribe to.")],
     ctx: Context,
@@ -1508,7 +1529,7 @@ def subscribe_to_job(
                                "status": job.status.value}}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("subscribe_to_project"))
 def subscribe_to_project(
     project_id: Annotated[str, Field(description="Project UUID to subscribe to.")],
     ctx: Context,
@@ -1527,7 +1548,7 @@ def subscribe_to_project(
         return {"subscribed": {"project_id": str(project.id)}}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("unsubscribe"))
 def unsubscribe(
     job_id: Annotated[str | None, Field(description="Generation job UUID to stop following.")] = None,
     project_id: Annotated[str | None, Field(description="Project UUID to stop following.")] = None,
@@ -1553,7 +1574,7 @@ def unsubscribe(
         return {"unsubscribed": removed}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_subscriptions"))
 def list_subscriptions() -> dict:
     """List this user's job and project push subscriptions.
 
@@ -1591,7 +1612,7 @@ def list_subscriptions() -> dict:
 # single-user local (these tools work there too, so the first token
 # can be created over stdio).
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("create_agent_token"))
 def create_agent_token(
     name: Annotated[str, Field(description="Human-readable token name (e.g. 'ci-nightly').")],
     scopes: Annotated[list[str], Field(description="Scopes: ['read'] for read-only tools, or ['read', 'write'] / ['write'] for read + write tools.")] = ["read"],
@@ -1611,7 +1632,7 @@ def create_agent_token(
         return {"agent_token": agent_token_to_dict(token), "secret": secret}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("list_agent_tokens"))
 def list_agent_tokens() -> dict:
     """List the caller's agent tokens (metadata only — secrets are
     never stored and never shown again)."""
@@ -1620,7 +1641,7 @@ def list_agent_tokens() -> dict:
         return {"agent_tokens": [agent_token_to_dict(t) for t in tokens]}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("revoke_agent_token"))
 def revoke_agent_token(
     token_id: Annotated[str, Field(description="Agent token UUID.")],
 ) -> dict:
@@ -1634,7 +1655,7 @@ def revoke_agent_token(
         return {"agent_token": agent_token_to_dict(token)}
 
 
-@mcp.tool()
+@mcp.tool(meta=tool_meta("rotate_agent_token"))
 def rotate_agent_token(
     token_id: Annotated[str, Field(description="Agent token UUID.")],
 ) -> dict:

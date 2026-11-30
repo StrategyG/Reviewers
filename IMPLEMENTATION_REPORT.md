@@ -1932,3 +1932,146 @@ bisa memblokir ~360 dtk vs timeout klien 120 dtk).
 - Token TIDAK punya scope per-proyek dan TIDAK ada rotasi
   otomatis / daftar token di UI — manajemen hanya via 4 tool MCP.
 - R2.3 (template-change impact) tetap terbuka.
+
+## Addendum — P7+P8: tool versioning + deployment and recovery — 30 Nov 2026 (branch `mcp/p7-p8-versioning-deployment`)
+
+Penerimaan yang disesuaikan (disetujui user 30 Nov 11:38 WIB setelah
+audit baseline): P7 penuh lewat `meta` tool karena spesifikasi MCP
+tidak punya field `version` dan protokol tidak punya negosiasi
+versi; P8 tanpa VM kedua (fresh checkout + scratch DB sebagai
+pengganti "scratch VM") dan dengan image build dibuktikan lewat
+job CI `docker` (runner GitHub punya Docker + internet langsung).
+
+### Yang dibangun
+
+**P7 — tool versioning.**
+- `app/mcp/tool_versions.py` (baru): registry `TOOL_VERSIONS`
+  (single source of truth), `tool_meta()` (fail-fast `KeyError`
+  bila tool tidak terdaftar), `parse_version()` /
+  `is_compatible()` (pin check client-side: MAJOR sama, actual >=
+  pinned), `build_manifest()`. Baseline `MCP_TOOL_VERSION =
+  "1.0.0"` di semua tool.
+- `app/mcp/server.py`: ke-46 `@mcp.tool()` kini
+  `@mcp.tool(meta=tool_meta("<nama>"))` (transformasi skrip
+  deterministik, diverifikasi `git diff` + AST); tool baru
+  `get_tool_versions` (read-only, any user, tanpa project) →
+  total **47 tool**. `WRITE_TOOLS` tetap 31.
+- `docs/MCP_TOOL_VERSIONS.md` (baru): kebijakan (MINOR untuk
+  kompatibel, MAJOR + satu rilis `deprecated` dulu untuk breaking,
+  changelog wajib), cara client pin, matriks kompatibilitas.
+- `CHANGELOG.md` (baru): entri 1.0.0 (P7+P8). Nomor PR di
+  CHANGELOG menyebut "PR #25" (dikoreksi 30 Nov 2026 setelah PR
+  dibuat — awalnya tertulis #23).
+
+**P8 — deployment + recovery.**
+- `Dockerfile` (baru): python:3.12-slim, non-root `gde`,
+  HEALTHCHECK `/health`, entrypoint
+  `scripts/docker-entrypoint.sh` (alembic upgrade head lalu api /
+  worker / migrate). Tanpa secret di dalam image.
+- `docker-compose.yml` (baru): api, worker, postgres:16,
+  redis:7 (healthcheck + `depends_on: service_healthy`); MCP
+  endpoint = `http://<host>:8000/mcp` di service api; frontend
+  profil opsional `frontend` (Phase 0 placeholder — bukan UI
+  produksi). `docker/postgres-init/01-create-app-role.sh`
+  membuat role `gde_app` + DB `gde`/`gde_test` saat first boot.
+- `scripts/backup_db.sh` (diperluas): kini snapshot `storage/`
+  (tarball + sha256, timestamp sama dengan pg_dump) + retensi 7
+  yang ditegakkan otomatis (dulu manual); `--test-restore`
+  memverifikasi storage snapshot (checksum + gzip + ekstrak ke
+  temp dir + bandingkan jumlah file dengan live storage).
+- `scripts/setup_db.sh` (baru): idempotent — buat/refresh role
+  `gde_app` + DB `gde`/`gde_test` dari `.env` (langkah runbook
+  bare-metal; di Compose digantikan postgres-init).
+- `docs/RUNBOOK.md` (baru): setup mesin baru dari nol (jalur
+  Compose + jalur bare-metal berisi resep pemulihan 30 Nov:
+  mirror apt, install Postgres/Redis, ALTER USER, restore,
+  alembic, seed), backup/restore, restore drill, verifikasi
+  first-run, tabel kegagalan umum, rollback.
+- `.github/workflows/ci.yml`: job baru `docker` (`docker compose
+  config -q` + build image API + build image frontend) — TERTUNDA
+  landing-nya: PAT `repo` tidak punya scope `workflow`, dan
+  GitHub menolak tree push yang berisi file workflow (404 pada
+  POST /git/trees — terverifikasi 3× 30 Nov 2026). Job ini masuk
+  lewat commit web UI GitHub langsung ke branch (lihat body PR).
+  Sementara itu job `test` CI tetap menjalankan
+  `tests/test_p8_deployment.py` (validasi statis Compose +
+  Dockerfile).
+- `frontend/Dockerfile` (baru): image placeholder Phase 0.
+
+### Tes
+
+- Baru 13: `tests/test_mcp_tool_versions.py` (6) +
+  `tests/test_p8_deployment.py` (7, statis — tanpa daemon Docker).
+- `tests/test_mcp_server.py`: EXPECTED_TOOLS + `get_tool_versions`.
+- `tests/test_mcp_p6.py`: inventory 46 → 47 total (31 write,
+  16 read) — pembaruan, bukan pelemahan (satu tool read baru).
+- **Full suite: 314 passed, 1 skipped, 2 warnings, 0 failed,
+  436,83 dtk** (baseline main 301 + 13 baru, 0 regresi).
+  Satu kegagalan antara (inventory P6 46 vs 47) ditemukan dan
+  diperbaiki di service/test sebagaimana mestinya, lalu suite
+  penuh diulang sampai hijau.
+
+### Verifikasi live
+
+- `list-tools` via konektor stdio (live): **47 tool**, semua
+  `meta.tool_version=1.0.0` + `status=stable`;
+  `get_tool_versions` mengembalikan manifest 47 tool, baseline
+  1.0.0. Konektor `custom.gde` diperbarui ke 47 tool
+  (`tools.json` dari `list-tools` live + `ALLOWED_TOOLS` +
+  `CONNECTOR.md`; hitungan menjadi 50 bila PR #6 merge).
+- Restore drill live (`scripts/backup_db.sh` +
+  `--test-restore`): **PASSED** — backup `gde-20261130-114336`
+  (9.191 byte) + `storage-20261130-114336.tar.gz` (44.450 byte),
+  checksum OK, scratch DB `gde_restore_test` restore 33 tabel,
+  alembic `f6a7b8c9d0e1`, storage snapshot 18 file = live 18 file,
+  scratch DB di-drop.
+- Fresh-checkout drill live (RUNBOOK.md §4): clone cabang
+  `b512cb8` ke `/tmp`, ikuti runbook bare-metal → venv +
+  alembic + seed, `/health` `{"status":"ok","database":"ok",
+  "redis":"ok","queue_mode":"redis","version":"0.5.0"}`, stdio
+  `list_tools` 47 tool, `get_tool_versions` 47/1.0.0,
+  `create_project` OK → **FRESH-CHECKOUT DRILL PASSED**.
+  Scratch DB + checkout dihapus sesudahnya.
+- `docker compose config -q`: **OK** (dua kali, termasuk dari
+  image build yang gagal di bawah).
+- Live smoke HTTP MCP (`/mcp`) tidak dijalankan terpisah —
+  endpoint yang sama sudah dibuktikan lewat stdio + `/health`
+  di drill; smoke HTTP eksplisit tetap menjadi pekerjaan
+  follow-up bila diinginkan.
+
+### Keterbatasan (jujur)
+
+- **Image build di VM ini: NOT_VERIFIED (BLOCKED oleh
+  lingkungan, bukan oleh repo).** Docker 29.1.3 + Compose 2.40.3
+  terinstal (apt mirror diperbaiki ke archive.ubuntu.com —
+  1.312 kB/s dari sebelumnya 12 kB/s), daemon jalan dengan
+  `--iptables=false --bridge=none` (VM tanpa NET_ADMIN;
+  `service docker start` ditolak policy-rc.d). `docker build` /
+  `docker pull` gagal deterministik: manifest dari
+  registry-1.docker.io berhasil diambil (token proxy segar),
+  tetapi download blob dari production.cloudfront.docker.com
+  selalu `TLS handshake timeout` untuk klien Go
+  (dockerd/containerd, skopeo) — sementara curl/Python mencapai
+  host yang sama (403/200). Didiagnosis: token proxy egress
+  berotasi antar pemanggilan (file env dari panggilan lama
+  menjadi 407), userinfo proxy sempat hilang karena sudo,
+  IPv6 ULA ke proxy sempat timeout untuk Go; semua diatasi
+  kecuali CloudFront blob — 5× retry pull + skopeo +
+  max-concurrent-downloads=1 semuanya gagal pada blob yang
+  sama. **Pembuktian build beralih ke job CI `docker`** (sesuai
+  penerimaan yang disesuaikan); statusnya harus dicek di PR
+  (check_runs) sebelum merge. Bila CI hijau, image terbukti
+  bisa dibangun; bila CI merah karena Dockerfile, itu bug
+  repo dan harus diperbaiki — bukan masalah VM.
+- `docker compose up` (stack penuh jalan) belum dicoba di VM
+  ini — tanpa image, tidak ada yang bisa dijalankan; RAM bebas
+  ~490 MB juga berisiko OOM untuk 4 container. Setelah image
+  tersedia (dari CI), stack run adalah follow-up terpisah.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**
+  (butuh kunci Gemini + persetujuan spend — gate R2).
+- Tanpa Redis, guard thread P3 yang mati bersama proses MCP
+  meninggalkan job RUNNING (recovery `reconcile_stale_running`
+  ada di PR #6 — belum merge).
+- R2.3 (template-change impact) dan M8 tetap terbuka.
+- `docs/MCP_ROADMAP.md` TIDAK disentuh — penanda P7/P8 DONE
+  ada di body PR (file itu hanya ada di branch PR #7).

@@ -1,0 +1,15 @@
+# P8: keep secrets, local state and build caches out of the image.
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+.git/
+backups/
+storage/
+dump.rdb
+frontend/node_modules/
+frontend/.next/
+*.log
+admin-password.txt

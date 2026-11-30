@@ -58,6 +58,8 @@ EXPECTED_TOOLS = {
     # P6: agent tokens (42 -> 46).
     "create_agent_token", "list_agent_tokens", "revoke_agent_token",
     "rotate_agent_token",
+    # P7: tool versioning (46 -> 47).
+    "get_tool_versions",
 }
 
 EXPECTED_RESOURCE_TEMPLATES = {
