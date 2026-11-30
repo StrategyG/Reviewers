@@ -1,0 +1,28 @@
+# Changelog — Generative Document Engine
+
+Tool-version history (P7). Every tool-version bump gets one entry
+here, in the same PR as the change. See
+`docs/MCP_TOOL_VERSIONS.md` for the policy.
+
+## Unreleased
+
+## 1.0.0 — P7/P8 (PR #23, 30 Nov 2026)
+
+- **P7 — tool versioning (baseline).** All 47 MCP tools stamped
+  `1.0.0` (`stable`) in their `meta.tool_version`; new read-only
+  tool `get_tool_versions` returns the version manifest. Client
+  pinning is a client-side check (`is_compatible`: same MAJOR,
+  actual >= pinned). No breaking changes in this release — every
+  tool keeps its pre-P7 name and signature.
+- **P8 — deployment + recovery.** Production `Dockerfile` +
+  `docker-compose.yml` (api, worker, postgres:16, redis:7; MCP
+  endpoint `http://localhost:8000/mcp`; frontend as opt-in profile
+  — Phase 0 placeholder only). `scripts/backup_db.sh` now backs up
+  `storage/` alongside the database (same timestamp, retention 7)
+  and the restore drill verifies the storage snapshot too.
+  New `scripts/setup_db.sh` (idempotent role/database setup) and
+  `docs/RUNBOOK.md` (fresh-machine setup, backup/restore, restore
+  drill, common failures). CI `docker` job
+  (`docker compose config` + image builds) — staged in
+  `.github/workflows/ci.yml`, lands via GitHub web UI (the PAT
+  lacks the `workflow` scope needed to push workflow files).

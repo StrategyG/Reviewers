@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
-# Backup the Generative Document Engine database (spec section 14).
+# Backup the Generative Document Engine database + file storage
+# (spec section 14; P8: the P8 audit found the old script backed up
+# Postgres only, while `storage/` — source files + export ZIPs — lives
+# on disk, so a Postgres-only backup could not restore the system).
 #
 # Usage:
 #   scripts/backup_db.sh [--test-restore [BACKUP_FILE]]
 #
 # Default: pg_dump the `gde` database (plain SQL, gzipped) to
 #   backups/gde-YYYYMMDD-HHMMSS.sql.gz
-# plus a SHA-256 checksum file (<name>.sha256). Verifies the gzip
-# integrity after writing. Credentials come from the repo .env
-# (DATABASE_URL) and are never printed.
+# plus a SHA-256 checksum file (<name>.sha256), AND a tarball of the
+# file storage to backups/storage-YYYYMMDD-HHMMSS.tar.gz (+ .sha256).
+# Both share one timestamp so a DB backup and its storage snapshot
+# belong together. Verifies gzip integrity after writing.
+# Credentials come from the repo .env (DATABASE_URL) and are never
+# printed.
 #
 # --test-restore: restore the newest (or given) backup into a scratch
 # database `gde_restore_test`, verify table/row counts and the Alembic
-# version, then DROP the scratch database. The production `gde`
-# database is never touched by the restore test.
+# version, then DROP the scratch database; also verify the matching
+# storage tarball (checksum + gzip + extract to a temp dir and count
+# files vs live storage). The production `gde` database and live
+# `storage/` are never touched by the restore test.
 #
-# Retention (documented policy, README Fase 5): backups are local
-# files in backups/ (gitignored). Keep the last 7; delete older ones
-# manually with `rm`. A deleted backup is gone — the audit log only
-# records that a backup/restore happened, not the data itself.
+# Retention (P8, enforced — was manual before): keep the last 7 DB
+# backups and the last 7 storage tarballs; older ones are deleted
+# automatically at the end of a successful backup. A deleted backup
+# is gone — the audit log only records that a backup/restore happened,
+# not the data itself.
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -68,15 +77,46 @@ PSQL_BASE="psql"
 
 timestamp() { date +%Y%m%d-%H%M%S; }
 
+# Delete all but the newest $2 files matching $1 (glob, newest first).
+prune_old() {
+    local pattern="$1" keep="${2:-7}" count=0
+    # ls fails (exit != 0) when nothing matches; guard so set -e
+    # does not kill the backup for an empty directory.
+    for f in $(ls -t $pattern 2>/dev/null || true); do
+        count=$((count + 1))
+        if [ "$count" -gt "$keep" ]; then
+            echo "Pruning old backup: $f"
+            rm -f "$f" "$f.sha256"
+        fi
+    done
+}
+
 do_backup() {
-    local file="$BACKUP_DIR/gde-$(timestamp).sql.gz"
+    local ts file storage_file
+    ts="$(timestamp)"
+    file="$BACKUP_DIR/gde-$ts.sql.gz"
+    storage_file="$BACKUP_DIR/storage-$ts.tar.gz"
     echo "Backing up database 'gde' -> $file"
     pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" | gzip > "$file"
     gzip -t "$file"
     sha256sum "$file" > "$file.sha256"
     echo "Backup OK: $file ($(stat -c%s "$file") bytes)"
     echo "Checksum: $(cat "$file.sha256")"
+    # P8: file storage is part of the system state (source uploads +
+    # export ZIPs). Snapshot it with the same timestamp.
+    if [ -d "$REPO_DIR/storage" ]; then
+        echo "Backing up file storage -> $storage_file"
+        tar -czf "$storage_file" -C "$REPO_DIR" storage
+        gzip -t "$storage_file"
+        sha256sum "$storage_file" > "$storage_file.sha256"
+        echo "Storage OK: $storage_file ($(stat -c%s "$storage_file") bytes)"
+    else
+        echo "WARNING: no storage/ directory — skipping storage snapshot" >&2
+    fi
+    prune_old "$BACKUP_DIR/gde-*.sql.gz" 7
+    prune_old "$BACKUP_DIR/storage-*.tar.gz" 7
     echo "$file"
+    [ -f "$storage_file" ] && echo "$storage_file"
 }
 
 do_test_restore() {
@@ -112,6 +152,28 @@ do_test_restore() {
         SELECT 'documents=' || count(*) FROM documents;
         SELECT 'export_packages=' || count(*) FROM export_packages;
     "
+    # P8: verify the matching storage snapshot (same timestamp as
+    # the DB backup). Extract to a temp dir only — live storage/ is
+    # never overwritten — and compare file counts.
+    local ts storage_file tmpdir live_count snap_count
+    ts="$(basename "$file" | sed -e 's/^gde-//' -e 's/\.sql\.gz$//')"
+    storage_file="$BACKUP_DIR/storage-$ts.tar.gz"
+    if [ -f "$storage_file" ]; then
+        echo "Verifying storage snapshot $storage_file ..."
+        (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$storage_file").sha256")
+        gzip -t "$storage_file"
+        tmpdir="$(mktemp -d)"
+        trap 'rm -rf "$tmpdir"' RETURN
+        tar -xzf "$storage_file" -C "$tmpdir"
+        live_count="$(find "$REPO_DIR/storage" -type f 2>/dev/null | wc -l)"
+        snap_count="$(find "$tmpdir/storage" -type f 2>/dev/null | wc -l)"
+        echo "storage files: snapshot=$snap_count live=$live_count"
+        if [ "$snap_count" != "$live_count" ]; then
+            echo "WARNING: storage snapshot file count ($snap_count) differs from live storage ($live_count) — storage changed since the backup was taken" >&2
+        fi
+    else
+        echo "WARNING: no matching storage snapshot $storage_file — DB backup predates P8 storage snapshots" >&2
+    fi
     echo "Dropping scratch database '$RESTORE_DB' ..."
     sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
         -c "DROP DATABASE $RESTORE_DB" >/dev/null

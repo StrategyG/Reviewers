@@ -9,7 +9,7 @@ the HTTP bearer path in ``app/mcp/http.py`` (raw JSON-RPC):
   once, scope normalisation (``write`` implies ``read``);
 - validation + conflict errors; authenticate refuses unknown /
   revoked / expired secrets and other users' tokens;
-- inventory: WRITE_TOOLS is exactly the 31 write tools of the 46.
+- inventory: WRITE_TOOLS is exactly the 31 write tools of the 47.
 - scope enforcement: a read-scoped token may call read tools but
   gets ``[forbidden]`` on write tools; a write-scoped token passes;
   a revoked token id gets ``[unauthorized]``.
@@ -195,10 +195,12 @@ def test_p6_authenticate_refuses_expired_and_other_users_token(client):
 # --- inventory -----------------------------------------------------------------
 
 def test_p6_write_tools_inventory():
-    assert len(EXPECTED_TOOLS) == 46
+    # P7 added one READ tool (get_tool_versions): 46 -> 47 total,
+    # write tools unchanged at 31, read tools 15 -> 16.
+    assert len(EXPECTED_TOOLS) == 47
     assert WRITE_TOOLS <= EXPECTED_TOOLS
     assert len(WRITE_TOOLS) == 31
-    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 15
+    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 16
     # Spot checks both ways.
     for name in ("create_agent_token", "revoke_agent_token",
                  "rotate_agent_token", "generate_document", "run_validation",

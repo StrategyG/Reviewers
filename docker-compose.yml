@@ -1,0 +1,110 @@
+# GDE production stack (P8, docs/MCP_ROADMAP.md Track B).
+#
+#   docker compose config -q     # validate this file
+#   docker compose up -d --build # api + worker + postgres + redis
+#   curl localhost:8000/health   # {"status": "ok", ...}
+#   # MCP endpoint (streamable HTTP, JWT/agent-token auth):
+#   # http://localhost:8000/mcp  (see docs/MCP.md)
+#
+# Services:
+#   api       FastAPI + MCP-over-HTTP on :8000 (HEALTHCHECK /health)
+#   worker    batch generation worker (same image, `worker` entrypoint)
+#   postgres  PostgreSQL 16 (named volume; init creates the gde_app
+#             role + gde/gde_test databases — docker/postgres-init/)
+#   redis     Redis 7, AOF persistence (queue wake-up signal only;
+#             PostgreSQL stays the checkpoint store)
+#   frontend  [profile: frontend] Next.js placeholder (Phase 0) —
+#             opt-in only: docker compose --profile frontend up -d
+#
+# Configuration comes from the repo .env (Compose reads it
+# automatically). Defaults below are LOCAL-DEV ONLY — in
+# production set APP_SECRET_KEY, POSTGRES_PASSWORD and
+# GDE_APP_PASSWORD to real values; the app fail-fasts with the
+# default secret when APP_ENV=production.
+# Data lives in named volumes (gde-postgres, gde-redis,
+# gde-storage, gde-backups). Back up with scripts/backup_db.sh
+# (pg_dump + storage tarball); restore drill: docs/RUNBOOK.md.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-gde}
+      GDE_APP_USER: ${GDE_APP_USER:-gde_app}
+      GDE_APP_PASSWORD: ${GDE_APP_PASSWORD:-gde_app}
+    volumes:
+      - gde-postgres:/var/lib/postgresql/data
+      - ./docker/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  redis:
+    image: redis:7
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - gde-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    build: .
+    environment:
+      DATABASE_URL: postgresql+psycopg://${GDE_APP_USER:-gde_app}:${GDE_APP_PASSWORD:-gde_app}@postgres:5432/${POSTGRES_DB:-gde}
+      REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-dev-only-change-me-in-production}
+      STORAGE_DIR: /app/storage
+    ports:
+      - "${GDE_API_PORT:-8000}:8000"
+    volumes:
+      - gde-storage:/app/storage
+      - gde-backups:/app/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      DATABASE_URL: postgresql+psycopg://${GDE_APP_USER:-gde_app}:${GDE_APP_PASSWORD:-gde_app}@postgres:5432/${POSTGRES_DB:-gde}
+      REDIS_URL: redis://redis:6379/0
+      APP_ENV: ${APP_ENV:-development}
+      APP_SECRET_KEY: ${APP_SECRET_KEY:-dev-only-change-me-in-production}
+      STORAGE_DIR: /app/storage
+    volumes:
+      - gde-storage:/app/storage
+      - gde-backups:/app/backups
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      api:
+        condition: service_started
+
+  frontend:
+    profiles: ["frontend"]
+    build: ./frontend
+    environment:
+      NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:8000}
+    ports:
+      - "${GDE_FRONTEND_PORT:-3000}:3000"
+    depends_on:
+      api:
+        condition: service_started
+
+volumes:
+  gde-postgres:
+  gde-redis:
+  gde-storage:
+  gde-backups:
