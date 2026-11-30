@@ -55,3 +55,19 @@ jobs:
           "
       - name: Run tests
         run: .venv/bin/python -m pytest tests -q
+
+# P8: prove the production image builds and the Compose file is
+# valid on every push/PR. GitHub runners have Docker; the test
+# job above does not need it. Frontend is a Phase 0 placeholder
+# — its image is built here too so a broken frontend Dockerfile
+# fails CI instead of surprising the first deploy.
+docker:
+  runs-on: ubuntu-latest
+  steps:
+    - uses: actions/checkout@v4
+    - name: Validate Compose file
+      run: docker compose config -q
+    - name: Build API image
+      run: docker build -t gde:test .
+    - name: Build frontend image
+      run: docker build -t gde-frontend:test ./frontend
