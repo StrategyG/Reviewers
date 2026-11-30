@@ -53,6 +53,8 @@ EXPECTED_TOOLS = {
     "list_findings", "mark_ready_for_export",
     "submit_review", "decide_review", "create_waiver",
     "create_export", "get_export", "upload_export_to_drive", "get_job",
+    # M8: progress + cancellation (50 -> 52).
+    "get_progress", "request_cancel",
     # R1.5-MCP: dead-letter tools (47 -> 50).
     "list_dead_letters", "requeue_dead_letter", "reconcile_stale_running",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",

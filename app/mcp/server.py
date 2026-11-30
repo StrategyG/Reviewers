@@ -48,13 +48,14 @@ from app.domain.enums import (
     AuditEventType,
     DeadLetterState,
     GenerationEngine,
+    GenerationJobStatus,
     GenerationMode,
     ReviewDecision,
     Role,
     SourceAuthority,
     WaiverScopeType,
 )
-from app.domain.errors import DomainError, ForbiddenError, NotFoundError
+from app.domain.errors import ConflictError, DomainError, ForbiddenError, NotFoundError
 from app.infra.db.session import SessionLocal
 from app.mcp import live_sessions, subscriptions
 from app.mcp.auth import (
@@ -64,6 +65,7 @@ from app.mcp.auth import (
     require_membership,
     resolve_mcp_user,
 )
+from app.mcp.progress import progress_tracker
 from app.mcp.serialize import (
     agent_token_to_dict,
     approval_to_dict,
@@ -296,7 +298,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (46 tools, 31 write + 15 read).
+# against EXPECTED_TOOLS (52 tools, 34 write + 18 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -305,6 +307,7 @@ WRITE_TOOLS = frozenset({
     "create_document", "generate_document", "revise_document",
     "generate_batch", "generate_long_document", "resume_job",
     "requeue_dead_letter", "reconcile_stale_running",
+    "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
     "create_waiver", "create_export", "upload_export_to_drive",
@@ -1429,6 +1432,77 @@ def get_job(
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
         _check_project_rate_limit(user, job.project_id)
         return {"job": job_to_dict(job)}
+
+
+# ---------------------------------------------------------------------------
+# Progress + cancellation (M8)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("get_progress"))
+def get_progress(
+    job_id: Annotated[str, Field(description="Generation job UUID.")],
+) -> dict:
+    """Get a generation job's live progress (M8, any member).
+
+    Returns the per-document / per-section snapshot the worker
+    reports as a batch runs: percent, completed and unfinished
+    document (node) ids, current document/section, and cancellation
+    state. A job the worker never started tracking (never ran) is
+    404 — the job row itself is still available via ``get_job``.
+    """
+    with _session("get_progress") as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, job.project_id)
+        snap = progress_tracker.get_progress(str(job.id))
+        if snap is None:
+            raise NotFoundError(
+                f"no progress tracked for job {job.id} (the worker has not started it yet)")
+        return {"job_id": str(job.id), "project_id": str(job.project_id),
+                "progress": snap.to_dict()}
+
+
+@mcp.tool(meta=tool_meta("request_cancel"))
+def request_cancel(
+    job_id: Annotated[str, Field(description="Generation job UUID.")],
+    reason: Annotated[str, Field(description="Why the batch is being stopped (recorded on the progress snapshot).")] = "cancelled by operator",
+) -> dict:
+    """Cancel a running batch / long-document job (M8, OWNER/ADMIN/EDITOR).
+
+    Marks the job CANCELLED (the existing cancel path: audit
+    ``JOB_CANCELLED`` + ``job.cancelled`` event) and sets the shared
+    tracker flag the worker checks between documents/sections, so
+    the run stops promptly at the next checkpoint instead of running
+    to completion. Finished documents stay DRAFT (never
+    auto-released) and unfinished ones are excluded from exports. A
+    job already in a terminal state (SUCCEEDED / FAILED / CANCELLED)
+    is rejected (409). A job the worker never started tracking
+    (still QUEUED) is cancelled through the DB flag alone.
+    """
+    with _session("request_cancel") as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, job.project_id)
+        if job.status in (GenerationJobStatus.SUCCEEDED,
+                          GenerationJobStatus.FAILED,
+                          GenerationJobStatus.CANCELLED):
+            raise ConflictError(
+                f"job {job.id} is already {job.status.value} and cannot be cancelled")
+        snap = progress_tracker.get_progress(str(job.id))
+        if snap is not None and snap.cancelled:
+            return {"job_id": str(job.id), "cancelled": True,
+                    "already_cancelled": True, "progress": snap.to_dict()}
+        job = generation_service.cancel_job(db, job=job, actor=user)
+        try:
+            snap = progress_tracker.request_cancel(
+                str(job.id), actor_id=str(user.id), reason=reason)
+        except KeyError:
+            # Worker never started tracking this job (still QUEUED):
+            # the DB flag set by cancel_job above is what stops it.
+            snap = None
+        return {"job_id": str(job.id), "cancelled": True,
+                "already_cancelled": False,
+                "progress": snap.to_dict() if snap is not None else None}
 
 
 # ---------------------------------------------------------------------------

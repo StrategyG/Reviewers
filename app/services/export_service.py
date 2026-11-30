@@ -43,6 +43,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import posixpath
 import re
@@ -78,6 +79,8 @@ from app.models.user import User
 from app.models.validation import ValidationFinding, ValidationRun
 from app.services import audit_service, review_service, validation_service
 
+logger = logging.getLogger(__name__)
+
 # Revision statuses that may be exported (D28). A DRAFT / IN_REVIEW /
 # REVISION_REQUIRED revision is never exported, even if an old approval
 # exists — approvals bind to exact revisions and a new revision is
@@ -102,6 +105,32 @@ BASELINE_FOLDERS = [
 # ---------------------------------------------------------------------------
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _m8_cancelled_unfinished_node_ids(db: Session, project_id: uuid.UUID) -> set[str]:
+    """Node ids left unfinished by a CANCELLED M8 progress snapshot
+    whose job belongs to this project. Never raises (fail-open: the
+    readiness gate still applies, so an export is never blocked by
+    tracker unavailability).
+
+    The tracker is imported lazily: ``app.mcp.__init__`` imports the
+    MCP server, so a top-level import would be circular.
+    """
+    try:
+        from app.mcp.progress import progress_tracker
+        from app.models.job import GenerationJob
+        unfinished: set[str] = set()
+        for job_id, node_ids in progress_tracker.cancelled_unfinished_ids().items():
+            try:
+                job = db.get(GenerationJob, uuid.UUID(job_id))
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if job is not None and job.project_id == project_id:
+                unfinished.update(node_ids)
+        return unfinished
+    except Exception:
+        logger.warning("m8 export guard lookup failed for project %s", project_id, exc_info=True)
+        return set()
 
 
 def validate_zip_entry_name(name: str) -> str:
@@ -645,6 +674,9 @@ def create_export(
     blockers: list[dict] = []
     excluded: list[dict] = []
     included: list[tuple[Document, DocumentRevision, DocumentNode]] = []
+    # M8: node ids left unfinished by a cancelled batch job of this
+    # project (empty when nothing was cancelled).
+    cancelled_unfinished = _m8_cancelled_unfinished_node_ids(db, project.id)
     for doc in selected:
         node = nodes_by_id.get(doc.node_id)
         if node is None:
@@ -663,6 +695,28 @@ def create_export(
                     "document_id": str(doc.id), "document_code": doc.document_id,
                     "node_id": doc.node_id, "title": doc.title,
                     "reason": "not_ready: " + "; ".join(b["message"] for b in doc_blockers),
+                })
+            continue
+        # M8: a document left unfinished by a cancelled job never
+        # ships — same treatment as not-ready: required (or explicitly
+        # selected) blocks the export, optional is excluded and listed.
+        if doc.node_id in cancelled_unfinished:
+            message = (
+                f"document '{doc.title}' was left unfinished by a "
+                "cancelled generation job; resume or re-run the job "
+                "before exporting it"
+            )
+            if node.required or explicitly_selected:
+                blockers.append({
+                    "type": "cancelled_job_unfinished", "severity": "CRITICAL",
+                    "document_id": str(doc.id), "node_id": doc.node_id,
+                    "message": message,
+                })
+            else:
+                excluded.append({
+                    "document_id": str(doc.id), "document_code": doc.document_id,
+                    "node_id": doc.node_id, "title": doc.title,
+                    "reason": "cancelled_job_unfinished: " + message,
                 })
             continue
         revision = db.get(DocumentRevision, doc.current_revision_id)

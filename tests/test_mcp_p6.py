@@ -201,19 +201,22 @@ def test_p6_write_tools_inventory():
     # write tools unchanged at 31, read tools 15 -> 16.
     # R1.5-MCP added 3 tools (47 -> 50): 1 read + 2 write,
     # so write tools are 33 and read tools 17.
-    assert len(EXPECTED_TOOLS) == 50
+    # M8 added 2 tools (50 -> 52): 1 read (get_progress) + 1 write
+    # (request_cancel), so write tools are 34 and read tools 18.
+    assert len(EXPECTED_TOOLS) == 52
     assert WRITE_TOOLS <= EXPECTED_TOOLS
-    assert len(WRITE_TOOLS) == 33
-    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 17
+    assert len(WRITE_TOOLS) == 34
+    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 18
     # Spot checks both ways.
     for name in ("create_agent_token", "revoke_agent_token",
                  "rotate_agent_token", "generate_document", "run_validation",
                  "subscribe_to_job", "create_export", "submit_review",
-                 "requeue_dead_letter", "reconcile_stale_running"):
+                 "requeue_dead_letter", "reconcile_stale_running",
+                 "request_cancel"):
         assert name in WRITE_TOOLS, name
     for name in ("list_agent_tokens", "get_job", "list_projects",
                  "get_document", "list_subscriptions", "list_findings",
-                 "list_dead_letters"):
+                 "list_dead_letters", "get_progress"):
         assert name not in WRITE_TOOLS, name
 
 
