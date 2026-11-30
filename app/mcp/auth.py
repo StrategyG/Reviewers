@@ -57,6 +57,31 @@ current_mcp_user_id: contextvars.ContextVar[uuid.UUID | None] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Per-request agent token (streamable-HTTP transport, P6)
+# ---------------------------------------------------------------------------
+# The id of the AgentToken the current request authenticated with
+# (None for JWT requests and for the stdio transport, where no token
+# is involved). ``_session`` reads this to enforce the token's scopes
+# (``_check_token_scope``); a read-scoped token may only call read
+# tools. Same storage rule as the user id above: only the id, never
+# the ORM row — the scope check loads the row in the tool's own
+# session.
+current_mcp_token_id: contextvars.ContextVar[uuid.UUID | None] = (
+    contextvars.ContextVar("gde_mcp_token_id", default=None)
+)
+
+
+@contextmanager
+def mcp_token_context(token_id: uuid.UUID | None):
+    """Bind (or clear) the agent-token id for the current request."""
+    token = current_mcp_token_id.set(token_id)
+    try:
+        yield
+    finally:
+        current_mcp_token_id.reset(token)
+
+
 @contextmanager
 def mcp_user_context(user_id: uuid.UUID):
     """Bind ``user_id`` as the MCP actor for the enclosed request."""

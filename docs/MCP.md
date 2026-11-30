@@ -144,7 +144,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (42)
+## Tools (46)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -171,14 +171,14 @@ form `[code] message`, using the same codes as the REST API
 | `create_document` | OWNER/ADMIN/EDITOR | Create (or return) the document for a plan node |
 | `list_documents` | any member | Project documents with current revisions |
 | `get_document` | any member | One document with its current revision |
-| `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README). `style` (optional, `{"tone", "heading_depth"}` — see "Style controls (M6)" below; recorded in the revision's provenance) |
-| `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT. `style` (optional; omit to keep the current revision's style) |
-| `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process and returns the finished job. `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate), `style` (optional; stored on the job, so a worker run or a resume keeps it) |
-| `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan`, `style` (optional; stored on the job, so a resume keeps it) |
-| `resume_job` | OWNER/ADMIN/EDITOR | Resume a PAUSED or FAILED batch / long-document job. SUCCEEDED documents — and, for a long-document job, SUCCEEDED sections — are never regenerated; only failed, skipped, or not-yet-attempted work runs again. A dead-lettered job cannot be resumed this way (requeue it from the dead-letter queue instead). With a Redis queue available the resumed job is re-enqueued for the worker; otherwise it runs synchronously in-process |
+| `generate_document` | OWNER/ADMIN/EDITOR | Generate one revision (`mode`, `engine="template"` default / `"provider"`, `instruction`, `section`, `allow_unapproved_plan`) — with a provider configured, `"provider"` calls the Gemini adapter (see README). `style` (optional, `{"tone", "heading_depth"}` — see "Style controls (M6)" below; recorded in the revision's provenance). `run_async` (optional, P3): `null` (default) = async-first — queue the generation for a worker when a Redis queue is available and return the QUEUED job immediately (`revision: null` + a `note`); `false` = always run synchronously in-process behind the timeout guard (see "Timeouts (P3)" below) |
+| `revise_document` | OWNER/ADMIN/EDITOR | REVISE from an explicit instruction; new immutable revision, DRAFT. `style` (optional; omit to keep the current revision's style). `run_async` (optional, P3 — same semantics as `generate_document`) |
+| `generate_batch` | OWNER/ADMIN/EDITOR | Generate a whole plan (or a subset of its nodes) as one batch job — the MCP form of `POST /document-plans/{id}/generate-batch`, same service call and job shape. With a Redis queue available the call returns immediately with the job QUEUED (poll `get_job`); without Redis it runs synchronously in-process behind the P3 timeout guard (past the timeout the call returns the still-RUNNING job with `background: true` — poll `get_job`). `node_ids` (default: all nodes, dependency order), `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `stop_after` (≥ 1, then PAUSED, resumable), `allow_unapproved_plan` (explicit exception to the approved-plan gate), `style` (optional; stored on the job, so a worker run or a resume keeps it) |
+| `generate_long_document` | OWNER/ADMIN/EDITOR | Generate ONE long document section by section (M2) — the MCP form of a sectional batch job: sections are the template sections, then the node's required sections, generated one per step with the already-finished sections attached as surrounding context; a new DRAFT revision holds the sections completed so far, and the job checkpoints after every section (`job.parameters.sections`, visible via `get_job`). `stop_after_sections` (≥ 1, then PAUSED, resumable via `resume_job`). A failed section stops the run; later sections stay PENDING for the next resume. With a Redis queue available the call returns immediately with the job QUEUED; without Redis it runs synchronously behind the P3 timeout guard. `engine` (`"template"` default / `"provider"`), `instruction`, `template_id`/`template_version`, `allow_unapproved_plan`, `style` (optional; stored on the job, so a resume keeps it) |
+| `resume_job` | OWNER/ADMIN/EDITOR | Resume a PAUSED or FAILED batch / long-document job. SUCCEEDED documents — and, for a long-document job, SUCCEEDED sections — are never regenerated; only failed, skipped, or not-yet-attempted work runs again. A dead-lettered job cannot be resumed this way (requeue it from the dead-letter queue instead). With a Redis queue available the resumed job is re-enqueued for the worker; otherwise it runs synchronously in-process behind the P3 timeout guard |
 | `run_validation` | OWNER/ADMIN/EDITOR | Deterministic validation (layers A–D) + advisory layer E; `semantic_mode="advisory"` (default) / `"provider"` (provider-backed JSON review; findings `E-PROVIDER-*`, always `NOT_VERIFIED`) |
-| `run_self_validation` | OWNER/ADMIN/EDITOR | Self-validation loop (M4): validate the document's current revision, deterministically repair the repairable blocking findings (template engine) or re-generate via the provider with the findings as instruction (provider engine), re-validate — at most 3 iterations, then escalate to a human with the exact failing findings attached. The loop never approves anything and never waives anything; every new revision is DRAFT. `engine` (`"template"` default / `"provider"`), `provider_name`, `max_iterations` (1–3) |
-| `revise_with_provider_feedback` | OWNER/ADMIN/EDITOR | Provider drafting feedback (M7): run a provider semantic review (`semantic_mode="provider"`) on the current revision, then revise the document with the review's `E-PROVIDER-*` findings as the revision instruction — automatically. Advisory only: the findings keep their `NOT_VERIFIED` status, and the findings the revision was written against are recorded in the new revision's `provenance["provider_feedback"]`. No findings → no revision (`feedback_applied: false`). No provider configured → `provider_not_configured`, nothing created. `engine` (`"template"` default / `"provider"`), `provider_name`, `style` (optional; omit to keep the current revision's style) |
+| `run_self_validation` | OWNER/ADMIN/EDITOR | Self-validation loop (M4): validate the document's current revision, deterministically repair the repairable blocking findings (template engine) or re-generate via the provider with the findings as instruction (provider engine), re-validate — at most 3 iterations, then escalate to a human with the exact failing findings attached. The loop never approves anything and never waives anything; every new revision is DRAFT. `engine` (`"template"` default / `"provider"`), `provider_name`, `max_iterations` (1–3). A third outcome, `BACKGROUNDED` (P3): a provider repair that exceeded the synchronous timeout — the job named in `job_id` is still running; poll `get_job`, then re-run the tool |
+| `revise_with_provider_feedback` | OWNER/ADMIN/EDITOR | Provider drafting feedback (M7): run a provider semantic review (`semantic_mode="provider"`) on the current revision, then revise the document with the review's `E-PROVIDER-*` findings as the revision instruction — automatically. Advisory only: the findings keep their `NOT_VERIFIED` status, and the findings the revision was written against are recorded in the new revision's `provenance["provider_feedback"]`. No findings → no revision (`feedback_applied: false`). No provider configured → `provider_not_configured`, nothing created. `engine` (`"template"` default / `"provider"`), `provider_name`, `style` (optional; omit to keep the current revision's style). P3: when the revision exceeds the synchronous timeout the call returns `feedback_applied: false` + `background: true` + `job_id` — poll `get_job`, then call the tool again |
 | `list_glossary_terms` | any member | The plan's glossary terms, ordered by term |
 | `add_glossary_term` | OWNER/ADMIN/EDITOR | Add one term to a plan's glossary (`term`, `definition`, optional `canonical_value` — a number the term must agree with, e.g. "100 requests per minute"); a term that already exists (case/whitespace-insensitive) is rejected (409) |
 | `update_glossary_term` | OWNER/ADMIN/EDITOR | Change a term's `definition` and/or `canonical_value` (the term text itself is immutable — rename by remove + add); clearing `canonical_value` with `""` removes the number rule |
@@ -196,6 +196,10 @@ form `[code] message`, using the same codes as the REST API
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
 | `list_subscriptions` | any member | This user's subscriptions; jobs carry their current status for catch-up after a reconnect |
+| `create_agent_token` | any user | Create a long-lived agent token for the caller (P6): `name`, `scopes` (`["read"]` or `["read", "write"]` — `write` implies `read`), optional `expires_in_days` (≥ 1). Returns the metadata plus the `secret` — shown ONCE, never stored (only its SHA-256 hash). The secret authenticates as the caller over MCP streamable-HTTP only (`Authorization: Bearer gde_…`) |
+| `list_agent_tokens` | any user | The caller's agent tokens (metadata only — secrets are never shown again) |
+| `revoke_agent_token` | any user | Revoke one of the caller's tokens; a revoked token is refused immediately (401 at the HTTP edge and in the scope check). Revocation is permanent |
+| `rotate_agent_token` | any user | Rotate one of the caller's tokens: the old token is revoked and a new one with the same name, scopes, and expiry is created; returns the new `secret` (shown once). The old secret stops working immediately |
 
 ## Push notifications (P2)
 
@@ -477,6 +481,88 @@ M6's template-side dependency, is NOT implemented here: M6 is
 the per-call style surface only; reacting to template changes
 remains open work.
 
+## Timeouts + async-first generation (P3) + agent tokens (P6)
+
+**Why P3 exists.** A tool call is a synchronous function the
+FastMCP SDK runs on a thread it cannot interrupt, and the MCP
+client (this connector: 120 s) times out first. The worst case
+before P3 was `generate_single` with a provider: 3 attempts ×
+120 s provider timeout ≈ 360 s of silence — the caller never
+received a job id and the generation was lost to it. P3 removes
+that hole in two ways (adjusted acceptance, agreed with the
+user — a literal server-side tool-call timeout cannot be built
+on this SDK).
+
+**Async-first single generation.** `generate_document` /
+`revise_document` take `run_async` (`null` = auto, like
+`generate_batch`): with a Redis queue available the work becomes
+a QUEUED one-node BATCH job — mode, section, target format,
+target revision, style, and provider feedback travel in
+`job.parameters`, and the worker reconstructs the whole call
+from them — and the tool returns the job immediately (`revision:
+null` + a `note`; poll `get_job`). `run_async: true` always
+queues (falling back to synchronous when the enqueue fails);
+`run_async: false` always runs synchronously, behind the guard.
+REST stays synchronous (`run_async=False`): a backgrounded REST
+generation answers 202 with the job instead of timing out.
+
+**Timeout guard.** Without a queue, every generation runs in a
+worker thread with its own session and the caller waits at most
+`mcp_sync_generation_timeout_seconds` (default 120, env
+`MCP_SYNC_GENERATION_TIMEOUT_SECONDS`, `0` forces the
+backgrounded path — used by the smoke test). Past the timeout the
+call returns the still-RUNNING job with
+`parameters.backgrounded=true`; the thread finishes it
+in-process and the caller polls `get_job`. A job that finished
+between the timeout and the re-read is reported by its real
+outcome. The guard covers `generate_single` (both engines),
+`generate_batch`, `generate_long_document`, and `resume_job`
+(a resumed job is marked RUNNING first, so the worker entry
+point — which refuses PAUSED jobs — accepts it).
+`run_validation` is NOT guarded: its provider semantic review is
+exactly one adapter call, bounded ≈ one provider timeout.
+`run_self_validation` (M4) and `revise_with_provider_feedback`
+(M7) pass `run_async=False` and report a backgrounded repair
+instead of blocking: M4 returns outcome `BACKGROUNDED` with the
+`job_id` (no loop-outcome audit event — it is neither a
+convergence nor an escalation; poll `get_job`, then re-run the
+loop, which is idempotent against the current revision); M7
+returns `feedback_applied: false` + `background: true` +
+`job_id`.
+
+**Budget pre-flight (P3/P4).** An already-exhausted provider
+token budget is refused synchronously, before any job is queued
+or any provider is resolved — `generate_single` returns a FAILED
+job + `rate_limited`, exactly as the pre-P3 sync path behaved.
+A budget that runs out mid-generation is still enforced by the
+in-run check in `_generate_one` (worker or guard thread).
+
+**Agent tokens (P6).** Long-lived bearer credentials for MCP
+clients (CI jobs, scripts, other agents) over streamable-HTTP
+only: `Authorization: Bearer gde_<secret>`. The secret is
+`gde_` + 32 URL-safe random bytes; only its SHA-256 hash is
+stored, and it is shown exactly once at creation / rotation.
+Tokens act as their owner (project roles still apply per tool)
+and carry scopes — `read` (read tools only) or `write` (read +
+write tools). Scope enforcement is an explicit `WRITE_TOOLS`
+set (31 of 46 tools) checked in `_session` after the rate
+limit; a read-scoped token calling a write tool gets
+`[forbidden]`, a revoked/expired token id gets `[unauthorized]`
+(the row is re-loaded in the tool's own session, so a token
+revoked after the HTTP middleware authenticated the request is
+refused). Token management tools operate on the caller's OWN
+tokens only (no `user_id` parameter), and a read-scoped token
+cannot create a token (no privilege escalation). The middleware
+authenticates a `gde_` bearer by hash lookup (unknown / revoked
+/ expired → 401), binds the token id alongside the user id, and
+updates `last_used_at` best-effort (a failed touch never breaks
+the request). REST still requires a JWT; stdio stays single-user
+local (the token tools work there too, so the first token can be
+created over stdio). Rotation revokes the old token and creates
+a new one with the same name, scopes, and expiry. Tokens have
+no project scope — a token's owner still needs a project
+membership (with the right role) for every project-scoped tool.
+
 ## Google Drive export sync
 
 Export packages are immutable ZIPs on local disk by default. When
@@ -690,12 +776,23 @@ document bodies.
   default (`gemini-3.6-flash`) comes from Google's public docs.
 - **No binary download over MCP.** Export ZIPs are fetched via the
   HTTP API (see Resources).
-- **Batch generation is async with Redis, synchronous without it.**
-  `generate_batch` returns the job QUEUED when a Redis queue is
-  available (poll `get_job`; a worker runs it); without Redis the
-  job runs in-process and the call returns the finished job, so a
-  large batch can block the tool call. Single-document generation
-  (`generate_document` / `revise_document`) is always synchronous.
+- **Batch generation is async with Redis, synchronous without it —
+  behind a timeout guard (P3).** `generate_batch` returns the job
+  QUEUED when a Redis queue is available (poll `get_job`; a worker
+  runs it); without Redis the job runs in-process behind the guard:
+  past `mcp_sync_generation_timeout_seconds` (default 120) the call
+  returns the still-RUNNING job (`background: true` in the result)
+  instead of blocking, and the thread finishes it in-process.
+  Single-document generation (`generate_document` /
+  `revise_document`) is async-first the same way: with a queue it
+  returns the QUEUED one-node BATCH job immediately; `run_async:
+  false` forces the synchronous guarded run. A job that finishes
+  between the timeout and the re-read is reported by its real
+  outcome, never as backgrounded. REST stays synchronous and
+  answers 202 when a generation is backgrounded. `run_validation`
+  stays synchronous (one bounded provider call, no guard).
+  SINGLE jobs now publish their terminal push event too
+  (`job.completed` / `job.failed`), like batch jobs.
 - **Audit log is append-only by convention**, not DB-enforced
   (same as the REST API).
 
@@ -704,7 +801,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (42 / 4 / 2);
+- exact tool/resource/prompt inventory (46 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -740,6 +837,28 @@ session id → 401, unknown id → 401), DELETE terminates the
 session, real-client initialize + tool call, Host-with-port
 regression (421). `tests/test_mcp_members.py`: each member tool +
 409 demote/remove last OWNER.
+
+`tests/test_mcp_p3.py` (9 tests): async-first single generation
+(QUEUED one-node BATCH job → real worker → SUCCEEDED, parameters
+reconstructed by the worker), `run_async=false` stays synchronous,
+timeout guard backgrounds a 3 s provider past a 1 s timeout
+(single + batch; thread finishes in-process), SINGLE terminal
+push event (`job.completed` over fakeredis pub/sub),
+`run_validation` stays synchronous, M4 `BACKGROUNDED` + re-run
+converges (no loop-outcome audit event), M7 backgrounded
+feedback application, REST `POST /documents/{id}/generate`
+answers 202 when backgrounded.
+
+`tests/test_mcp_p6.py` (14 tests): token service (create/list/
+revoke/rotate, hash-only storage, `write` implies `read`,
+validation + conflict errors, expired/other-user refusal),
+inventory (`WRITE_TOOLS` = exactly the 31 write tools of 46),
+scope enforcement via the token ContextVar (read token reads but
+gets `[forbidden]` on writes, write token passes, revoked token
+`[unauthorized]`), HTTP bearer flow (unknown/revoked/expired
+`gde_` → 401, read token forbidden on writes, write token
+generates, rotation invalidates the old secret immediately,
+`last_used_at` advances on auth).
 
 `tests/test_mcp_event_store.py` (5 tests, fakeredis): store +
 replay in order, unknown/synthetic ids → no replay, stream cap,

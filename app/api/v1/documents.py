@@ -32,6 +32,7 @@ from app.api.v1.deps import (
     require_project_read,
     require_project_write,
 )
+from app.core.config import settings
 from app.core.errors import error_body
 from app.domain.enums import GenerationMode
 from app.domain.errors import DomainError
@@ -154,11 +155,26 @@ def generate_document(document_id: uuid.UUID, payload: GenerateRequest,
         template_id=payload.template_id, template_version=payload.template_version,
         schema_id=payload.schema_id, schema_version=payload.schema_version,
         allow_unapproved_plan=payload.allow_unapproved_plan,
+        # P3: REST stays synchronous (no async-first queueing) — the
+        # timeout guard still applies, and a backgrounded generation
+        # is reported as 202 below instead of blocking the request.
+        run_async=False,
     )
     if error is not None:
         body = error_body(error.code, error.message)
         body["job_id"] = str(job.id)
         return JSONResponse(status_code=error.status_code, content=body)
+    if revision is None:
+        # P3: the generation exceeded the synchronous timeout — the
+        # job keeps running in-process; 202 + job id so the caller
+        # can poll GET /jobs/{id} instead of timing out empty-handed.
+        return JSONResponse(status_code=202, content={
+            "job": _job_response(job).model_dump(mode="json"),
+            "background": True,
+            "note": "Generation exceeded the synchronous timeout "
+                    f"({settings.mcp_sync_generation_timeout_seconds}s) and is "
+                    "still running in-process; poll the job for the result.",
+        })
     return {
         "job": _job_response(job).model_dump(mode="json"),
         "document": _to_response(db, document).model_dump(mode="json"),
@@ -184,11 +200,22 @@ def revise_document(document_id: uuid.UUID, payload: ReviseRequest,
         mode=GenerationMode.REVISE, engine=payload.engine,
         provider_name=payload.provider_name, instruction=payload.instruction,
         section=payload.section, target_revision_id=payload.target_revision_id,
+        # P3: REST stays synchronous — see generate_document above.
+        run_async=False,
     )
     if error is not None:
         body = error_body(error.code, error.message)
         body["job_id"] = str(job.id)
         return JSONResponse(status_code=error.status_code, content=body)
+    if revision is None:
+        # P3: backgrounded by the timeout guard — see generate_document.
+        return JSONResponse(status_code=202, content={
+            "job": _job_response(job).model_dump(mode="json"),
+            "background": True,
+            "note": "Generation exceeded the synchronous timeout "
+                    f"({settings.mcp_sync_generation_timeout_seconds}s) and is "
+                    "still running in-process; poll the job for the result.",
+        })
     return {
         "job": _job_response(job).model_dump(mode="json"),
         "document": _to_response(db, document).model_dump(mode="json"),

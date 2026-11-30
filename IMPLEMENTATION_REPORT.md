@@ -1780,3 +1780,155 @@ sebagai repository" → "Ya — buatkan untuk Google Drive").
   penghapusan copy Drive saat `delete_export` (sengaja
   tidak), dan daftar/unduh dari Drive lewat MCP (unduhan
   tetap lewat endpoint REST lokal).
+
+## Addendum — P3+P6: timeouts + async-first generation + agent tokens — 30 Nov 2026 (branch `mcp/timeouts-agent-tokens`)
+
+P3 (MCP_ROADMAP Track B) + P6, dari main `318fe83` (PR #20 merged).
+Penerimaan P3 yang disesuaikan (disetujui user 29 Nov 2026 23:24 WIB —
+penerimaan harfiah tidak bisa dibangun: tool MCP adalah fungsi `def`
+sinkron yang tidak bisa diinterupsi SDK; `generate_single` sinkron
+bisa memblokir ~360 dtk vs timeout klien 120 dtk).
+
+### Yang dibangun
+
+**P3 — timeouts + async-first.**
+- `generate_document` / `revise_document` dapat param `run_async`
+  (None = auto, pola `generate_batch`): bila Redis tersedia, generasi
+  tunggal menjadi job BATCH QUEUED satu node (mode / section /
+  target_format / target_revision_id / provider_feedback / style
+  dibawa di `job.parameters`; worker merekonstruksi seluruh call
+  dari sana — `_create_batch_job` + `_run_batch_items` di
+  `generation_service.py`); tool mengembalikan `{job: QUEUED,
+  revision: null, note}` segera. `run_async=true` selalu antre
+  (fallback sync bila enqueue gagal); `run_async=false` selalu sync.
+- Guard sinkron: tanpa Redis, generasi jalan di worker thread
+  (session sendiri, `ThreadPoolExecutor` 4) dan ditunggu paling lama
+  `mcp_sync_generation_timeout_seconds` (setting baru, default 120,
+  env `MCP_SYNC_GENERATION_TIMEOUT_SECONDS`; `0` = jangan tunggu
+  sama sekali — tuas smoke test). Lewat timeout: tool mengembalikan
+  job RUNNING + `parameters.backgrounded=true`; thread menyelesaikan
+  job in-process; pemanggil poll `get_job`. Berlaku untuk
+  `generate_single`, `generate_batch`, `generate_long_document`,
+  `resume_job` (`_run_batch_sync_guarded`). Job yang selesai di
+  antara timeout dan re-read dilaporkan dengan outcome aslinya.
+- M4 loop + M7 pass `run_async=False`: M4 mengembalikan outcome
+  baru `BACKGROUNDED` (+ `job_id`) TANPA audit outcome loop
+  (bukan konvergensi, bukan eskalasi); loop idempotent terhadap
+  revisi current sehingga pemanggil poll lalu jalankan ulang. M7
+  mengembalikan `feedback_applied: false` + `background: true` +
+  `job_id` + reason.
+- Job SINGLE kini publish terminal event P2 (`_fail_job` /
+  `_succeed_job` memanggil `job_events.publish_terminal_event`).
+- REST tetap sinkron (`run_async=False` eksplisit); generasi yang
+  ter-background menjawab 202 + job. `run_validation` tetap sinkron
+  — terverifikasi: `_provider_semantic_review` tepat SATU
+  `adapter.generate()` tanpa retry, jadi bounded ≈ satu provider call.
+- **Budget pre-flight (P3/P4):** budget token yang SUDAH habis
+  ditolak sinkron sebelum job diantre / provider di-resolve —
+  `generate_single` mengembalikan (job FAILED, None, `rate_limited`),
+  persis perilaku sync pra-P3. Tanpa pre-flight ini, async-first
+  akan menyembunyikan penolakan di balik poll.
+- Perbaikan bug resume (ditemukan regresi): `resume_job` jalur sync
+  kini menandai job RUNNING sebelum commit — `run_batch_job`
+  menolak job PAUSED, dan jalur sync lama memanggil
+  `_run_batch_sync` langsung sehingga tidak pernah kena guard itu.
+
+**P6 — agent tokens (MCP saja, tanpa REST, tanpa UI).**
+- Model `AgentToken` + migrasi `f6a7b8c9d0e1` (tabel `agent_tokens`,
+  3 nilai enum audit `agent_token.created/.revoked/.rotated`).
+  Secret = `gde_` + `token_urlsafe(32)`; hanya hash SHA-256 yang
+  disimpan; secret tampil SEKALI saat create/rotate.
+  Scopes `read`/`write` (`write` ⊃ `read`, disimpan keduanya).
+- Service `agent_token_service` (create/list/get/revoke/rotate/
+  authenticate/touch) + `agent_token_to_dict` (metadata saja).
+- Middleware HTTP: Bearer `gde_` → jalur token (hash lookup;
+  unknown/revoked/expired → 401; bind user + token id;
+  `last_used_at` best-effort); selain itu jalur JWT persis seperti
+  sebelumnya. ContextVar baru `current_mcp_token_id`.
+- Tool MCP baru 4 (42 → **46**): `create_agent_token`,
+  `list_agent_tokens`, `revoke_agent_token`, `rotate_agent_token`.
+  Token tools beroperasi pada token milik ACTOR sendiri (tanpa
+  param `user_id`); token read-scoped TIDAK bisa membuat token.
+- `WRITE_TOOLS` eksplisit (31 tool) ditegakkan di `_session`
+  setelah rate limit; token read + tool tulis → `forbidden`;
+  token yang dicabut setelah middleware lolos tetap ditolak
+  (row di-load ulang di sesi tool sendiri).
+
+### Tes
+
+- Baru: `tests/test_mcp_p3.py` (9) + `tests/test_mcp_p6.py` (14).
+  P3: async-single QUEUED → worker nyata → SUCCEEDED +
+  parameter lengkap; `run_async=false` tetap sync; guard
+  background provider tidur 3 dtk melewati timeout 1 dtk
+  (single + batch; thread selesai in-process); event terminal
+  SINGLE `job.completed` via pubsub fakeredis; `run_validation`
+  tetap sync; M4 BACKGROUNDED lalu re-run CONVERGED (tanpa audit
+  outcome); M7 backgrounded; REST generate 202.
+  P6: service (hash/prefix/scope, validasi, konflik, expired,
+  token user lain 404), inventory (`WRITE_TOOLS` = 31 dari 46),
+  enforcement via ContextVar, HTTP raw JSON-RPC (401 unknown /
+  revoked / expired, read-forbidden, write-ok, rotate,
+  `last_used_at`).
+- Regresi yang diperbaiki selama pengerjaan (4 tes lama menegaskan
+  kontrak sync-by-default yang diubah P3 secara sengaja — diubah
+  ke kontrak async-first, BUKAN dilemahkan): 3 tes budget di
+  `test_mcp_rate_limits.py` (pre-flight membuat penolakan
+  `rate_limited` tetap sinkron; call pertama / tanpa-budget kini
+  QUEUED → `process_next` → SUCCEEDED) + 1 tes metrik provider
+  di `test_metrics_health.py` (QUEUED → worker → metrik tercatat).
+  4 tes resume/pause (`test_phase3_generation.py` × 2,
+  `test_mcp_long_document.py` × 2) gagal karena bug resume di
+  atas — diperbaiki di service, tes tidak diubah.
+- **Full suite branch: 301 passed, 1 skipped, 2 warnings,
+  413,28 dtk — 0 regresi** (baseline main 278 + 23 tes baru).
+
+### Verifikasi live
+
+- `list-tools` via konektor: **46 tool** (4 token tools ada).
+- Live smoke **23/23 PASS** (`/tmp/gde-p3p6-live-smoke.py`,
+  30 Nov 2026 ~00:31 WIB; uvicorn asli :8129 + worker asli +
+  Redis asli + stdio via `client.py` + HTTP via SDK
+  `streamablehttp_client`): async-first single QUEUED → worker
+  nyata → SUCCEEDED + revisi ada; single/long-doc/batch
+  backgrounded (timeout dipaksa 0) kembali RUNNING +
+  `background: true` lalu poll → SUCCEEDED; batch
+  `stop_after=1` → PAUSED (SUCCEEDED/PENDING/PENDING) → resume
+  → SUCCEEDED tanpa regenerasi (item N001 tetap revision v2);
+  HTTP: token read list + `[forbidden]` di generate_document,
+  token write generate in-call, revoke → initialize 401, rotate
+  → secret lama 401 / baru jalan, `last_used_at` ter-update.
+  Catatan: "immediately" pada single backgrounded terukur 2,8 dtk
+  — itu biaya spawn proses stdio `client.py`, bukan tunggu
+  generasi (timeout 0).
+- Selama smoke ditemukan + diperbaiki satu inkonsistensi nyata:
+  job BATCH yang di-guard dengan timeout 0 kembali berstatus
+  QUEUED + `backgrounded` (job dibuat QUEUED; thread belum sempat
+  jalan) — kini `_run_batch_sync_guarded` menandai RUNNING dulu,
+  seperti `_run_batch_sync`, sebelum menandai backgrounded.
+
+### Dokumen + konektor
+
+- `docs/MCP.md`: Tools 42 → 46, 4 baris tabel token, `run_async`,
+  `background`/`note`, outcome `BACKGROUNDED`, seksi baru
+  "Timeouts + async-first generation (P3) + agent tokens (P6)",
+  koreksi klaim "single selalu sinkron", inventory 46/4/2,
+  entri `tests/test_mcp_p3.py` (9) + `tests/test_mcp_p6.py` (14).
+- `ROADMAP.md` §R4: P1–P6 Track B ditandai DONE; tersisa P7/P8.
+- `.env.example`: `MCP_SYNC_GENERATION_TIMEOUT_SECONDS=120`.
+- Konektor `custom.gde` diperbarui ke 46 tool (`tools.json` dari
+  `list-tools` live + `ALLOWED_TOOLS` + `CONNECTOR.md`).
+- `docs/MCP_ROADMAP.md` TIDAK disentuh — penanda P3/P6 DONE ada
+  di body PR (file itu hanya ada di branch PR #7).
+
+### Keterbatasan (jujur)
+
+- Jalur provider P3/P6 (async worker + guard thread dengan
+  provider asli, M4/M7 provider) = stub test-only,
+  **NOT_VERIFIED (live)** — tidak ada kunci Gemini; butuh kunci
+  API dari user + persetujuan spend (gate R2).
+- Tanpa Redis, guard thread berjalan in-process: bila proses
+  MCP mati sebelum thread selesai, job tertinggal RUNNING
+  (recovery: `reconcile_stale_running` dari PR #6 — belum merge).
+- Token TIDAK punya scope per-proyek dan TIDAK ada rotasi
+  otomatis / daftar token di UI — manajemen hanya via 4 tool MCP.
+- R2.3 (template-change impact) tetap terbuka.

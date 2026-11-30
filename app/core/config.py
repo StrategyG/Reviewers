@@ -87,9 +87,14 @@ class Settings(BaseSettings):
     # synchronously in-process exactly as before (fallback, no
     # behaviour change). When set and reachable, a new batch job is
     # created QUEUED and its id is pushed onto ``redis_queue_key``;
-    # ``python -m app.worker`` pops it and runs the job. Single-document
-    # generation always stays synchronous (one document, the route
-    # returns the created revision).
+    # ``python -m app.worker`` pops it and runs the job.
+    # Single-document generation is async-first too (P3): with a
+    # queue available it returns a QUEUED batch job for the one node;
+    # otherwise it runs synchronously in-process behind the
+    # ``mcp_sync_generation_timeout_seconds`` guard, which returns
+    # the still-RUNNING job instead of blocking past the timeout.
+    # Callers that need the revision in the same call (REST,
+    # self-validation, provider feedback) pass run_async=False.
     redis_url: str | None = None
     redis_queue_key: str = "gde:jobs:queue"
     # Sorted set holding delayed worker retries: member = job id,
@@ -138,6 +143,16 @@ class Settings(BaseSettings):
     # 0 (default) = unlimited. Counts prompt + completion tokens
     # from the recorded usage rows (``provider_usage``).
     mcp_provider_tokens_per_day_per_project: int = 0
+    # P3: synchronous generations (a single-document call, or the
+    # no-Redis fallback of a batch / long-document run) execute in a
+    # worker thread and are waited on for at most this many seconds.
+    # Past the timeout the call returns the still-RUNNING job with
+    # ``parameters.backgrounded=true`` instead of blocking the
+    # transport past its timeout; the thread finishes the job
+    # in-process and the caller polls ``get_job`` for the result.
+    # 0 means "do not wait at all" (the call always returns
+    # backgrounded) — a smoke-test lever, not a production value.
+    mcp_sync_generation_timeout_seconds: int = 120
 
     # --- MCP server (stdio transport) ---
     # The single user the MCP server acts as. The server fails fast at

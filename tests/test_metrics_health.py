@@ -25,7 +25,9 @@ import logging
 from app.core import logging as gde_logging
 from app.core.config import settings
 from app.core.metrics import MetricsRegistry, metrics
+from app.domain.enums import GenerationJobStatus
 from app.infra.providers.registry import register_adapter
+from app.worker import process_next
 from tests.conftest import auth_headers, register_user
 from tests.test_mcp_batch import (
     _as_mcp_user,
@@ -36,7 +38,7 @@ from tests.test_mcp_batch import (
 )
 from tests.test_mcp_rate_limits import UsageStubAdapterTestOnly, _create_doc
 from tests.test_phase3_generation import _setup_approved
-from tests.test_worker_redelivery import fake_redis
+from tests.test_worker_redelivery import _job_row, fake_redis
 
 __all__ = ["fake_redis"]
 
@@ -136,9 +138,14 @@ def test_provider_metrics_recorded_by_stub_generation(
             "document_id": document_id, "engine": "provider",
             "provider_name": "test-only-usage",
         })
-        assert out["job"]["status"] == "SUCCEEDED", out["job"]
+        # P3 async-first: with a queue the call returns QUEUED; the
+        # provider call (and its metrics) happen in the worker.
+        assert out["job"]["status"] == "QUEUED", out["job"]
+        return out["job"]["id"]
 
-    _run(_session_body(_body))
+    job_id = _run(_session_body(_body))
+    assert process_next(fake_redis, timeout=1) is True
+    assert _job_row(job_id).status == GenerationJobStatus.SUCCEEDED
     user, password = register_user(client)
     resp = client.get(
         "/metrics", headers=auth_headers(client, user["email"], password))
