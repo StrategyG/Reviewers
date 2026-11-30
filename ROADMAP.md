@@ -192,6 +192,12 @@ Goal: external agents drive GDE autonomously, under the same gates.
 Dependencies: R4.1–R4.2 need the HTTP transport (done, Item 2) plus a
 subscription store; R4.4 needs the R2.5 per-node outcomes.
 
+Detail: see `docs/MCP_ROADMAP.md` — the MCP server's own roadmap
+(Track A: advanced text-document generation, Track B: production
+readiness). R4.3 is partially done: dead-letter list/requeue via
+MCP (R1.5-MCP, draft PR #6) and `list_plan_validations` (Item B);
+export status via MCP is still open.
+
 ## 6. R5 — Learning & governance
 
 Goal: the engine gets better from its own history, under human control.
