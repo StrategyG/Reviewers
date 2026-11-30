@@ -25,6 +25,7 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 | W14 Evaluation | gold corpus, quality/cost/latency, regression | reproducible benchmark |
 | W15 Deployment | packaging, migration, rollback, readiness | explicit independent GO/NO-GO |
 | W16 UACE/UUAB | Native agent connections and Reviewers-owned browser automation | Initial Playwright runtime, scoped ephemeral sessions, domain/network policy, UI state detection, OAuth/JWKS resource-server code and hardened CI Chromium smoke test are implemented; connection registry, native adapters, durable tasks, login handoff, UI actions, artifact pipeline, cloud deployment and site qualification remain open. Exit gate: full client/adapter E2E, browser isolation/security, artifact verification, site-policy and operational approval. |
+| W17 Visual Storyboard & Keyframe Editor | Visual sequence/scene/clip workspace with paired Start/End Keyframe image panels, ordering, metadata, continuity review, exact-revision approval and export | At least 20-clip UI/API E2E; both keyframes visibly paired per clip; asset MIME/dimension/aspect/hash checks; deterministic reordering; continuity and stale-revision tests; export manifest/contact sheet with verified asset hashes |
 
 
 ## Autonomy modes
@@ -50,6 +51,7 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 15. B14 reliability/operations.
 16. B15 evaluation/benchmark.
 17. B16 deployment and production approval.
+18. B18 Visual Storyboard & Start/End Keyframe Editor.
 
 ## Production gate
 GO only when mandatory requirement coverage is evidenced; isolation/security controls are tested; task recovery and reliability meet thresholds; providers are bounded and audited; asset and release integrity are verified; benchmarks are reproducible; operator/migration/rollback documentation exists; and an explicit release approval is recorded. Otherwise status is NO-GO, BLOCKED, PARTIAL or NOT VERIFIED.
@@ -119,3 +121,31 @@ W16 is an official V12 delivery workstream. It is not an optional draft. Its del
 **Exit gate:** one compatible MCP client submits an authorized task; Reviewers selects a qualified connection; a real adapter/isolated browser worker executes; task state, artifact and evidence persist; artifact verification passes; status is returned to the client; security and site-policy tests pass. CAPTCHA/MFA/unknown state must stop for human intervention, never be bypassed.
 
 This workstream uses Reviewers-owned browser infrastructure. It does not expose ChatGPT internal Cloud Browser. UI automation is not native A2A. W16 is adopted and **PARTIALLY IMPLEMENTED / NOT SITE-QUALIFIED**. The initial read-only browser runtime does not satisfy the W16 exit gate.
+
+
+## W17 — Visual Storyboard & Start/End Keyframe Editor
+**FORMALLY ADOPTED V12 WORKSTREAM — PLANNED / NOT IMPLEMENTED**
+
+W17 adds a visual production editor that arranges scenes and clips and displays an actual Start Keyframe and End Keyframe pair for every clip.
+
+Deliverables:
+- Storyboard project/sequence workspace with ordered scenes and clip timeline.
+- Clip create/rename/duplicate/delete and deterministic reorder.
+- Side-by-side Start Keyframe and End Keyframe image preview for the selected clip, responsive on smaller screens.
+- Image attach/import/replace/remove, zoom/fit/pan and verified metadata (role, asset ID, timecode, dimensions, aspect ratio, MIME, size, SHA-256).
+- Separate start/end prompts, action/motion/transition, camera, duration/timebase and character/environment/prop references.
+- Previous End → current Start and current End → next Start continuity review.
+- Exact-revision approval/rejection and stale propagation after changes.
+- Storyboard JSON manifest, human-readable contact sheet and hash-verified asset package.
+- Accessible UI controls, APIs/MCP tools, migration/security/E2E/performance tests.
+
+Dependencies: W5 Asset/Storage, W7 Continuity, W8 Independent QC, W9 Revision/Repair, W10 Assembly/Release, W11 MCP/Integrations, W12 Security/Governance and Phase 4 Generation Engine.
+
+Initial release is an asset-arrangement/review editor and must work with imported/existing images. Image generation, video interpolation/rendering and lip-sync are separate future integrations; prompts alone never count as keyframe assets.
+
+Execution batches: B18.1 data model/assets; B18.2 storyboard/timeline workspace; B18.3 keyframe pair editor; B18.4 continuity/approval; B18.5 manifest/export; B18.6 integration/qualification. Full requirements: [KEYFRAME_EDITOR_ROADMAP.md](KEYFRAME_EDITOR_ROADMAP.md).
+
+Exit gate: user can create/reorder at least 20 clips; every clip displays its exact Start/End pair; metadata/hash validation passes; continuity and approval bind to exact revisions; replacing a frame invalidates prior approval; deterministic export preserves order and assets; UI/API/accessibility/security/E2E tests pass.
+
+**Status:** PLANNED / NOT IMPLEMENTED. No editor implementation is implied by roadmap adoption.
+
