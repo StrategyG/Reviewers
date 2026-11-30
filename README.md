@@ -25,4 +25,5 @@ An initial opt-in, read-only Playwright runtime is available. Local stdio tools 
 - [MCP interface](docs/MCP_INTERFACE.md)
 - [Master implementation prompt](docs/MASTER_BUILD_PROMPT.md)
 - [Generation Engine Implementation](docs/GENERATION_ENGINE_IMPLEMENTATION.md)
+- [Visual Storyboard & Keyframe Editor Roadmap](docs/KEYFRAME_EDITOR_ROADMAP.md)
 - [Status](docs/STATUS.md)
