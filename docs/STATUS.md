@@ -116,3 +116,11 @@
 - GitHub Actions test run [46271026995](https://github.com/StrategyG/Reviewers/actions/runs/46271026995) passed **50 tests** on final HEAD `3e43e11adf37cdd975ba7cf0a858e88180806de4`; MCP server import passed.
 - Full Phase 4 exit gate remains OPEN: production provider and credential management, durable worker queue/leases, multi-process recovery, long-document section assembly/canonical fact registry, concurrent batch scheduling, pinned schema/template registry, full provider-enforced token/cost accounting, golden corpus/load benchmarks and real-provider E2E are NOT VERIFIED.
 - Phase 4 status: **PARTIAL / NOT PRODUCTION-QUALIFIED**.
+
+
+## Phase 14 / V12 W17 — Visual Storyboard & Start/End Keyframe Editor
+- Formally adopted as a roadmap workstream on 2026-11-30.
+- Scope: storyboard sequence/scene/clip workspace; deterministic clip ordering; per-clip side-by-side Start Keyframe and End Keyframe image viewer; asset attach/replace/inspect; separate prompts and clip metadata; adjacent-clip continuity review; exact-revision approval/stale propagation; storyboard manifest/contact sheet and hash-verified export.
+- Initial release uses imported/existing image assets. Image generation, video rendering/interpolation and lip-sync are separate integrations.
+- Implementation batch: B18.1–B18.6, documented in docs/V12_EXECUTION_PLAN.md and docs/KEYFRAME_EDITOR_ROADMAP.md.
+- Current implementation status: **PLANNED / NOT IMPLEMENTED**. No UI, storyboard data model, keyframe preview or editor behavior is claimed to exist yet.
