@@ -684,6 +684,128 @@ Keterbatasan:
   cakupan Item C; sudah dicakup Item 1 lewat stub).
 - Bukti mentah (log dev/build/start, HTML hasil curl) ada di
   `/tmp/gde-itemc/` — tidak masuk repo, seperti skrip smoke Item 1–3.
+## Addendum — R1.1 multi-worker (ROADMAP R1.1) — 29 Nov 2026 (branch `worker/multi-worker`)
+
+Branch from `main` @ `62967a2` (PR #3 + PR #4 merged). The worker is now
+safe to run as N processes, or as one process with N concurrent slots,
+and no project can starve another.
+
+What changed (all in the same PR, docs included):
+
+- **Atomic claiming — a job is never double-run.**
+  `generation_service.claim_job_for_worker` is one
+  `UPDATE ... WHERE id = :id AND kind = 'BATCH' AND status IN
+  (QUEUED, RETRY_QUEUED) RETURNING` statement: it moves the job to
+  RUNNING, counts the delivery (`worker_attempts` + 1) and stamps
+  `started_at`, and clears a stale `next_retry_at`. Two workers racing
+  for the same job id get exactly one row back. `run_batch_job` (the
+  worker's only entry point — the synchronous path calls
+  `_run_batch_sync` directly) claims first; a lost claim returns the
+  row untouched, so pause/cancel/terminal handling is unchanged. The
+  old read-then-write entry (which accepted a RUNNING job and counted
+  the attempt separately) is gone.
+- **Per-project queues + round-robin fairness.**
+  `job_queue.enqueue_job(job_id, project_id)` pushes to
+  `{redis_queue_key}:{project_id}` and records the project in
+  `{redis_queue_key}:projects`. The worker pops with `BLMPOP` over the
+  project queues in rotating order, so a flooding project cannot
+  starve the others; a queue that drains leaves the set. The rotation
+  cursor is a shared Redis `INCR` (`{queue_key}:cursor`, atomic across
+  processes — a process-local cursor was tried first and failed the
+  live smoke: every fresh `--once` process restarted at the same
+  project), with a process-local fallback when the INCR fails.
+  Callers without a project id fall back to the legacy single queue,
+  which the worker still drains last — pre-R1.1 payloads are never
+  stranded by a rolling deploy.
+- **FIFO, not LIFO.** Enqueue used `LPUSH` + `BLPOP` (a stack: the
+  newest job ran first). It is now `RPUSH` + `BLMPOP`: the oldest
+  waiting job runs first, within each project and across retries.
+- **Project-aware retries.** Retry sorted-set members are now
+  `"<project_id>:<job_id>"`, so promotion routes the payload to the
+  right project queue. A legacy bare member is resolved from
+  PostgreSQL (`resolve_project`); without a resolver it is claimed
+  and dropped with a warning — the `RETRY_QUEUED` row is the source
+  of truth and the next startup reconcile re-adds it in the new
+  format.
+- **Configurable concurrency.** `WORKER_CONCURRENCY` (default 1, the
+  historical single-job behaviour) / `python -m app.worker
+  --concurrency N`. Slots run in a thread pool; each slot owns its
+  DB session per job (as before) and shares the Redis client
+  (redis-py clients are thread-safe via their connection pool).
+  SIGINT/SIGTERM set a stop event; the pool shuts down only after the
+  in-flight jobs finish. `--once` stays single-threaded (one job,
+  then exit).
+- **Docs in the same PR:** `README.md` worker section (per-project
+  queues, `--concurrency`, queue depth is now the total across
+  project queues), `.env.example` (`WORKER_CONCURRENCY`), the
+  `redis_queue_depth` schema comment, and `ROADMAP.md` (§1 baseline
+  refreshed to `main` @ `62967a2`; R1.1 marked done). No migration:
+  the claim uses existing columns (`status`, `worker_attempts`,
+  `started_at`, `next_retry_at`).
+
+Verification (evidence, not claims):
+
+- **New tests** `tests/test_worker_multi.py` (6): duplicate payload
+  runs once (`worker_attempts == 1`, exactly 3 revisions); claim
+  direct (second session gets `None`; `RETRY_QUEUED` claims and
+  clears `next_retry_at`; `PAUSED` never claims); round-robin
+  fairness (3 jobs project A + 1 job project B → B completes within
+  the first two, A-jobs keep order); retry member routing (new
+  format, legacy + resolver, legacy without resolver dropped);
+  legacy-queue drain; concurrency overlap (two slow jobs under
+  `--concurrency 2` provably overlap in time).
+- **Two existing tests updated, not weakened:**
+  `test_retry_backoff_schedule_uses_configured_delays` now looks up
+  the retry member as `"<project_id>:<job_id>"` (same backoff
+  assertions); nothing else in the suite changed semantics.
+- **Full suite on the branch: 191 passed, 1 skipped, 2 warnings**
+  (baseline 185 + 6 new; the 2 warnings are the pre-existing
+  SAWarning + starlette deprecation). No regression.
+- **Live smoke** (`/tmp/gde-r11-live-smoke.py`, dev DB `gde` + real
+  Redis 6379, real `python -m app.worker` subprocesses):
+  **10/10 passed, run twice.** Race: one job id enqueued twice, two
+  `--once` processes at the same time → SUCCEEDED, `worker_attempts
+  == 1`, exactly 3 revisions. Fairness: 2 jobs project A + 1 job
+  project B, three sequential `--once` processes → B completes
+  within the first two, A-order kept. Concurrency: one worker
+  `--concurrency 2` → both jobs SUCCEEDED; SIGTERM → clean exit 0.
+  Two real bugs were found and fixed by this smoke (not by the unit
+  tests): the process-local rotation cursor (above) and the smoke
+  script itself inheriting conftest's test-DB `DATABASE_URL` into the
+  worker subprocesses (fixed in the script, not the app — the app
+  never had that bug).
+- **Rebase to main `21cec73` + resume fix — 30 Nov 2026:** rebased
+  cleanly except 3 additive conflicts (`.env.example`, `.gitignore`,
+  `IMPLEMENTATION_REPORT.md` — all resolved keeping both sides).
+  First full suite on the rebased branch: **4 failed / 316 passed**
+  — all 4 were pause/resume tests (2 batch resume in
+  `tests/test_phase3_generation.py`, 2 long-document resume in
+  `tests/test_mcp_long_document.py`). Root cause: the P3 resume path
+  marks the job RUNNING before the guard thread, but R1.1's
+  `run_batch_job` claims first and only accepts QUEUED /
+  RETRY_QUEUED — the claim was lost and the job stuck RUNNING.
+  Fix (service, not tests): `resume_job`'s sync fallback now marks
+  the job QUEUED (not enqueued — only the guard thread can claim
+  it). **Full suite after the fix: 320 passed, 1 skipped,
+  2 warnings, 0 failed** (baseline main 314 + 6 new).
+  **Live smoke re-run with the rewritten script
+  (`~/workspace/gde-smoke/gde-r11-live-smoke.py` — the /tmp original
+  was lost in a VM replacement; one script bug fixed: httpx needs
+  `trust_env=False` on this VM): 20/20 checks passed (10/10, run
+  twice).**
+
+Known limitations:
+
+- Priority (R1.2) is not part of this item: within a project the
+  queue is strict FIFO; across projects it is round-robin with equal
+  weights — a project with many small jobs still gets the same number
+  of turns as a project with few large ones.
+- The legacy single queue is drained last forever until a later
+  release removes it; it only ever holds pre-R1.1 payloads and
+  project-less enqueues (tests, ad-hoc use).
+- The `dump.rdb` Redis snapshot found in the repo root during this
+  work was deleted and added to `.gitignore` (dev Redis runs without
+  persistence; the file is scratch).
 ## Addendum — M1: batch generation via MCP — 29 Nov 2026 (branch `mcp/batch-generation`)
 
 > Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum di

@@ -42,7 +42,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -1171,7 +1171,7 @@ def generate_batch(
         stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
         style=style,
     )
-    if async_mode and job_queue.enqueue_job(job.id):
+    if async_mode and job_queue.enqueue_job(job.id, job.project_id):
         db.refresh(job)
         return job
     # No queue (or the enqueue failed): run in-process behind the P3
@@ -1179,12 +1179,50 @@ def generate_batch(
     return _run_batch_sync_guarded(db, job=job)
 
 
+def claim_job_for_worker(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
+    """Atomically claim a QUEUED/RETRY_QUEUED batch job for this worker
+    (R1.1): one ``UPDATE ... WHERE status IN (...) RETURNING`` moves
+    the job to RUNNING, counts the delivery (``worker_attempts``) and
+    stamps ``started_at``. Returns the claimed job, or None when
+    another worker already claimed it — or the job is paused,
+    cancelled, terminal, non-batch, or missing. The single statement
+    is the whole guarantee: two workers racing for the same job id
+    get exactly one row back, so a job is never double-run — even when
+    its id was enqueued twice, or a retry was promoted while the first
+    delivery still runs. A stale ``next_retry_at`` is cleared on
+    claim; the redelivery decision recomputes it if this delivery
+    fails."""
+    stmt = (
+        update(GenerationJob)
+        .where(
+            GenerationJob.id == job_id,
+            GenerationJob.kind == GenerationJobKind.BATCH,
+            GenerationJob.status.in_([
+                GenerationJobStatus.QUEUED, GenerationJobStatus.RETRY_QUEUED,
+            ]),
+        )
+        .values(
+            status=GenerationJobStatus.RUNNING,
+            worker_attempts=GenerationJob.worker_attempts + 1,
+            started_at=_utcnow(),
+            next_retry_at=None,
+        )
+        .returning(GenerationJob)
+    )
+    job = db.execute(
+        stmt, execution_options={"synchronize_session": False},
+    ).scalars().first()
+    db.commit()
+    return job
+
+
 def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
     """Worker entry point: run one queued batch job to completion
     (or to PAUSED/FAILED) in this process. Returns the job, or None
-    when no such job row exists. Jobs that were paused or cancelled
-    while queued, jobs that already reached a terminal state, and
-    non-batch jobs are left untouched — pause/cancel stay effective
+    when no such job row exists. The job is claimed atomically first
+    (``claim_job_for_worker``): a lost claim means another worker is
+    already running it, or it was paused/cancelled/finished before we
+    got to it — it is left untouched, and pause/cancel stay effective
     even if the worker dequeues the id afterwards. A job whose plan,
     project, or creator is gone is marked FAILED (``worker_error``)
     rather than crashing the worker. Crash note: an item left RUNNING
@@ -1192,17 +1230,12 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
     produce a second DRAFT revision for that document (both DRAFT and
     unapproved; a human approves one) — the checkpoint only covers
     completed documents."""
-    job = db.get(GenerationJob, job_id)
+    job = claim_job_for_worker(db, job_id=job_id)
     if job is None:
-        return None
-    if job.kind != GenerationJobKind.BATCH:
-        return job
-    if job.status in (GenerationJobStatus.PAUSED, GenerationJobStatus.CANCELLED) \
-            or job.cancel_requested:
-        return job
-    if job.status not in (GenerationJobStatus.QUEUED, GenerationJobStatus.RUNNING,
-                          GenerationJobStatus.RETRY_QUEUED):
-        return job
+        # Lost the claim (or the job is gone): return the row as it
+        # stands — or None when no such row exists — without touching
+        # it. The owning worker, pause, or cancel decides its fate.
+        return db.get(GenerationJob, job_id)
     plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
     project = db.get(Project, job.project_id)
     actor = db.get(User, job.created_by_id)
@@ -1218,13 +1251,11 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
     params = job.parameters or {}
     previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
                       else ProjectState.PLAN_DRAFT)
-    # Count this worker delivery before running: worker_attempts is
-    # the number of deliveries started, so the redelivery decision
-    # (``redelivery.handle_worker_failure``) can compare it directly
-    # against ``worker_max_attempts``. The count is committed here so
-    # it survives even if the run itself raises mid-document.
-    job.worker_attempts = (job.worker_attempts or 0) + 1
-    db.commit()
+    # The delivery was already counted by the claim
+    # (``worker_attempts`` = deliveries started, committed before the
+    # run so it survives even if the run itself raises mid-document);
+    # the redelivery decision (``redelivery.handle_worker_failure``)
+    # compares it directly against ``worker_max_attempts``.
     return _run_batch_sync(
         db, job=job, project=project, plan=plan, actor=actor,
         engine=job.engine, provider_name=job.provider_name, instruction=job.instruction,
@@ -1857,18 +1888,24 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     if job_queue.queue_available():
         job.status = GenerationJobStatus.QUEUED
         db.commit()
-        if job_queue.enqueue_job(job.id):
+        if job_queue.enqueue_job(job.id, job.project_id):
             db.refresh(job)
             return job
         # Enqueue failed after the availability check: fall through
         # to the synchronous run below.
     params = job.parameters or {}
     # The guard thread runs the job through run_batch_job, which
-    # refuses PAUSED/CANCELLED jobs — so a resumed job must leave
-    # its PAUSED/FAILED state BEFORE the thread loads it (what
-    # _run_batch_sync used to do first, when resume called it
-    # directly). The status is committed with the reset above.
-    job.status = GenerationJobStatus.RUNNING
+    # claims it atomically first (R1.1) and only accepts QUEUED /
+    # RETRY_QUEUED jobs — so a resumed job must be QUEUED, not
+    # RUNNING, before the thread loads it. Marking it RUNNING here
+    # was the P3 arrangement, when run_batch_job accepted a RUNNING
+    # job directly; with the claim-first entry the claim is lost,
+    # nothing runs, and the job is stuck RUNNING (found by the
+    # R1.1 rebase: all 4 pause/resume tests failed this way). The
+    # job is NOT enqueued, so no worker can pick it up — only the
+    # guard thread can claim it. The status is committed with the
+    # reset above.
+    job.status = GenerationJobStatus.QUEUED
     # Commit the resume reset above: the guard thread loads the row
     # fresh, so it must see the PENDING items and cleared limits.
     db.commit()

@@ -37,14 +37,14 @@ engine; authority stays with the human.
 
 | Area | State |
 |---|---|
-| MVP (Fase 0–5) | Done, `main` @ `6fd70c5`: project → brief → sources → approved plan → generated documents → validation → revision → human approval → immutable ZIP export |
+| MVP (Fase 0–5) | Done, `main` @ `62967a2`: project → brief → sources → approved plan → generated documents → validation → revision → human approval → immutable ZIP export |
 | MCP | Done: stdio + streamable-HTTP transport, 28 tools, per-request JWT auth |
 | Provider | Done (stub-tested): Gemini adapter + provider semantic review. Live verification pending — needs a user-approved API key |
 | Worker (Item A) | Done: Redis LIST queue, Postgres checkpoint store, in-process fallback |
 | Plan validation persistence (Item B) | Done: `PlanValidationRun` / `PlanValidationFinding`, Alembic head `c4d5e6f7a8b9` |
 | Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
 | Review fixes (PR #1) | Done: M1–M3 + m1–m9, CI green |
-| Worker redelivery + dead-letter | Draft PR #3: max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409 |
+| Worker redelivery + dead-letter | Done (merged PR #3, `main` @ `62967a2`): max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409; post-merge full suite 185 passed, 1 skipped, 0 regressions |
 
 ## 2. R1 — Autonomous execution (worker 2.0)
 
@@ -53,6 +53,10 @@ Goal: the worker runs unattended, safely, under load.
 - **R1.1 Concurrent multi-worker.** N workers with configurable
   concurrency; per-project fairness (no project starves another); job
   claiming is atomic in Postgres — a job is never double-run.
+  **Status: DONE** — branch `worker/multi-worker` (evidence:
+  `IMPLEMENTATION_REPORT.md` addendum R1.1: 6 new tests, full suite
+  320 passed after the rebase + resume fix, live smoke 20/20
+  (10/10 across real processes, run twice)).
 - **R1.2 Priority queues.** Per-job priority (plan generation > batch >
   export) with a starvation guard so low-priority jobs still finish.
 - **R1.3 Job DAG.** Plan nodes execute as a dependency graph

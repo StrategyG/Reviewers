@@ -19,5 +19,7 @@ next-env.d.ts
 
 backups/
 
-# Local Redis snapshot (redis-server writes it in the cwd on save)
+# Redis snapshot if a local redis-server is ever started from this
+# directory (the dev Redis runs with no persistence; the file is
+# scratch, never source).
 dump.rdb
