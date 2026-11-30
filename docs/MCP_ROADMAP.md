@@ -7,10 +7,10 @@ server itself to be **safe to run in production**. It extends
 autonomy) with the MCP-specific detail; it does not replace it. Where
 the two disagree, `ROADMAP.md` wins and this file is fixed to match.
 
-Status (updated 30 Nov 2026, main `21cec73`): **M1–M7 and P1–P8 are DONE and
-merged** (see §1 for the PR and verification numbers of each). Still open:
-**M8** (progress + cancellation) and the **R1.5-MCP dead-letter tools**
-(draft PR #6). Live provider verification is still **NOT_VERIFIED**.
+Status (updated 30 Nov 2026, main `4af4bd2`): **M1–M7, P1–P8, and R1.5-MCP
+are DONE and merged** (see §1 for the PR and verification numbers of each).
+Still open: **M8** (progress + cancellation) only. Live provider
+verification is still **NOT_VERIFIED**.
 Every item was built in its own branch + draft PR, verified per §5, and
 merged only with the user's explicit approval, like every other change
 in this repo.
@@ -46,10 +46,10 @@ phase of this roadmap):
 
 ## 1. Baseline — what exists today (verified 29 Nov 2026)
 
-MCP server: **47 tools** on `main` (46 versioned tools + `get_tool_versions`,
-all `tool_version: 1.0.0`, `status: stable` — P7, PR #25, merge `21cec73`),
-plus 3 dead-letter tools in draft PR #6 (R1.5-MCP, CI green, awaiting
-merge) — 4 resources, 2 prompts. Transports: stdio (single user, local)
+MCP server: **50 tools** on `main` (47 versioned tools + `get_tool_versions`,
+all `tool_version: 1.0.0`, `status: stable` — P7, PR #25, merge `21cec73` —
+plus the 3 R1.5-MCP dead-letter tools, PR #6, merge `4af4bd2`), 4 resources,
+2 prompts. Transports: stdio (single user, local)
 and streamable HTTP (`POST /mcp`, per-request JWT auth; scoped agent
 tokens `gde_…`, P6, PR #22). Thin adapter over the service layer — no
 duplicated business logic. Drive export sync is done (PR #20, merge
@@ -67,7 +67,7 @@ Generation tools that exist:
 | `submit_review` / `decide_review` / `create_waiver` | Done |
 | `mark_ready_for_export` / `create_export` / `get_export` | Done (ZIP binary itself is fetched via HTTP, not MCP) |
 | `get_job` (poll one batch job) | Done |
-| `list_dead_letters` / `requeue_dead_letter` / `reconcile_stale_running` | Done (R1.5-MCP, draft PR #6) |
+| `list_dead_letters` / `requeue_dead_letter` / `reconcile_stale_running` | Done (R1.5-MCP, PR #6, merge `4af4bd2`): MCP-only dead-letter tools, manual requeue, dry-run reconcile. Suite 329 passed; live smoke 14/14; CI 4/4 green. |
 | Batch generation via MCP (dependency-ordered, multi-document) | **Done** — `generate_batch` (M1, PR #8, merge `9bee3bf`): dependency-ordered, pollable via `get_job`, checkpointed per document. Suite 192 passed; live smoke 11/11. |
 | Progress / completion events (no polling) | **Done** — P1+P2 (PR #9, merge `46c8ab0`, adapted acceptance: Redis Streams event store + stateful SSE sessions + per-user subscription/event binding). Suite 205 passed; live smoke 20/20 (two processes). |
 | Long-document handling (section-by-section, checkpoint/resume) | **Done** — `generate_long_document` + `resume_job` (M2, PR #11, merge `df00d20`): one section per call, checkpoint after each section, resume from `##` headings. Suite 214 passed; live smoke 21/21. |
@@ -260,8 +260,8 @@ running it safely; neither track waits for the other to finish.
 8. **P7 + P8** (versioning, deployment + recovery) — the release
    discipline that declares the server production-ready.
 
-All 8 steps done as of 30 Nov 2026 (main `21cec73`). Remaining work
-in this roadmap: **M8** and **R1.5-MCP** (draft PR #6).
+All 8 steps done as of 30 Nov 2026 (main `21cec73`). R1.5-MCP also done
+(PR #6, merge `4af4bd2`). Remaining work in this roadmap: **M8** only.
 
 M4/M5 also depend on their R2 counterparts (R2.1/R2.2); if R2
 slips, M4/M5 slip with it — they are not re-implemented inside
