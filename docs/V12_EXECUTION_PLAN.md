@@ -200,3 +200,50 @@ The checked items are code and mocked-test deliverables only. Reviewers does not
 - [ ] If a website cannot be safely or permissibly automated, mark that adapter BLOCKED and retain a supported manual handoff; do not silently substitute another execution method.
 
 B17 is a formally adopted roadmap scope and is **PARTIALLY IMPLEMENTED / NOT SITE-QUALIFIED**. The implemented browser runtime and authenticated resource-server code do not satisfy all B17 release criteria.
+
+
+## B18 — Visual Storyboard & Start/End Keyframe Editor (adopted roadmap work)
+
+**Status: PLANNED / NOT IMPLEMENTED.** This is an adopted implementation batch, not a claim that the editor exists.
+
+### B18.1 — Data model and asset references
+- [ ] Define storyboard project, sequence, scene, clip, keyframe, continuity link and immutable revision schemas.
+- [ ] Reuse typed asset storage; add safe image metadata inspection and SHA-256 verification.
+- [ ] Define sequence aspect ratio, frame rate/timebase and dimension/file-size profiles.
+- [ ] Add migration, fixture and backwards-compatibility tests.
+
+### B18.2 — Storyboard workspace and timeline
+- [ ] Build sequence/scene navigation and visual clip timeline/strip.
+- [ ] Add create, rename, duplicate, delete and deterministic reorder operations.
+- [ ] Add incomplete, invalid, review, approved and stale keyframe pair indicators.
+- [ ] Add accessible keyboard reorder controls and explicit loading/empty/error states.
+
+### B18.3 — Start/End Keyframe editor
+- [ ] Display actual Start and End Keyframe images side by side for the selected clip.
+- [ ] Add responsive stacked view, fit, zoom, pan and image metadata inspection.
+- [ ] Add import/attach/replace/remove with stable asset-role binding.
+- [ ] Store separate start/end prompts, motion/transition, camera, duration and timebase.
+
+### B18.4 — Continuity review and approvals
+- [ ] Compare previous End → current Start and current End → next Start.
+- [ ] Check character/environment/prop locks and record review findings.
+- [ ] Bind approval to exact clip/keyframe revisions; replacing an approved frame marks impacted continuity stale.
+- [ ] Keep AI similarity checks advisory; no automatic self-approval.
+
+### B18.5 — Manifest and export
+- [ ] Produce deterministic storyboard JSON and human-readable contact sheet.
+- [ ] Export referenced keyframe assets with stable paths and SHA-256 manifest.
+- [ ] Test missing, altered, duplicate and unreferenced assets plus round-trip import/export.
+
+### B18.6 — Integration and qualification
+- [ ] Link clips to Phase 4 generation runs without treating prompt text as generated image evidence.
+- [ ] Add MCP/API and UI end-to-end tests.
+- [ ] Test at least 20 clips, reorder, replacement, stale propagation, recovery and export.
+- [ ] Publish candidate-commit evidence and feature GO/NO-GO.
+
+**Dependencies:** W5 Asset/Storage, W7 Continuity, W8 Independent QC, W9 Revision/Repair, W10 Assembly/Release, W11 MCP/Integrations, W12 Security/Governance and Phase 4 Generation Engine.
+
+**Exit gate:** actual Start/End images display for every clip; assets and hashes validate; ordering persists deterministically; continuity and approval are revision-bound; export includes exact frame assets; all UI/API/accessibility/security/E2E tests pass.
+
+Full scope: [KEYFRAME_EDITOR_ROADMAP.md](KEYFRAME_EDITOR_ROADMAP.md).
+
