@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (47)
+## Tools (50)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -198,6 +198,9 @@ form `[code] message`, using the same codes as the REST API
 | `upload_export_to_drive` | OWNER/ADMIN/EXPORTER | Upload one export package's ZIP to the configured Google Drive folder (manual upload / retry). A re-upload UPDATES the existing Drive file instead of creating a duplicate. A failed upload never touches the local export — the ZIP on disk stays the source of truth |
 | `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) — including `drive_file_id` / `drive_web_link` / `drive_uploaded_at` when the package has a Drive copy |
 | `get_job` | any member | Generation job status, per-document items, error |
+| `list_dead_letters` | any member | Dead-lettered jobs of a project, newest first (`state`: DEAD / REQUEUED / ALL, default DEAD; `limit` 1–100) — attempts, last error, full payload snapshot |
+| `requeue_dead_letter` | OWNER/ADMIN/EDITOR | Requeue a DEAD job for a fresh attempt (manual human decision; job resumes from checkpoints, attempts reset; row stays REQUEUED as audit trail) |
+| `reconcile_stale_running` | OWNER/ADMIN/EDITOR | Find RUNNING jobs of one project presumed orphaned by a dead worker; dry-run by default (`apply: false`), `apply: true` retries/dead-letters them like a worker failure |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
@@ -339,6 +342,12 @@ Invariants (identical to the REST API):
   when no provider is configured; `"advisory"` is labelled heuristic
   and never PASS.
 - Nothing here invents facts, IDs, timestamps, or hashes.
+- **Dead-letter operations are manual-only (R1.5, MCP only — no HTTP
+  endpoints, no UI).** A dead-lettered job is never retried
+  automatically; `requeue_dead_letter` is the human's decision, and
+  the tool must never be called in a loop. `reconcile_stale_running`
+  is dry-run by default and scoped to one project; a long batch is
+  never double-run.
 
 ## Self-validation loop (M4) + cross-document consistency (M5)
 
@@ -885,6 +894,16 @@ session, real-client initialize + tool call, Host-with-port
 regression (421). `tests/test_mcp_members.py`: each member tool +
 409 demote/remove last OWNER.
 
+`tests/test_mcp_dead_letter.py` (9 tests, same in-memory client +
+fakeredis worker driving real dead-letter rows): list with state
+filters (DEAD/REQUEUED/ALL) + bad-state validation; non-member 404;
+REVIEWER may list but may not requeue/reconcile (`forbidden`);
+requeue resets the job to QUEUED with attempts 0 and leaves the row
+REQUEUED as audit trail; second requeue 404; requeue of a never
+dead-lettered job 404; reconcile dry-run (default) changes nothing,
+apply retries the stale job, and reconcile never touches another
+project's stale jobs.
+
 `tests/test_mcp_p3.py` (9 tests): async-first single generation
 (QUEUED one-node BATCH job → real worker → SUCCEEDED, parameters
 reconstructed by the worker), `run_async=false` stays synchronous,
@@ -1064,8 +1083,8 @@ idempotent repeat does not re-upload (`already_uploaded`);
 `DriveClient` unit behaviour (missing key file → `DriveError`,
 transport errors wrapped).
 
-Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py tests/test_drive_export.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (278 passed, 1 skipped).
+Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_dead_letter.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py tests/test_drive_export.py -q`
+Full suite: `.venv/bin/python -m pytest tests/ -q` (329 passed, 1 skipped).
 
 ## Verifikasi live
 

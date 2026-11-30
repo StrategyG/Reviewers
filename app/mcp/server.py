@@ -46,6 +46,7 @@ from app.domain.enums import (
     WAIVER_CREATE_ROLES,
     WRITE_ROLES,
     AuditEventType,
+    DeadLetterState,
     GenerationEngine,
     GenerationMode,
     ReviewDecision,
@@ -67,6 +68,7 @@ from app.mcp.serialize import (
     agent_token_to_dict,
     approval_to_dict,
     brief_to_dict,
+    dead_letter_to_dict,
     document_to_dict,
     export_to_dict,
     finding_to_dict,
@@ -105,6 +107,7 @@ from app.services import (
     plan_service,
     project_service,
     provider_feedback,
+    redelivery,
     review_service,
     self_validation,
     source_service,
@@ -301,6 +304,7 @@ WRITE_TOOLS = frozenset({
     "add_glossary_term", "update_glossary_term", "remove_glossary_term",
     "create_document", "generate_document", "revise_document",
     "generate_batch", "generate_long_document", "resume_job",
+    "requeue_dead_letter", "reconcile_stale_running",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
     "create_waiver", "create_export", "upload_export_to_drive",
@@ -1425,6 +1429,91 @@ def get_job(
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
         _check_project_rate_limit(user, job.project_id)
         return {"job": job_to_dict(job)}
+
+
+# ---------------------------------------------------------------------------
+# Dead-letter queue (R1.5, MCP only — no HTTP endpoints, no UI)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("list_dead_letters"))
+def list_dead_letters(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    state: Annotated[str, Field(description="Which rows to return: DEAD (default — needs a human decision), REQUEUED (audit trail), or ALL.")] = "DEAD",
+    limit: Annotated[int, Field(description="Maximum rows to return (1-100, default 10).")] = 10,
+) -> dict:
+    """List a project's dead-lettered jobs, newest first (any member).
+
+    A row means the job exhausted all worker delivery attempts
+    (default 3) and will NEVER be retried automatically — requeue is
+    a human decision via ``requeue_dead_letter``. Each row carries
+    the failure snapshot: attempts, last error, and the full payload
+    (parameters, node_ids, items, engine, provider) the job would
+    resume from.
+    """
+    with _session("list_dead_letters") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        state_enum = None
+        if state.upper() != "ALL":
+            state_enum = _enum(state, DeadLetterState, "state")
+        rows = redelivery.list_dead_letters_for_project(
+            db, project_id=project.id, state=state_enum, limit=limit)
+        return {"project_id": str(project.id),
+                "dead_letters": [dead_letter_to_dict(r) for r in rows]}
+
+
+@mcp.tool(meta=tool_meta("requeue_dead_letter"))
+def requeue_dead_letter(
+    job_id: Annotated[str, Field(description="Generation job UUID that was dead-lettered (the 'job_id' of a list_dead_letters row, not the row's own 'id').")],
+) -> dict:
+    """Requeue a dead-lettered job for a fresh worker attempt
+    (OWNER/ADMIN/EDITOR of the job's project).
+
+    This is a MANUAL human decision — the tool call itself is the
+    decision. Never call it in a loop, never auto-requeue, and never
+    requeue without checking the row's ``last_error`` and ``payload``
+    first: the same failure may just repeat. The job resumes from
+    its checkpoints (already-SUCCEEDED documents are never
+    regenerated) and its delivery count resets to 1. The row stays
+    with state REQUEUED as the audit trail of the episode. A job
+    whose row is already REQUEUED, or that was never dead-lettered,
+    is rejected (404/409).
+    """
+    with _session("requeue_dead_letter") as (db, user):
+        row = redelivery.get_dead_letter_by_job_id(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=row.project_id, user=user, allowed_roles=WRITE_ROLES)
+        job = redelivery.requeue_dead_letter(row.job_id)
+        return {"job": job_to_dict(job), "requeued": True,
+                "redis_available": job_queue.queue_available(),
+                "note": ("The job is QUEUED. When Redis is available a "
+                         "worker picks it up; when it is not, the job waits "
+                         "QUEUED until a worker with Redis returns.")}
+
+
+@mcp.tool(meta=tool_meta("reconcile_stale_running"))
+def reconcile_stale_running(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    stale_minutes: Annotated[int | None, Field(description="A RUNNING job untouched longer than this is presumed orphaned by a dead worker (default: worker_stale_running_minutes, 30).")] = None,
+    apply: Annotated[bool, Field(description="False (default): dry-run — report only, change nothing. True: handle each stale job like a worker failure (retry with backoff, or dead-letter when attempts are exhausted).")] = False,
+) -> dict:
+    """Find RUNNING jobs of one project that look orphaned by a dead
+    worker (OWNER/ADMIN/EDITOR of the project).
+
+    MANUAL ONLY — this tool never runs on its own. Dry-run is the
+    default: it reports what WOULD happen. With ``apply`` each stale
+    job is handled exactly like a worker failure. A legitimately
+    long-running batch is never double-run: a stale job is one the
+    worker has not touched for ``stale_minutes`` (its Redis payload
+    is already consumed, so nothing else will ever requeue it).
+    Scoped to one project: stale jobs of other projects are never
+    touched.
+    """
+    with _session("reconcile_stale_running") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
+        found = redelivery.reconcile_stale_running(
+            older_than_minutes=stale_minutes, apply=apply,
+            project_id=project.id)
+        return {"project_id": str(project.id), "applied": apply,
+                "stale_jobs": found}
 
 
 @mcp.tool(meta=tool_meta("resume_job"))
