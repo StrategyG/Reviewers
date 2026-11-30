@@ -182,6 +182,37 @@ def job_to_dict(job) -> dict:
     return GenerationJobResponse.model_validate(job).model_dump(mode="json")
 
 
+def dead_letter_to_dict(row) -> dict:
+    """One dead-letter row as JSON.
+
+    There is deliberately no REST response model for dead letters
+    (no dead-letter HTTP endpoints exist — the queue is operated by
+    the worker CLI and these MCP tools), so the dict is built from
+    the row's own fields. ``payload`` is the full snapshot taken at
+    dead-letter time (parameters, node_ids, items, engine,
+    provider_name, instruction) — the evidence a human (or agent)
+    needs to decide whether to requeue. Datetimes serialize ISO.
+    """
+    def _ts(value):
+        return value.isoformat() if value is not None else None
+
+    return {
+        "id": str(row.id),
+        "job_id": str(row.job_id),
+        "project_id": str(row.project_id),
+        "kind": row.kind,
+        "attempts": row.attempts,
+        "last_error_code": row.last_error_code,
+        "last_error": row.last_error,
+        "state": row.state.value if hasattr(row.state, "value") else str(row.state),
+        "failed_at": _ts(row.failed_at),
+        "requeued_at": _ts(row.requeued_at),
+        "created_at": _ts(row.created_at),
+        "updated_at": _ts(row.updated_at),
+        "payload": dict(row.payload or {}),
+    }
+
+
 def run_to_dict(run, findings: list | None = None) -> dict:
     payload = ValidationRunResponse.model_validate(run).model_dump(mode="json")
     if findings is not None:

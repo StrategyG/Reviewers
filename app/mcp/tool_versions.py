@@ -101,6 +101,10 @@ TOOL_VERSIONS: dict[str, dict] = {
     "get_export": _entry(),
     "upload_export_to_drive": _entry(),
     "get_job": _entry(),
+    # Dead-letter queue (R1.5-MCP)
+    "list_dead_letters": _entry(),
+    "requeue_dead_letter": _entry(),
+    "reconcile_stale_running": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

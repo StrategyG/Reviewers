@@ -66,6 +66,12 @@ Goal: the worker runs unattended, safely, under load.
   retry/dead-letter semantics as the Redis path.
 - **R1.5 Dead-letter API + MCP + UI.** List/requeue via API, MCP tools,
   and the frontend. Requeue stays manual.
+  **Status: MCP DONE** — branch `mcp/dead-letter-tools` (evidence:
+  `IMPLEMENTATION_REPORT.md` addendum R1.5-MCP; 9 new tests, full
+  suite 329 passed after the rebase to main `8ee5460`, live smoke 14/14
+  across the real stdio transport).
+  **API + UI explicitly NOT built**, per user decision 29 Nov 2026
+  ("tidak menggunakan api, hanya mcp").
 - **R1.6 Watchdog.** Detects orphaned `RUNNING` jobs (worker died) and
   reconciles them to retry/dead-letter with an audit event. A long batch
   is never silently double-run.
@@ -199,7 +205,7 @@ subscription store; R4.4 needs the R2.5 per-node outcomes.
 Detail: see `docs/MCP_ROADMAP.md` — the MCP server's own roadmap
 (Track A: advanced text-document generation, Track B: production
 readiness). R4.3 is partially done: dead-letter list/requeue via
-MCP (R1.5-MCP, draft PR #6) and `list_plan_validations` (Item B);
+MCP (R1.5-MCP, PR #6) and `list_plan_validations` (Item B);
 export status via MCP is still open.
 
 ## 6. R5 — Learning & governance

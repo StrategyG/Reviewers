@@ -806,6 +806,121 @@ Known limitations:
 - The `dump.rdb` Redis snapshot found in the repo root during this
   work was deleted and added to `.gitignore` (dev Redis runs without
   persistence; the file is scratch).
+---
+
+## Addendum — R1.5 dead-letter tools, MCP only — 29 Nov 2026 (branch `mcp/dead-letter-tools`)
+
+ROADMAP R1.5 scoped by the user to **MCP only** ("tidak menggunakan
+api, hanya mcp", 29 Nov 2026): no REST endpoints and no UI were built
+for dead-letter operations. The worker CLI (`list-dead` / `requeue` /
+`reconcile`, PR #3) is unchanged and remains the only non-MCP surface.
+Tools went from 28 to 31. No migration (existing tables only).
+
+What was added:
+
+- `list_dead_letters(project_id, state="DEAD", limit=10)` — any
+  project member (READ_ROLES). Rows newest first; `state` DEAD /
+  REQUEUED / ALL; limit clamped 1–100. Each row carries the failure
+  snapshot: attempts, last error, and the full payload (parameters,
+  node_ids, items, engine, provider) the job would resume from.
+- `requeue_dead_letter(job_id)` — OWNER/ADMIN/EDITOR of the job's
+  project (WRITE_ROLES, same as resume/cancel). Loads the row first
+  (membership check on its project), then calls the PR #3 service:
+  job back to QUEUED with attempts reset, FAILED/SKIPPED/RUNNING
+  items back to PENDING (SUCCEEDED items never regenerated), row
+  REQUEUED as the audit trail. A second requeue, or a job that was
+  never dead-lettered, is 404/409. The response also reports
+  `redis_available` — when Redis is down the job stays QUEUED and
+  waits for a worker. Docstring: the tool call itself is the human's
+  decision; never call it in a loop.
+- `reconcile_stale_running(project_id, stale_minutes=None,
+  apply=False)` — OWNER/ADMIN/EDITOR. Dry-run by default (reports
+  what would happen, changes nothing); `apply=True` handles each
+  stale job like a worker failure (retry with backoff, or
+  dead-letter when attempts are exhausted). Scoped to one project:
+  the service gained an optional `project_id` filter so a caller
+  can never touch another project's stale jobs. A long batch is
+  never double-run (a stale job is one the worker has not touched
+  for the threshold; its Redis payload is already consumed).
+- `app/mcp/serialize.py`: `dead_letter_to_dict` builds the row dict
+  directly — there is deliberately no REST response model for dead
+  letters, because no dead-letter HTTP endpoints exist.
+- `app/services/redelivery.py`: new `list_dead_letters_for_project`
+  (project + optional state + clamped limit) and
+  `get_dead_letter_by_job_id` (newest row in any state, for the
+  membership check before requeue); `reconcile_stale_running`
+  accepts the optional `project_id` filter.
+
+Verification (all run on this branch, from main `62967a2`):
+
+- **New tests** `tests/test_mcp_dead_letter.py` (9): list with state
+  filters + bad-state validation; non-member 404; REVIEWER may list
+  but may not requeue/reconcile (`forbidden`); requeue resets the
+  job to QUEUED with attempts 0 and leaves the row REQUEUED; second
+  requeue 404; never-dead-lettered job 404; reconcile dry-run then
+  apply; reconcile never touches another project's stale jobs.
+  `tests/test_mcp_server.py` EXPECTED_TOOLS updated to the 31 names.
+- **MCP + worker suites together: 56 passed** (dead-letter, server,
+  members, HTTP, redelivery, redis).
+- **Full suite: 194 passed, 1 skipped, 2 warnings** (baseline 185 +
+  9 new; the 2 warnings are the pre-existing SAWarning + starlette
+  deprecation). No regression.
+- **Live smoke** (`/tmp/gde-r15-live-smoke.py`, dev DB + real Redis
+  6379, real stdio transport via the `custom.gde` connector client):
+  **14/14 PASS.** A batch job was driven to dead-letter the real
+  way (worker run raises 3 times, zero backoff), then list →
+  requeue → list (DEAD empty, REQUEUED shows the row) → second
+  requeue 404 → reconcile dry-run `would_retry` → apply `retry` →
+  REVIEWER list works, requeue/reconcile `forbidden`. The connector
+  allowlist + `tools.json` were refreshed to 31 tools alongside
+  (outside the repo).
+- `docs/MCP.md`: tool table 28 → 31, inventory 31 / 4 / 2, a
+  dead-letter invariant (manual-only), and the stale "no Redis
+  worker yet" limitation corrected. `ROADMAP.md` §1 R1.5 marked
+  "MCP DONE" with the API/UI scope explicitly NOT built.
+- **Rebase to main `2080b42` + verification — 30 Nov 2026:** rebased
+  cleanly except 4 conflicts (`app/mcp/server.py`, `docs/MCP.md`,
+  `IMPLEMENTATION_REPORT.md`, `tests/test_mcp_server.py` — all
+  resolved keeping both sides). The 3 tools now use the P7 form
+  (`@mcp.tool(meta=tool_meta(...))`, named `_session(...)`) and are
+  registered in `app/mcp/tool_versions.py` (47 → 50 tools); the two
+  write tools joined `WRITE_TOOLS` (31 → 33); the P6 inventory and
+  P7 version tests were updated to the new counts (50 / 33 / 17).
+  **Full suite: 323 passed, 1 skipped, 2 warnings, 0 failed**
+  (baseline main 314 + 9 new). **Live smoke re-run with the
+  reconstructed script
+  (`~/workspace/gde-smoke/gde-r15-live-smoke.py` — the /tmp original
+  was lost in a VM replacement): 14/14 PASS.** The dead-letter drive
+  uses a corrupt `target_revision_id` in the job row, so the real
+  worker genuinely raises 3 times (zero backoff) — no monkeypatching.
+  One script bug found and fixed: child processes must get
+  `DATABASE_URL` verbatim from `.env`; converting it to plain
+  `postgresql://` makes SQLAlchemy default to the psycopg2 driver,
+  which is not installed (uvicorn would not come up). The connector
+  was refreshed to 50 tools alongside (tools.json + ALLOWED_TOOLS).
+- **Rebase to main `8ee5460` (PR #5 merged) + verification — 30 Nov
+  2026:** one conflict only (`IMPLEMENTATION_REPORT.md` anchor —
+  the R1.1 addendum now sits there; R1.5's addendum placed after it).
+  The VM was replaced a 4th time that day mid-verification
+  (Postgres/Redis gone — the first full-suite run on the rebased tree
+  errored 330 times on DB connection, no code failure); infra was
+  restored with the usual recipe (archive.ubuntu.com mirror,
+  PG 16.2 + Redis, restore DB, alembic head `f6a7b8c9d0e1`, seed).
+  **Full suite on the rebased tree: 329 passed, 1 skipped,
+  2 warnings, 0 failed** (baseline main 320 + 9 new). **Live smoke
+  re-run on the rebased tree: 14/14 PASS** — the claim-first worker
+  (R1.1) claims the corrupt job, crashes it 3× into the dead
+  letter, and the MCP requeue/reconcile paths still behave exactly
+  as specified.
+
+Limitations:
+
+- No priority (R1.2): within a project the dead-letter list is
+  newest-first only.
+- The dead-letter row is the only audit trail for a requeue; the
+  job's own audit log carries the `JOB_RESUMED` event (PR #3).
+- `redis_available` in the requeue response is a point-in-time
+  check, not a guarantee a worker picks the job up.
 ## Addendum — M1: batch generation via MCP — 29 Nov 2026 (branch `mcp/batch-generation`)
 
 > Addendum ini hanya menambah; isi laporan Fase 0–5 dan addendum di

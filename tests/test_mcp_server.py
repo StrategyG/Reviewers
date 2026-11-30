@@ -53,14 +53,15 @@ EXPECTED_TOOLS = {
     "list_findings", "mark_ready_for_export",
     "submit_review", "decide_review", "create_waiver",
     "create_export", "get_export", "upload_export_to_drive", "get_job",
+    # R1.5-MCP: dead-letter tools (47 -> 50).
+    "list_dead_letters", "requeue_dead_letter", "reconcile_stale_running",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).
     "create_agent_token", "list_agent_tokens", "revoke_agent_token",
     "rotate_agent_token",
     # P7: tool versioning (46 -> 47).
-    "get_tool_versions",
-}
+    "get_tool_versions",}
 
 EXPECTED_RESOURCE_TEMPLATES = {
     "gde://projects/{project_id}",

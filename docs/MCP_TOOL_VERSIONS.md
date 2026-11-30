@@ -24,7 +24,7 @@ client was built against.
 
 ## Baseline
 
-`1.0.0` is stamped on all 47 tools when P7 landed (PR #23).
+`1.0.0` is stamped on all 50 tools (47 at P7, PR #25, + 3 dead-letter tools in R1.5-MCP, PR #6).
 `MCP_TOOL_VERSION` in `app/mcp/tool_versions.py` is that baseline.
 New tools start at the current baseline version.
 

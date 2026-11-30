@@ -242,7 +242,8 @@ def reconcile_retries(*, client=None) -> int:
 
 
 def reconcile_stale_running(*, older_than_minutes: int | None = None,
-                            apply: bool = False, client=None) -> list[dict]:
+                            apply: bool = False, client=None,
+                            project_id: uuid.UUID | None = None) -> list[dict]:
     """Find RUNNING jobs untouched for longer than the threshold —
     presumed orphaned by a worker that died mid-run (their Redis
     payload is already consumed, so nothing will ever requeue them).
@@ -252,8 +253,11 @@ def reconcile_stale_running(*, older_than_minutes: int | None = None,
     worker failure (retry with backoff, or dead-letter when its
     attempts are exhausted). Never run automatically: a
     legitimately long-running batch must not be double-run.
-    Returns one dict per stale job (job_id, worker_attempts,
-    minutes_stale, outcome or "would_retry"/"would_dead_letter").
+    ``project_id`` scopes the search to one project (the MCP tool
+    passes the project it checked membership for; the CLI leaves it
+    unset and sees everything). Returns one dict per stale job
+    (job_id, worker_attempts, minutes_stale, outcome or
+    "would_retry"/"would_dead_letter").
     """
     threshold = older_than_minutes if older_than_minutes is not None \
         else settings.worker_stale_running_minutes
@@ -261,11 +265,14 @@ def reconcile_stale_running(*, older_than_minutes: int | None = None,
     found: list[dict] = []
     try:
         with SessionLocal() as db:
+            conditions = [
+                GenerationJob.status == GenerationJobStatus.RUNNING,
+                GenerationJob.updated_at < cutoff,
+            ]
+            if project_id is not None:
+                conditions.append(GenerationJob.project_id == project_id)
             jobs = list(db.execute(
-                select(GenerationJob).where(
-                    GenerationJob.status == GenerationJobStatus.RUNNING,
-                    GenerationJob.updated_at < cutoff,
-                )
+                select(GenerationJob).where(*conditions)
             ).scalars().all())
             for job in jobs:
                 minutes = (datetime.now(timezone.utc) - (job.updated_at or job.created_at)).total_seconds() / 60
@@ -300,6 +307,42 @@ def list_dead_letters() -> list[DeadLetterJob]:
         return list(db.execute(
             select(DeadLetterJob).order_by(DeadLetterJob.failed_at.desc())
         ).scalars().all())
+
+
+def list_dead_letters_for_project(db, *, project_id: uuid.UUID,
+                                  state: DeadLetterState | None = None,
+                                  limit: int = 10) -> list[DeadLetterJob]:
+    """Dead-letter rows of one project, newest first (``failed_at``
+    desc). ``state`` filters to DEAD or REQUEUED rows; None returns
+    both. ``limit`` is clamped to 1–100. The caller passes its own
+    session (the MCP tool) so the rows stay attached for
+    serialization; the caller commits nothing here (read-only)."""
+    limit = max(1, min(int(limit), 100))
+    conditions = [DeadLetterJob.project_id == project_id]
+    if state is not None:
+        conditions.append(DeadLetterJob.state == state)
+    return list(db.execute(
+        select(DeadLetterJob).where(*conditions)
+        .order_by(DeadLetterJob.failed_at.desc())
+        .limit(limit)
+    ).scalars().all())
+
+
+def get_dead_letter_by_job_id(db, *, job_id: uuid.UUID) -> DeadLetterJob:
+    """Newest dead-letter row for a job, in any state (DEAD or
+    REQUEUED). Raises NotFoundError when the job was never
+    dead-lettered. The caller passes its own session so it can check
+    project membership on the row before acting on it (the MCP
+    requeue tool); the state check itself stays in
+    ``requeue_dead_letter``."""
+    row = db.execute(
+        select(DeadLetterJob).where(
+            DeadLetterJob.job_id == job_id,
+        ).order_by(DeadLetterJob.failed_at.desc())
+    ).scalars().first()
+    if row is None:
+        raise NotFoundError(f"no dead-letter row for job {job_id}")
+    return row
 
 
 def requeue_dead_letter(job_id: uuid.UUID, *, client=None) -> GenerationJob:
