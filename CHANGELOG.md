@@ -6,7 +6,7 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-## 1.0.0 — P7/P8 (PR #23, 30 Nov 2026)
+## 1.0.0 — P7/P8 (PR #25, 30 Nov 2026)
 
 - **P7 — tool versioning (baseline).** All 47 MCP tools stamped
   `1.0.0` (`stable`) in their `meta.tool_version`; new read-only

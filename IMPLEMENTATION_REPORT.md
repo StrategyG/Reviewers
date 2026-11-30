@@ -1960,8 +1960,8 @@ job CI `docker` (runner GitHub punya Docker + internet langsung).
   kompatibel, MAJOR + satu rilis `deprecated` dulu untuk breaking,
   changelog wajib), cara client pin, matriks kompatibilitas.
 - `CHANGELOG.md` (baru): entri 1.0.0 (P7+P8). Nomor PR di
-  CHANGELOG ("PR #23") harus dikonfirmasi saat PR dibuat — bila
-  nomornya berbeda, perbaiki sebelum merge.
+  CHANGELOG menyebut "PR #25" (dikoreksi 30 Nov 2026 setelah PR
+  dibuat — awalnya tertulis #23).
 
 **P8 — deployment + recovery.**
 - `Dockerfile` (baru): python:3.12-slim, non-root `gde`,
