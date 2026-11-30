@@ -51,7 +51,8 @@ Status is evidence-driven; roadmap/documentation alone never proves implementati
 15. B14 reliability/operations.
 16. B15 evaluation/benchmark.
 17. B16 deployment and production approval.
-18. B18 Visual Storyboard & Start/End Keyframe Editor.
+18. B17 UACE/UUAB implementation and site qualification.
+19. B18 Visual Storyboard & Start/End Keyframe Editor.
 
 ## Production gate
 GO only when mandatory requirement coverage is evidenced; isolation/security controls are tested; task recovery and reliability meet thresholds; providers are bounded and audited; asset and release integrity are verified; benchmarks are reproducible; operator/migration/rollback documentation exists; and an explicit release approval is recorded. Otherwise status is NO-GO, BLOCKED, PARTIAL or NOT VERIFIED.
