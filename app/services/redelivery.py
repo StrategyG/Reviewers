@@ -176,6 +176,74 @@ def _record_failure(db, *, job: GenerationJob, error: Exception | str,
     return "dead_letter"
 
 
+def record_sync_retry(db, *, job: GenerationJob, attempt: int,
+                      delay_seconds: float, error: Exception | str,
+                      reset_status: bool = True) -> str:
+    """Record one sync-path failure for ``job`` (R1.4).
+
+    The same bookkeeping as the retry branch of ``_record_failure``,
+    minus the Redis ``schedule_retry``: the sync fallback has no queue
+    — the caller (the sync thread) sleeps ``delay_seconds`` itself and
+    re-invokes the job body in-process. Returns ``"retry"`` or
+    ``"terminal"`` (job is no longer RUNNING / RETRY_QUEUED — it was
+    cancelled, paused or finished mid-run — so the retry must NOT
+    resurrect it; the next attempt then sees the terminal/paused row
+    and ends). Caller commits.
+
+    ``reset_status=False`` keeps the job RUNNING (status, error and
+    ``next_retry_at`` are still recorded): single jobs are never
+    claimed by the worker, so parking one as RETRY_QUEUED would strand
+    it — nothing would ever promote it back.
+    """
+    if job.status not in (GenerationJobStatus.RUNNING,
+                          GenerationJobStatus.RETRY_QUEUED):
+        return "terminal"
+    now = _utcnow()
+    if isinstance(error, Exception):
+        job.error_code = "worker_error"
+        job.error_message = f"{type(error).__name__}: {error}"
+    else:
+        job.error_code = "worker_error"
+        job.error_message = error
+    if reset_status:
+        job.status = GenerationJobStatus.RETRY_QUEUED
+    job.next_retry_at = now + timedelta(seconds=delay_seconds)
+    job.finished_at = None
+    _audit(db, event_type=AuditEventType.JOB_RETRIED, job=job, detail={
+        "attempt": attempt,
+        "max_attempts": settings.worker_max_attempts,
+        "retry_in_seconds": delay_seconds,
+        "next_retry_at": job.next_retry_at.isoformat(),
+        "error": job.error_message,
+    })
+    db.flush()
+    return "retry"
+
+
+def dead_letter_job_now(db, *, job: GenerationJob,
+                        error: Exception | str) -> DeadLetterJob | None:
+    """Dead-letter ``job`` immediately (R1.4 sync path).
+
+    The sync fallback has no Redis queue, so on the last attempt there
+    is nothing to schedule a retry through — the job is dead-lettered
+    directly, with the same row + ``WORKER_ATTEMPTS_EXHAUSTED`` code +
+    ``JOB_DEAD_LETTERED`` audit the worker path produces. Returns the
+    row, or None when the job is already terminal or PAUSED (a paused
+    job is an operator decision, never a failure). Caller commits.
+    """
+    if job.status in (GenerationJobStatus.SUCCEEDED, GenerationJobStatus.FAILED,
+                      GenerationJobStatus.CANCELLED, GenerationJobStatus.PAUSED):
+        return None
+    now = _utcnow()
+    row = _dead_letter(db, job=job, error=error, now=now)
+    _audit(db, event_type=AuditEventType.JOB_DEAD_LETTERED, job=job, detail={
+        "attempts": job.worker_attempts,
+        "dead_letter_id": str(row.id),
+        "error": job.error_message,
+    })
+    return row
+
+
 def handle_worker_failure(job_id: uuid.UUID, error: Exception | str,
                           *, client=None) -> str:
     """Handle an unexpected worker-side exception for ``job_id``.

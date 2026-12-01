@@ -73,8 +73,9 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, style as style_service, template_service
+from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, redelivery, style as style_service, template_service
 from app.services.context_service import assemble_context
+from app.services.sync_redelivery import execute_sync_with_redelivery
 
 logger = logging.getLogger(__name__)
 
@@ -729,13 +730,85 @@ def _fail_stuck_job(db: Session, *, job_id: uuid.UUID, error: Exception) -> None
     logger.exception("background sync run of job %s failed", job_id)
 
 
+def _sync_dead_letter(job_id: uuid.UUID, exc: Exception) -> None:
+    """Dead-letter a sync-path job from its thread (R1.4).
+
+    Own session (the thread's may be broken after the exception); a
+    cancelled / paused / terminal job is never dead-lettered. The
+    dead-letter row + ``WORKER_ATTEMPTS_EXHAUSTED`` code +
+    ``JOB_DEAD_LETTERED`` audit match the worker path exactly.
+    """
+    with SessionLocal() as fresh:
+        job = fresh.get(GenerationJob, job_id)
+        if job is None:
+            return
+        row = redelivery.dead_letter_job_now(fresh, job=job, error=exc)
+        if row is None:
+            return
+        fresh.commit()
+        job_events.publish_job_event("job.dead_lettered", job)
+
+
+def _clear_stale_sync_error(db: Session, job_id: uuid.UUID) -> None:
+    """Clear retry error fields after a sync-path job succeeds (R1.4).
+
+    ``record_sync_retry`` stamps error_code/error_message on the
+    failed attempt; the success paths never clear them, so a job that
+    fails once and then succeeds would keep a stale ``worker_error``
+    on its SUCCEEDED row. A SUCCEEDED job must not carry an error.
+    """
+    job = db.get(GenerationJob, job_id)
+    if job is None or job.status != GenerationJobStatus.SUCCEEDED:
+        return
+    if (job.error_code is None and job.error_message is None
+            and job.next_retry_at is None):
+        return
+    job.error_code = None
+    job.error_message = None
+    job.next_retry_at = None
+    db.commit()
+
+
 def _run_batch_job_thread(job_id: uuid.UUID) -> None:
     """Thread entry for a guarded BATCH sync run: own session, the
     exact worker entry point (``run_batch_job``) — pause / resume /
-    checkpoint semantics are identical to the worker's."""
+    checkpoint semantics are identical to the worker's. R1.4: the run
+    gets the same retry / dead-letter semantics as the Redis path —
+    an unexpected exception retries in-process
+    (``worker_max_attempts``, ``worker_backoff_seconds``) instead of
+    failing the job at once, and exhausts into the dead-letter table
+    directly (there is no Redis queue to schedule a retry through on
+    the sync path). A job cancelled / paused mid-run is never
+    resurrected by a retry or dead-lettered. Any exception escaping
+    the wrapper marks the job FAILED (never leaves it RUNNING)."""
     db = SessionLocal()
     try:
-        run_batch_job(db, job_id=job_id)
+        def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+            # The session may be broken after the exception: roll
+            # back first, then record the retry (RETRY_QUEUED +
+            # next_retry_at + JOB_RETRIED audit) so the next attempt
+            # can claim the job again.
+            db.rollback()
+            job = db.get(GenerationJob, job_id)
+            if job is None:
+                return
+            redelivery.record_sync_retry(
+                db, job=job, attempt=attempt, delay_seconds=delay, error=exc)
+            db.commit()
+
+        def _on_dead_letter(dead_job_id: uuid.UUID, attempts: int,
+                            exc: Exception) -> None:
+            _sync_dead_letter(dead_job_id, exc)
+
+        execute_sync_with_redelivery(
+            lambda: run_batch_job(db, job_id=job_id),
+            job_id=str(job_id),
+            max_attempts=settings.worker_max_attempts,
+            backoff_seconds=settings.worker_backoff,
+            on_retry=_on_retry,
+            on_dead_letter=_on_dead_letter,
+        )
+        _clear_stale_sync_error(db, job_id)
     except Exception as exc:  # noqa: BLE001 - a stuck RUNNING job is worse
         _fail_stuck_job(db, job_id=job_id, error=exc)
     finally:
@@ -745,57 +818,92 @@ def _run_batch_job_thread(job_id: uuid.UUID) -> None:
 def _run_single_job_thread(job_id: uuid.UUID) -> None:
     """Thread entry for a guarded SINGLE sync run: own session, the
     job row is the whole call (mode / instruction / pins live in the
-    row + parameters, like the worker reconstructs a batch job)."""
+    row + parameters, like the worker reconstructs a batch job).
+    R1.4: same retry / dead-letter semantics as the batch sync path —
+    an unexpected exception retries in-process and exhausts into the
+    dead-letter table. One difference from batches: the job stays
+    RUNNING across retries (``reset_status=False``) — a single job is
+    never claimed by the worker, so parking it as RETRY_QUEUED would
+    strand it. Any exception escaping the wrapper marks the job
+    FAILED (never leaves it RUNNING)."""
     db = SessionLocal()
     try:
-        job = db.get(GenerationJob, job_id)
-        if job is None:
-            return
-        plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
-        project = db.get(Project, job.project_id)
-        actor = db.get(User, job.created_by_id)
-        if plan is None or project is None or actor is None:
-            job.status = GenerationJobStatus.FAILED
-            job.error_code = "worker_error"
-            job.error_message = "single job's plan, project, or creator no longer exists"
-            job.finished_at = _utcnow()
+        def _attempt() -> None:
+            job = db.get(GenerationJob, job_id)
+            if job is None:
+                return
+            plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
+            project = db.get(Project, job.project_id)
+            actor = db.get(User, job.created_by_id)
+            if plan is None or project is None or actor is None:
+                job.status = GenerationJobStatus.FAILED
+                job.error_code = "worker_error"
+                job.error_message = "single job's plan, project, or creator no longer exists"
+                job.finished_at = _utcnow()
+                db.commit()
+                job_events.publish_terminal_event(job)
+                return
+            node = next((n for n in plan.nodes if n.node_id == job.node_ids[0]), None)
+            if node is None:
+                job.status = GenerationJobStatus.FAILED
+                job.error_code = "worker_error"
+                job.error_message = "single job's plan node no longer exists"
+                job.finished_at = _utcnow()
+                db.commit()
+                job_events.publish_terminal_event(job)
+                return
+            params = job.parameters or {}
+            # The exact project state the creation call saw (stored in
+            # parameters by _create_single_job); the plan-status
+            # reconstruction is only a fallback for rows written before
+            # this field existed.
+            try:
+                previous_state = ProjectState(params["previous_state"])
+            except (KeyError, ValueError):
+                previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
+                                  else ProjectState.PLAN_DRAFT)
+            _run_single_job(
+                db, job=job, project=project, plan=plan, node=node, actor=actor,
+                mode=job.mode, engine=job.engine, provider_name=job.provider_name,
+                instruction=job.instruction,
+                section=params.get("section"), target_format=params.get("target_format"),
+                target_revision_id=uuid.UUID(params["target_revision_id"])
+                if params.get("target_revision_id") else None,
+                template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
+                template_version=params.get("template_version"),
+                schema_id=uuid.UUID(params["schema_id"]) if params.get("schema_id") else None,
+                schema_version=params.get("schema_version"),
+                allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
+                style=params.get("style"), provider_feedback=params.get("provider_feedback"),
+                previous_state=previous_state,
+            )
+
+        def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
+            # Roll back the broken session first, then record the
+            # retry (error + next_retry_at + JOB_RETRIED audit) while
+            # keeping the job RUNNING — nothing else runs singles.
+            db.rollback()
+            job = db.get(GenerationJob, job_id)
+            if job is None:
+                return
+            redelivery.record_sync_retry(
+                db, job=job, attempt=attempt, delay_seconds=delay, error=exc,
+                reset_status=False)
             db.commit()
-            job_events.publish_terminal_event(job)
-            return
-        node = next((n for n in plan.nodes if n.node_id == job.node_ids[0]), None)
-        if node is None:
-            job.status = GenerationJobStatus.FAILED
-            job.error_code = "worker_error"
-            job.error_message = "single job's plan node no longer exists"
-            job.finished_at = _utcnow()
-            db.commit()
-            job_events.publish_terminal_event(job)
-            return
-        params = job.parameters or {}
-        # The exact project state the creation call saw (stored in
-        # parameters by _create_single_job); the plan-status
-        # reconstruction is only a fallback for rows written before
-        # this field existed.
-        try:
-            previous_state = ProjectState(params["previous_state"])
-        except (KeyError, ValueError):
-            previous_state = (ProjectState.PLAN_APPROVED if plan.status == PlanStatus.APPROVED
-                              else ProjectState.PLAN_DRAFT)
-        _run_single_job(
-            db, job=job, project=project, plan=plan, node=node, actor=actor,
-            mode=job.mode, engine=job.engine, provider_name=job.provider_name,
-            instruction=job.instruction,
-            section=params.get("section"), target_format=params.get("target_format"),
-            target_revision_id=uuid.UUID(params["target_revision_id"])
-            if params.get("target_revision_id") else None,
-            template_id=uuid.UUID(params["template_id"]) if params.get("template_id") else None,
-            template_version=params.get("template_version"),
-            schema_id=uuid.UUID(params["schema_id"]) if params.get("schema_id") else None,
-            schema_version=params.get("schema_version"),
-            allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
-            style=params.get("style"), provider_feedback=params.get("provider_feedback"),
-            previous_state=previous_state,
+
+        def _on_dead_letter(dead_job_id: uuid.UUID, attempts: int,
+                            exc: Exception) -> None:
+            _sync_dead_letter(dead_job_id, exc)
+
+        execute_sync_with_redelivery(
+            _attempt,
+            job_id=str(job_id),
+            max_attempts=settings.worker_max_attempts,
+            backoff_seconds=settings.worker_backoff,
+            on_retry=_on_retry,
+            on_dead_letter=_on_dead_letter,
         )
+        _clear_stale_sync_error(db, job_id)
     except Exception as exc:  # noqa: BLE001 - see _run_batch_job_thread
         _fail_stuck_job(db, job_id=job_id, error=exc)
     finally:

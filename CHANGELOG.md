@@ -6,6 +6,23 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R1.4+R5 — sync-path redelivery + governance (PR #24, wired).**
+  Seven new tools at `1.0.0` (`stable`): `get_finding_analytics`,
+  `get_approval_latency`, `export_audit_trail` (read),
+  `get_template_lifecycle`, `get_template_migration_guide` (read),
+  `deprecate_template_version`, `retire_template_version` (write;
+  `WRITE_TOOLS` 35 → 37; 60 tools total). R1.4: the in-process sync
+  fallback now retries like the Redis path (`worker_max_attempts`,
+  `worker_backoff_seconds`) and dead-letters directly on exhaustion
+  (no Redis queue on the sync path); cancelled/paused jobs are never
+  resurrected; single jobs stay RUNNING across retries (the worker
+  never claims singles). R5.1 suggestions are advisory-only; R5.2
+  escalations never auto-approve; R5.3 is the first read surface over
+  the audit log; R5.4 lifecycle state is durable in the new
+  `template_lifecycle` table (Alembic `59eec2d58166`) because the
+  in-memory registry cannot survive across MCP stdio calls. No
+  breaking changes — every other tool keeps its name and signature.
+
 - **R1.6/R1.8 — worker watchdog + bulk job operations (PR #23, wired).**
   One new tool at `1.0.0` (`stable`): `bulk_job_action` (write,
   `WRITE_TOOLS` 34 → 35; 53 tools total). The worker starts a

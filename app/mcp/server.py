@@ -87,12 +87,14 @@ from app.mcp.serialize import (
     waiver_to_dict,
 )
 from app.models.agent_token import AgentToken
+from app.models.audit import AuditEvent
 from app.models.document import Document, DocumentRevision
 from app.models.export import ExportPackage
 from app.models.job import GenerationJob
 from app.models.plan import DocumentNode, DocumentPlan
 from app.models.project import Project, ProjectMember
-from app.models.review import Review
+from app.models.review import Review, Waiver
+from app.models.template import Template
 from app.models.user import User
 from app.models.validation import ValidationFinding, ValidationRun
 from app.schemas.brief import BriefContent
@@ -106,6 +108,7 @@ from app.services import (
     export_service,
     generation_service,
     glossary_service,
+    governance_service,
     job_queue,
     plan_service,
     project_service,
@@ -114,6 +117,8 @@ from app.services import (
     review_service,
     self_validation,
     source_service,
+    template_lifecycle_service,
+    template_service,
     validation_service,
 )
 
@@ -299,7 +304,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (53 tools, 35 write + 18 read).
+# against EXPECTED_TOOLS (60 tools, 37 write + 23 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -308,6 +313,7 @@ WRITE_TOOLS = frozenset({
     "create_document", "generate_document", "revise_document",
     "generate_batch", "generate_long_document", "resume_job",
     "requeue_dead_letter", "reconcile_stale_running", "bulk_job_action",
+    "deprecate_template_version", "retire_template_version",
     "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
@@ -1677,6 +1683,232 @@ def bulk_job_action(
         db.commit()
         return {**report.to_dict(), "project_id": str(project.id),
                 "redis_available": job_queue.queue_available()}
+
+
+# ---------------------------------------------------------------------------
+# R1.4+R5: governance — finding analytics, approval latency, audit
+# export, template lifecycle
+# ---------------------------------------------------------------------------
+
+def _template_for(db: Session, user, template_id: str,
+                  allowed_roles=None) -> Template:
+    """Load a template the MCP user may access (404 for unknown or
+    unreadable). Project-scoped templates additionally require
+    project membership with ``allowed_roles``; global templates are
+    shared infrastructure — any authenticated MCP user may read or
+    change them, and every change is audited with the actor."""
+    template = template_service.get_template(
+        db, template_id=_uuid(template_id, "template_id"), caller=user)
+    if template.project_id is not None:
+        require_membership(db, project_id=template.project_id, user=user,
+                           allowed_roles=allowed_roles)
+    return template
+
+
+@mcp.tool(meta=tool_meta("get_finding_analytics"))
+def get_finding_analytics(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    recurrence_threshold: Annotated[int, Field(description="A rule/section is suggested when its finding or waiver count reaches this (default 2).")] = 2,
+) -> dict:
+    """Aggregate recurring validation findings and waivers into
+    advisory template-improvement suggestions (any member).
+
+    Suggestions are STRICTLY advisory (``advisory_only=true``,
+    ``auto_applied=false``): a human decides whether and how to apply
+    them as a template revision. A rule/section is suggested when its
+    finding count OR its waiver count reaches
+    ``recurrence_threshold``. Waivers map to rules by scope: RULE ->
+    the waived rule, FINDING -> the finding's rule, DOCUMENT -> the
+    whole document (counted under rule ``UNKNOWN``).
+    """
+    with _session("get_finding_analytics") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        findings = db.execute(select(ValidationFinding).where(
+            ValidationFinding.project_id == project.id)
+        ).scalars().all()
+        finding_dicts = [
+            {"rule_id": f.rule_id, "section": f.section} for f in findings
+        ]
+        waiver_dicts = []
+        for w in db.execute(select(Waiver).where(
+                Waiver.project_id == project.id)).scalars().all():
+            if w.scope_type == WaiverScopeType.RULE:
+                waiver_dicts.append({
+                    "rule_id": w.scope_rule_id or "UNKNOWN",
+                    "section": "general"})
+            elif w.scope_type == WaiverScopeType.FINDING:
+                f = (db.get(ValidationFinding, w.scope_finding_id)
+                     if w.scope_finding_id else None)
+                waiver_dicts.append({
+                    "rule_id": f.rule_id if f else "UNKNOWN",
+                    "section": f.section if f else "general"})
+            else:  # DOCUMENT scope covers the whole document.
+                waiver_dicts.append({"rule_id": "UNKNOWN", "section": "general"})
+        return {"project_id": str(project.id),
+                **governance_service.analyze_findings_and_waivers(
+                    finding_dicts, waiver_dicts,
+                    recurrence_threshold=recurrence_threshold)}
+
+
+@mcp.tool(meta=tool_meta("get_approval_latency"))
+def get_approval_latency(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    sla_hours: Annotated[float, Field(description="Hours a review may stay pending before it is escalated (default 48).")] = 48.0,
+) -> dict:
+    """Time-in-review per document, with SLA escalations (any member).
+
+    Reviews pending longer than ``sla_hours`` are escalated to the
+    project owner (``escalated_to_owner_id``). Escalation NEVER
+    auto-approves: it only notifies — the review still waits for a
+    human decision. Submitted time is the review's ``created_at``.
+    """
+    with _session("get_approval_latency") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        reviews = db.execute(select(Review).where(
+            Review.project_id == project.id
+        ).order_by(Review.created_at)).scalars().all()
+        review_dicts = [{
+            "document_id": str(r.document_id),
+            "project_id": str(r.project_id),
+            "owner_id": str(project.created_by_id),
+            "status": r.status.value,
+            "submitted_at": r.created_at.isoformat(),
+            "decided_at": r.decided_at.isoformat() if r.decided_at else None,
+        } for r in reviews]
+        return {"project_id": str(project.id),
+                **governance_service.compute_approval_latency(
+                    review_dicts, sla_hours=sla_hours)}
+
+
+@mcp.tool(meta=tool_meta("export_audit_trail"))
+def export_audit_trail(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    format: Annotated[str, Field(description="Export format: 'json' or 'csv' (default 'json').")] = "json",
+) -> dict:
+    """Export the project's full audit trail in one call (any member).
+
+    The first read surface over the audit log (R5.3): every
+    ``AuditEvent`` for the project, oldest first, as formatted JSON
+    or RFC-4180 CSV. The response carries the export text plus
+    ``event_count`` so callers can check completeness at a glance.
+    """
+    with _session("export_audit_trail") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        events = db.execute(select(AuditEvent).where(
+            AuditEvent.project_id == project.id
+        ).order_by(AuditEvent.created_at)).scalars().all()
+        event_dicts = [{
+            "event_id": str(e.id),
+            "timestamp": e.created_at.isoformat(),
+            "event_type": e.event_type.value,
+            "actor_id": str(e.user_id) if e.user_id else None,
+            "entity_type": e.entity_type,
+            "entity_id": e.entity_id,
+            "detail": e.detail or {},
+        } for e in events]
+        fmt = (format or "json").strip().lower()
+        if fmt == "csv":
+            export = governance_service.export_audit_trail_csv(event_dicts)
+        elif fmt == "json":
+            export = governance_service.export_audit_trail_json(
+                str(project.id), event_dicts)
+        else:
+            raise ValueError("format must be 'json' or 'csv'")
+        return {"project_id": str(project.id), "format": fmt,
+                "event_count": len(event_dicts), "export": export}
+
+
+@mcp.tool(meta=tool_meta("get_template_lifecycle"))
+def get_template_lifecycle(
+    template_id: Annotated[str, Field(description="Template UUID.")],
+) -> dict:
+    """List every revision of a template with its lifecycle state
+    (any member of the template's project; any authenticated user
+    for a global template).
+
+    A revision with no stored record is ACTIVE. Lifecycle state is
+    durable (stored in ``template_lifecycle``), not in-memory — it
+    survives across MCP calls and server restarts.
+    """
+    with _session("get_template_lifecycle") as (db, user):
+        template = _template_for(db, user, template_id,
+                                 allowed_roles=READ_ROLES)
+        versions = template_lifecycle_service.list_lifecycle(
+            db, template_id=template.id)
+        return {"template_id": str(template.id), "versions": versions}
+
+
+@mcp.tool(meta=tool_meta("deprecate_template_version"))
+def deprecate_template_version(
+    template_id: Annotated[str, Field(description="Template UUID.")],
+    version: Annotated[int, Field(description="Revision number to deprecate (integer, e.g. 1).")],
+    replaced_by_version: Annotated[int, Field(description="Revision number that replaces this one (must exist).")],
+    migration_guide: Annotated[str, Field(description="How to move to the replacement (mandatory — stored and returned by get_template_migration_guide).")],
+) -> dict:
+    """Deprecate one template revision: ACTIVE -> DEPRECATED
+    (OWNER/ADMIN/EDITOR of the template's project; any authenticated
+    MCP user for a global template).
+
+    Requires the revision AND the replacement revision to exist, and
+    a non-empty migration guide. The change is audited as
+    ``template.deprecated`` with the actor recorded. A deprecated
+    revision can still be read — it only signals that new documents
+    should use the replacement; retirement is a separate step.
+    """
+    with _session("deprecate_template_version") as (db, user):
+        template = _template_for(db, user, template_id,
+                                 allowed_roles=WRITE_ROLES)
+        record = template_lifecycle_service.deprecate_template_version(
+            db, template_id=template.id,
+            version=version, replaced_by_version=replaced_by_version,
+            migration_guide=migration_guide, actor_id=user.id,
+        )
+        db.commit()
+        return {"template_id": str(template.id), **record}
+
+
+@mcp.tool(meta=tool_meta("retire_template_version"))
+def retire_template_version(
+    template_id: Annotated[str, Field(description="Template UUID.")],
+    version: Annotated[int, Field(description="Revision number to retire (integer, e.g. 1). Must already be DEPRECATED.")],
+) -> dict:
+    """Retire one template revision: DEPRECATED -> RETIRED
+    (OWNER/ADMIN/EDITOR of the template's project; any authenticated
+    MCP user for a global template).
+
+    A revision that was never deprecated cannot be retired — deprecate
+    it first, with a replacement version and a migration guide. The
+    change is audited as ``template.retired`` with the actor recorded.
+    """
+    with _session("retire_template_version") as (db, user):
+        template = _template_for(db, user, template_id,
+                                 allowed_roles=WRITE_ROLES)
+        record = template_lifecycle_service.retire_template_version(
+            db, template_id=template.id,
+            version=version, actor_id=user.id,
+        )
+        db.commit()
+        return {"template_id": str(template.id), **record}
+
+
+@mcp.tool(meta=tool_meta("get_template_migration_guide"))
+def get_template_migration_guide(
+    template_id: Annotated[str, Field(description="Template UUID.")],
+    version: Annotated[int, Field(description="Revision number (integer, e.g. 1).")],
+) -> dict:
+    """Get the lifecycle record for one template revision
+    (any member of the template's project; any authenticated user
+    for a global template): its state (ACTIVE / DEPRECATED /
+    RETIRED), the replacement version, and the migration guide when
+    the revision was deprecated.
+    """
+    with _session("get_template_migration_guide") as (db, user):
+        template = _template_for(db, user, template_id,
+                                 allowed_roles=READ_ROLES)
+        record = template_lifecycle_service.get_migration_guide(
+            db, template_id=template.id,
+            version=version)
+        return {"template_id": str(template.id), **record}
 
 
 # ---------------------------------------------------------------------------

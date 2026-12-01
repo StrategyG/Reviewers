@@ -13,11 +13,11 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from app.domain.enums import TemplateScope
+from app.domain.enums import TemplateLifecycleState, TemplateScope
 from app.infra.db.session import Base
 
 
@@ -83,6 +83,47 @@ class TemplateRevision(Base):
 
     template: Mapped["Template"] = relationship(
         "Template", back_populates="revisions", foreign_keys=[template_id]
+    )
+
+
+class TemplateLifecycle(Base):
+    """Lifecycle state of one template revision (R5.4).
+
+    One row per (template_id, version); a revision with NO row is
+    ACTIVE. The row is the durable store for the
+    ``TemplateLifecycleRegistry`` rules in
+    ``app/services/governance_service.py`` — the registry itself is
+    in-memory and cannot survive across MCP stdio calls, so the
+    service hydrates a registry from these rows, applies the
+    transition, and persists the result here.
+    """
+
+    __tablename__ = "template_lifecycle"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    template_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("templates.id"), nullable=False
+    )
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    state: Mapped[TemplateLifecycleState] = mapped_column(
+        Enum(TemplateLifecycleState, name="template_lifecycle_state"),
+        nullable=False, default=TemplateLifecycleState.ACTIVE,
+    )
+    replaced_by_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    migration_guide: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=True
+    )
+    created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        # One lifecycle record per revision.
+        UniqueConstraint("template_id", "version", name="uq_template_lifecycle_template_version"),
+        # Named exactly as the Alembic migration creates it
+        # (59eec2d58166): `alembic check` fails if the model and the
+        # migration disagree on this index.
+        Index("ix_template_lifecycle_template", "template_id"),
     )
 
 

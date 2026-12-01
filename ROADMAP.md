@@ -64,7 +64,10 @@ Goal: the worker runs unattended, safely, under load.
   (topological order). A node's failure blocks only its dependents and
   reports exactly what is blocked and why.
 - **R1.4 Sync-path redelivery.** The in-process fallback gets the same
-  retry/dead-letter semantics as the Redis path.
+  retry/dead-letter semantics as the Redis path. **Status: MCP DONE** —
+  branch `roadmap/r1-4-r5-governance` (evidence:
+  `IMPLEMENTATION_REPORT.md` addendum R1.4+R5; 9 wiring tests +
+  6 service tests; live smoke `gde-r1-4-r5-live-smoke.py`).
 - **R1.5 Dead-letter API + MCP + UI.** List/requeue via API, MCP tools,
   and the frontend. Requeue stays manual.
   **Status: MCP DONE** — branch `mcp/dead-letter-tools` (evidence:
@@ -228,13 +231,13 @@ Goal: the engine gets better from its own history, under human control.
 
 - **R5.1 Finding/waiver analytics.** Recurring findings and waivers are
   aggregated; the engine proposes template or rule improvements
-  (advisory — a human applies them as a new template revision).
+  (advisory — a human applies them as a new template revision). **Status: MCP DONE** — branch `roadmap/r1-4-r5-governance` (evidence: `IMPLEMENTATION_REPORT.md` addendum R1.4+R5). Suggestions are advisory-only; R2.3 stays open for the apply side.
 - **R5.2 Approval-latency metrics + escalation.** Time-in-review per
-  document; stale approvals escalate to the project owner.
+  document; stale approvals escalate to the project owner. **Status: MCP DONE** — branch `roadmap/r1-4-r5-governance` (evidence: `IMPLEMENTATION_REPORT.md` addendum R1.4+R5). Escalations never auto-approve.
 - **R5.3 Audit export.** One-click export of a project's full audit
-  trail (JSON/CSV) for compliance.
+  trail (JSON/CSV) for compliance. **Status: MCP DONE** — branch `roadmap/r1-4-r5-governance` (evidence: `IMPLEMENTATION_REPORT.md` addendum R1.4+R5).
 - **R5.4 Template lifecycle.** Versioning policy, deprecation flow, and
-  migration guidance when a template is superseded.
+  migration guidance when a template is superseded. **Status: MCP DONE** — branch `roadmap/r1-4-r5-governance` (evidence: `IMPLEMENTATION_REPORT.md` addendum R1.4+R5). State is durable in `template_lifecycle` (the in-memory registry cannot survive MCP stdio calls).
 
 Dependencies: R5.1 needs the validation-run persistence (done, Item B)
 and R2.3.
