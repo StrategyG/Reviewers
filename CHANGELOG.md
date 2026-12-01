@@ -24,6 +24,23 @@ here, in the same PR as the change. See
   25-generation-call budget, both fail-closed. Resumable via a state
   file; every step audited. Template engine by default; live-provider
   behaviour stays NOT_VERIFIED.
+- **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR #30, merged 2 Des 2026).**
+  New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
+  `OpenAICompatibleAdapter` speaks OpenAI Chat Completions
+  (`POST {base_url}/chat/completions`, `Authorization: Bearer`) against any
+  vendor or local server (OpenAI, DeepSeek, Groq, OpenRouter, Together,
+  Mistral, Ollama / vLLM / LM Studio). New settings `OPENAI_COMPAT_API_KEY`
+  + `OPENAI_COMPAT_BASE_URL` (default `https://api.openai.com/v1`); the
+  model comes from `AI_MODEL` — there is deliberately no universal default
+  model, and a missing key/model/base URL raises `ProviderNotConfiguredError`
+  (never a fallback to template or mock). Parameter mapping: `temperature`,
+  `top_p`, `max_tokens`, `response_format` passthrough; `usage` /
+  request id / `finish_reason` normalized like the Gemini adapter; 429/5xx
+  transient, 400/401/403/404 non-transient, timeout 120 s, max retries 2.
+  `capabilities` reports `structured_output=True` (response_format
+  passthrough is implemented; whether a server honors it is the server's
+  contract) and unknown token limits (`None`). The Gemini adapter is
+  untouched. No new MCP tools (66 total), no migration, no breaking changes.
 
 - **R2.5 — batch generation orchestration / revision tasks (PR #29, wired).**
   Two new tools at `1.0.0` (`stable`): `list_revision_tasks` (read),

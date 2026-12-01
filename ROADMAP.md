@@ -39,7 +39,7 @@ engine; authority stays with the human.
 |---|---|
 | MVP (Fase 0–5) | Done, `main` @ `62967a2`: project → brief → sources → approved plan → generated documents → validation → revision → human approval → immutable ZIP export |
 | MCP | Done: stdio + streamable-HTTP transport, 28 tools, per-request JWT auth |
-| Provider | Done (stub-tested): Gemini adapter + provider semantic review. Live verification pending — needs a user-approved API key |
+| Provider | Done (stub-tested): Gemini adapter + generic OpenAI-compatible adapter (Fase 1 / G-1, PR pending) + provider semantic review. Live verification pending — needs a user-approved API key + endpoint (any OpenAI-compatible vendor, not only Gemini) |
 | Worker (Item A) | Done: Redis LIST queue, Postgres checkpoint store, in-process fallback |
 | Plan validation persistence (Item B) | Done: `PlanValidationRun` / `PlanValidationFinding`, Alembic head `c4d5e6f7a8b9` |
 | Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
@@ -138,8 +138,8 @@ with evidence when it cannot.
   must agree (against the glossary's canonical value and against
   every sibling document). The provider semantic check itself is
   still advisory only (layer E, `NOT_VERIFIED`).
-- **R2.3 Template-change impact. Status: MCP DONE** — branch
-  `worker/r2-3-template-impact` (draft PR #28, pending merge).
+- **R2.3 Template-change impact. Status: MCP DONE** — merged PR #28
+  (main `93bef31`).
   When a template revision lands, the engine autonomously
   re-validates every document built on it. Regressions are flagged
   per document with the failing rule. (M6's per-call style surface
@@ -157,18 +157,34 @@ with evidence when it cannot.
   is also done in the same PR: a per-call `style` object
   (`tone` formal/plain/concise, `heading_depth` 1–3) on the four
   generation tools, recorded in `provenance["style"]`.
-- **R2.5 Batch generation orchestration. Status: MCP DONE** — branch
-  `worker/r2-5-batch-orchestration` (draft PR #29, pending merge). `generate-batch`
+- **R2.5 Batch generation orchestration. Status: MCP DONE** — merged
+  PR #29 (main `2b4bc0c`). `generate-batch`
   runs nodes in dependency order (R1.3 DAG driver), tolerates partial
   failure — a node that fails terminally becomes a persistent, audited
   revision task (OPEN) and the rest proceed; a later run that generates
   the node successfully auto-resolves its task — and `get_job_dag`
   reports the per-node outcome table including the revision task per
   failed node. (Evidence: `IMPLEMENTATION_REPORT.md` addendum R2.5.)
+- **Fase 1 / G-1 Universal provider. Status: MCP DONE (stub-tested,
+  merged PR #30 `1c5cc51`)** — generic `openai_compatible` adapter
+  (`AI_PROVIDER=openai_compatible` + `OPENAI_COMPAT_BASE_URL` +
+  `OPENAI_COMPAT_API_KEY` + `AI_MODEL`; OpenAI Chat Completions
+  format — any vendor or local server; no universal default model).
+  User decision 2 Des 2026: the API does not have to be Gemini.
+  Acceptance: adapter + registry wiring + 22 MockTransport tests +
+  live smoke 11/11 against a local OpenAI-compatible stub server.
+  Live vendor verification is still open (needs a user-chosen
+  endpoint + key via Secure Vault + spend approval). Dependencies:
+  none beyond the existing provider contract (spec §7). Invariants
+  touched: none — provider selection stays server config; approval
+  gates and the no-mock-content rule are unchanged. (Evidence:
+  `IMPLEMENTATION_REPORT.md` addendum G-1.)
 
-Gate: R2.1–R2.4 need live provider verification (a real Gemini call,
-which needs a user-approved API key and cost approval) before any of
-them can be called verified. Until then they are stub-tested only.
+Gate: R2.1–R2.4 need live provider verification (a real provider call
+via the generic OpenAI-compatible adapter — any vendor endpoint,
+which needs a user-approved API key + endpoint and cost approval)
+before any of them can be called verified. Until then they are
+stub-tested only.
 Dependencies: R2.1 needs R1.3 (DAG) for batch runs; R2.3 needs the plan
 validation persistence (done, Item B).
 
@@ -270,8 +286,8 @@ Order: **R1 → R2 → R3/R4 (in parallel, after R1) → R5.**
 
 Rationale: reliable execution first (R1), then the autonomous loop on
 top of it (R2), then operations and agent access (R3/R4), then learning
-from the history all of it produces (R5). Live Gemini verification is a
-gate for R2, not a phase by itself.
+from the history all of it produces (R5). Live provider verification
+(any OpenAI-compatible endpoint) is a gate for R2, not a phase by itself.
 
 ## 8. Verification standard (applies to every item)
 
