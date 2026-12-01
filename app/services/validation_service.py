@@ -276,9 +276,20 @@ def _check_json_against_schema(data, fields: list) -> list[str]:
 def run_validation(
     db: Session, *, document: Document, actor: User,
     revision_id: uuid.UUID | None = None, semantic_mode: str = "advisory",
+    template_revision_id: uuid.UUID | None = None,
 ) -> ValidationRun:
     """Run all deterministic layers (+ heuristic advisory layer E) on
-    one exact revision and persist the run + findings."""
+    one exact revision and persist the run + findings.
+
+    ``template_revision_id`` (R2.3): check the revision against a
+    DIFFERENT template revision than the one it pins — the template
+    content (layer B) and the schema it names (layer A) come from
+    that revision instead. The run still targets the exact document
+    revision; which template version was checked is recorded in
+    ``run.evidence["template_impact"]`` (``checked_version`` vs the
+    revision's ``pinned_version``). Without the override the pinned
+    template is used, exactly as before.
+    """
     if semantic_mode not in ("advisory", "provider"):
         raise ValidationError("semantic_mode must be 'advisory' or 'provider'")
     if semantic_mode == "provider" and not is_provider_configured():
@@ -310,6 +321,17 @@ def run_validation(
             )
         ).scalar_one_or_none()
     template_content: dict = {}
+    # R2.3 override: the checked template comes from the given
+    # revision, not from the pin. The schema follows the override
+    # template's content when it names one; otherwise the pinned
+    # schema still applies (no schema change in this revision).
+    override_trev = None
+    if template_revision_id is not None:
+        override_trev = db.get(TemplateRevision, template_revision_id)
+        if override_trev is None:
+            raise NotFoundError(
+                f"template revision '{template_revision_id}' not found")
+        template_content = override_trev.content or {}
     if revision.template_id is not None:
         trev = db.execute(
             select(TemplateRevision).where(
@@ -317,7 +339,7 @@ def run_validation(
                 TemplateRevision.version == revision.template_version,
             )
         ).scalar_one_or_none()
-        if trev is not None:
+        if trev is not None and override_trev is None:
             template_content = trev.content or {}
     schema_fields: list = []
     if revision.schema_id is not None:
@@ -329,6 +351,26 @@ def run_validation(
         ).scalar_one_or_none()
         if srev is not None:
             schema_fields = srev.fields or []
+    if override_trev is not None:
+        new_schema_id = (override_trev.content or {}).get("schema_id")
+        if new_schema_id is not None:
+            new_schema_version = (override_trev.content or {}).get("schema_version")
+            if new_schema_version is not None:
+                srev = db.execute(
+                    select(SchemaRevision).where(
+                        SchemaRevision.schema_id == new_schema_id,
+                        SchemaRevision.version == new_schema_version,
+                    )
+                ).scalar_one_or_none()
+            else:
+                # No version named: the schema's current (latest) revision.
+                srev = db.execute(
+                    select(SchemaRevision).where(
+                        SchemaRevision.schema_id == new_schema_id
+                    ).order_by(SchemaRevision.version.desc())
+                ).scalars().first()
+            if srev is not None:
+                schema_fields = srev.fields or []
 
     # Siblings: every other document in the project with its current revision.
     siblings = db.execute(
@@ -440,6 +482,17 @@ def run_validation(
         )
     else:
         limitations.append("No AI provider is configured; no model-assisted review was performed.")
+    if override_trev is not None:
+        # R2.3: this run checked the revision against a NEWER template
+        # revision than the one it pins — say so plainly in the record,
+        # or a later reader mistakes the findings for a pin check.
+        limitations.append(
+            "Checked against template revision "
+            f"v{override_trev.version} (the revision pins "
+            f"v{revision.template_version}); layer B and the schema "
+            "part of layer A use the new template, the other layers "
+            "are template-independent."
+        )
     run = ValidationRun(
         project_id=document.project_id, document_id=document.id,
         target_revision_id=revision.id, target_revision_version=revision.version,
@@ -452,6 +505,11 @@ def run_validation(
             "blocking_fail": has_blocking_fail,
             **({"provider_name": provider_info["provider_name"],
                 "model_name": provider_info["model_name"]} if provider_info else {}),
+            **({"template_impact": {
+                "template_id": str(override_trev.template_id),
+                "checked_version": override_trev.version,
+                "pinned_version": revision.template_version,
+            }} if override_trev is not None else {}),
         },
         limitations=limitations,
         created_by_id=actor.id,
@@ -485,7 +543,12 @@ def run_validation(
         entity_id=str(run.id),
         detail={"document_id": str(document.id), "revision_id": str(revision.id),
                 "revision_version": revision.version, "status": status.value,
-                "summary": counts, "semantic_mode": semantic_mode},
+                "summary": counts, "semantic_mode": semantic_mode,
+                **({"template_impact": {
+                    "template_id": str(override_trev.template_id),
+                    "checked_version": override_trev.version,
+                    "pinned_version": revision.template_version,
+                }} if override_trev is not None else {})},
     )
     return run
 

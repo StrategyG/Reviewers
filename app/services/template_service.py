@@ -11,6 +11,7 @@ existing document (see generation_service + the Fase 3 tests).
 
 from __future__ import annotations
 
+import logging
 import uuid
 
 from sqlalchemy import select
@@ -23,6 +24,8 @@ from app.models.template import SchemaDefinition, SchemaRevision, Template, Temp
 from app.models.user import User
 from app.models.workspace import Workspace
 from app.services import audit_service
+
+logger = logging.getLogger(__name__)
 
 # --- Seeded built-in templates (also inserted by the Fase 3 migration
 # and by app/scripts/seed_templates.py; kept here as the single source
@@ -184,6 +187,20 @@ def create_template_revision(db: Session, *, template: Template, actor: User, co
            detail={"name": template.name, "version": version})
     db.commit()
     db.refresh(revision)
+    # R2.3: a new revision autonomously re-validates every document
+    # built on the template (one async impact job per affected
+    # project; sync fallback when the queue is down). Fail-safe: a
+    # broken impact path must never fail the revision creation
+    # itself — the revision is already committed here.
+    try:
+        from app.services import template_impact
+
+        template_impact.enqueue_impact_jobs(
+            db, template=template, template_revision=revision, actor=actor)
+    except Exception:
+        logger.exception(
+            "template-impact enqueue failed for template %s v%s",
+            template.id, version)
     return revision
 
 

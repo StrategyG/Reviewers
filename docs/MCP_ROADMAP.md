@@ -7,10 +7,11 @@ server itself to be **safe to run in production**. It extends
 autonomy) with the MCP-specific detail; it does not replace it. Where
 the two disagree, `ROADMAP.md` wins and this file is fixed to match.
 
-Status (updated 30 Nov 2026, main `4af4bd2`): **M1–M7, P1–P8, and R1.5-MCP
-are DONE and merged** (see §1 for the PR and verification numbers of each).
-Still open: **M8** (progress + cancellation) only. Live provider
-verification is still **NOT_VERIFIED**.
+Status (updated 1 Des 2026, main `53deca35`): **M1–M8, P1–P8, R1.5-MCP,
+R1.2+R1.3, R1.4+R5, R1.6/R1.8 and R2.3 are DONE** (see §1 for the PR and
+verification numbers of each). M8 merged in PR #18 (`a0f47ac`); R2.3 is
+wired in draft PR #TBD, pending merge. Live provider verification is
+still **NOT_VERIFIED**.
 Every item was built in its own branch + draft PR, verified per §5, and
 merged only with the user's explicit approval, like every other change
 in this repo.
@@ -81,7 +82,7 @@ Production-readiness gaps (see also `docs/MCP.md` "Limitations"):
 | Gap | Status |
 |---|---|
 | Streamable-HTTP session manager is in-memory, single-process; no shared session store | **Done** — P1+P2 (PR #9, adapted): RedisEventStore (Streams, Last-Event-ID replay) + stateful SSE sessions; two MCP processes serve the same client session. |
-| Per-tool timeouts / cancellation | **Done (timeouts)** — P3 (PR #22, merge `b9738ee`, adapted: async-first + 120 s sync timeout + pre-flight budget check). Suite 301 passed; live smoke 23/23. Cancellation is M8 — still open. |
+| Per-tool timeouts / cancellation | **Done (timeouts)** — P3 (PR #22, merge `b9738ee`, adapted: async-first + 120 s sync timeout + pre-flight budget check). Suite 301 passed; live smoke 23/23. Cancellation is M8 — Done, PR #18 (merge `a0f47ac`). |
 | Rate limiting / quotas (calls, tokens) | **Done** — P4 (PR #13, merge `7dfa8ac`, adapted): shared Redis token bucket (600 calls/h/user, 1200/h/project) + per-project daily provider-token budget, hard stop `rate_limited`. Suite 228 passed; live smoke 32/32. |
 | Health, metrics, logs for MCP | **Done** — P5 (PR #13): `/health` extended + `GET /metrics` (Prometheus) + JSON logs + `x-request-id` carried into the audit trail. |
 | Agent credentials (scoped tokens, rotation) | **Done** — P6 (PR #22): `AgentToken` model, `gde_` secrets (SHA-256 hash only), read/write scopes, 4 token tools, 31 write tools enforced. |
@@ -143,7 +144,7 @@ through MCP alone, and a human reviews exact revisions.
   change impact) for the template side.
   **Status: Done — PR #17 (merge `dd3f707`), style module in 4
   generation tools; suite 267 passed; live smoke 34/34. R2.3
-  (template-change impact) still open.**
+  (template-change impact) wired in draft PR #TBD (pending merge).**
 - **M7 Provider drafting feedback (R2.4).** The provider semantic
   review becomes a drafting input: findings from
   `run_validation(semantic_mode="provider")` feed the next
@@ -159,7 +160,8 @@ through MCP alone, and a human reviews exact revisions.
   DRAFT, never partially released. Acceptance: cancel mid-batch,
   then `get_job` shows `CANCELLED` and no export contains the
   unfinished documents. Depends on: P2 (notifications), M1.
-  **Status: Open — not started. (P2 and M1 are done.)**
+  **Status: Done — PR #18 (merge `a0f47ac`), 52 tools, suite 346
+  passed; live smoke 16/16.**
 
 ## 3. Track B — Production readiness
 
@@ -261,7 +263,9 @@ running it safely; neither track waits for the other to finish.
    discipline that declares the server production-ready.
 
 All 8 steps done as of 30 Nov 2026 (main `21cec73`). R1.5-MCP also done
-(PR #6, merge `4af4bd2`). Remaining work in this roadmap: **M8** only.
+(PR #6, merge `4af4bd2`). Remaining work in this roadmap: merging the
+R2.3 draft PR (#TBD, pending the user's explicit approval) and live
+provider verification (NOT_VERIFIED).
 
 M4/M5 also depend on their R2 counterparts (R2.1/R2.2); if R2
 slips, M4/M5 slip with it — they are not re-implemented inside

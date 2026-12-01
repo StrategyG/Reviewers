@@ -2852,3 +2852,220 @@ the branch (62 tools). Full suite on the branch: **387 passed,
 - ROADMAP.md menandai R1.2 + R1.3 "**Status: MCP DONE**" — didukung
   angka suite + smoke di atas.
 - Tidak ada migrasi baru di #21 (alembic head tetap `59eec2d58166`).
+
+## Addendum — R2.3 template-change impact wiring (PR #TBD, 1 Des 2026)
+
+Branch `worker/r2-3-template-impact` dari main `53deca35` (post-#27).
+Desain disetujui user 1 Des 2026 22:24 WIB (via options widget):
+**OTOMATIS + MANUAL** — revisi template baru otomatis mengantrekan
+job re-validasi async (fan-out satu job per proyek yang terdampak),
+plus 2 tool MCP baru untuk pemicu manual + laporan dampak. Roadmap
+(ROADMAP.md §R2.3): "When a template revision lands, the engine
+autonomously re-validates every document built on it. Regressions
+are flagged per document with the failing rule."
+
+**Baseline audit (terverifikasi dari kode main sebelum wiring).**
+Pinning di `DocumentRevision` (`template_id` + `template_version`);
+`Template`/`TemplateRevision`/`TemplateLifecycle` di
+`app/models/template.py` (revisi immutable, version+1;
+`current_revision_id` menunjuk revisi terbaru).
+`TemplateRevision.content`: sections, front_matter_required,
+formatting, output_formats, schema_id/schema_version,
+validation_rules. Tidak ada tool MCP yang membuat revisi template
+(pembuatan lewat service/HTTP/seed — satu-satunya pemanggil
+`create_template_revision` di app adalah
+`app/api/v1/templates.py:151`). `ValidationRun`
+(`app/models/validation.py:37`): target_revision_id/version,
+ruleset_version, semantic_mode, status, summary, evidence (JSONB),
+limitations; findings terikat ke run. Layer B (`_layer_b`) memakai
+template_content: `front_matter_required` → VAL-FRONT-MATTER,
+`required_tables` → VAL-DATA-BLOCK, `formatting.max_length_chars` →
+VAL-LENGTH; required sections datang dari plan node (bukan
+template). Template seed `GENERAL_REPORT_TEMPLATE`
+(`app/services/template_service.py:31`): 14 field
+front_matter_required — v2 yang menambah field required (mis.
+"reviewer") memicu VAL-FRONT-MATTER; v2 yang hanya mengubah
+instruction kompatibel. `GenerationJob` (`app/models/job.py`):
+items JSONB, parameters JSONB, context_log, error_code/message,
+attempts/worker_attempts; TIDAK ada kolom result generik.
+`GenerationJobKind` hanya SINGLE, BATCH (`app/domain/enums.py:85`).
+Worker: `app/worker.py process_next` → `generation_service.run_batch_job`;
+queue `app/services/job_queue.py`
+(`enqueue_job(job_id, project_id=None, priority=None, client=None)`).
+`run_validation` (`app/services/validation_service.py:276`):
+provider mode tanpa provider → `ProviderNotConfiguredError`;
+provider failure raise SEBELUM run dipersist (no fake findings).
+`build_dag_report(items, plan)`: plan=None → node tanpa dependensi
+(tidak crash), tapi `get_job_dag` tetap menolak job impact secara
+eksplisit.
+
+**Implementasi (tanpa migrasi, tanpa enum/tabel baru).**
+- `app/services/template_impact.py` (BARU): `TEMPLATE_IMPACT_KEY =
+  "template_impact"`; `is_template_impact_job()`;
+  `discover_affected_documents()` (dokumen yang revisi TERKINI-nya
+  mem-pin template itu, versi berapa pun, urut document_id);
+  `create_impact_jobs()` (fan-out SATU job BATCH per proyek
+  terdampak; job: kind=BATCH, `plan_id=None`, `node_ids` = id
+  dokumen, `items` per dokumen {document_id, revision_id,
+  revision_version, status PENDING, validation_run_id,
+  validation_status, failing_rules, error, attempts},
+  `parameters["template_impact"]` = {template_id,
+  template_version, template_revision_id, semantic_mode,
+  previous_state}; audit GENERATION_STARTED; project → GENERATING;
+  enqueue dengan `priority_for_job`; gagal enqueue → sync fallback
+  via `generation_service._run_batch_sync_guarded`);
+  `enqueue_impact_jobs()` (jalur otomatis, selalu advisory);
+  `run_impact_job()` (driver: cek pause/cancel DI ANTARA dokumen —
+  pelajaran deadlock PR #21; checkpoint commit per dokumen; item
+  SUCCEEDED bila validasi jalan meski run FAIL — regresi = run FAIL
+  + `failing_rules` terisi; item FAILED hanya bila validasi tak bisa
+  jalan; job SUCCEEDED bila semua item tervalidasi, FAILED
+  `template_impact_partial_failure` bila ada item FAILED; pulihkan
+  project state; M8 hooks via lazy import); `impact_report()`
+  (bentuk baca `get_template_impact`); `get_impact_job()` (gate:
+  tolak job non-impact dengan ValidationError jelas).
+- `app/services/validation_service.py` — override `run_validation`:
+  parameter baru `template_revision_id` (opsional). Bila diisi,
+  layer B memakai `content` revisi template baru + schema dari
+  `content.schema_id`/`schema_version` revisi itu (tanpa versi →
+  revisi schema terbaru; tanpa schema → schema pin tetap). Versi
+  yang dicek dicatat di `run.evidence["template_impact"] =
+  {template_id, checked_version, pinned_version}` + satu baris
+  `limitations` + audit detail. Tanpa override, perilaku lama
+  (template pin) tidak berubah.
+- `app/services/template_service.py` — auto-enqueue:
+  `create_template_revision` memanggil
+  `template_impact.enqueue_impact_jobs()` SETELAH commit + refresh,
+  dibungkus try/except fail-safe (log + lanjut, revisi tidak pernah
+  gagal karena jalur impact rusak). Logger ditambahkan (file ini
+  sebelumnya tanpa logger). `create_template` (v1) TIDAK memanggil
+  `create_template_revision` — seed tidak memicu auto-enqueue.
+- `app/services/priority_queue.py`: `priority_for_job` memeriksa
+  marker `template_impact` DULU → BATCH, sebelum aturan bentuk (job
+  impact 1 dokumen tidak boleh jatuh ke PLAN_GENERATION). Semua
+  situs enqueue sudah memakai `priority_for_job`, jadi resume
+  (bulk_job_service) + retry promotion
+  (`redelivery.resolve_job_priority` → delegasi ke
+  `priority_for_job`) ikut benar otomatis.
+- `app/services/generation_service.py`: `run_batch_job` memeriksa
+  marker DULU setelah claim, sebelum cek plan (job impact tanpa
+  plan tidak lagi FAILED `worker_error`) → dispatch ke
+  `template_impact.run_impact_job`. `resume_job`: plan None kini
+  hanya error bila job BUKAN impact — resume impact job jalan via
+  `run_batch_job` → dispatch marker → hanya item PENDING/FAILED
+  dicek ulang.
+- `app/mcp/server.py`: import `template_impact`,
+  `is_provider_configured` (dari `app.infra.providers.registry`),
+  `ValidationError`; `WRITE_TOOLS` +=
+  `revalidate_template_documents` (64 tool, 38 write + 26 read);
+  `get_job_dag` menolak job impact dengan ValidationError jelas
+  ("has no plan DAG; use get_template_impact"); 2 tool baru:
+  `revalidate_template_documents(template_id,
+  template_version?=latest, semantic_mode?="advisory")` (WRITE_ROLES
+  via `_template_for`; validasi semantic_mode; provider tanpa
+  provider terkonfigurasi → ToolError `[provider_not_configured]`;
+  mengembalikan {template_id, template_version, semantic_mode,
+  total_affected, affected_by_project, job_ids, jobs[]}) dan
+  `get_template_impact(job_id)` (READ_ROLES via membership proyek
+  job + rate limit; tolak job non-impact; mengembalikan job +
+  `impact_report`).
+- `app/mcp/tool_versions.py`: 2 entri registry
+  (`revalidate_template_documents`, `get_template_impact`, 1.0.0/stable).
+
+**Keputusan desain (beserta alasan).**
+- Satu job per proyek, bukan satu job global: antrean per proyek
+  (R1.2) — template GLOBAL bisa menyentuh banyak proyek; fan-out
+  per proyek menjaga fairness round-robin worker dan membuat
+  resume/pause per proyek independen.
+- Regresi = temuan, bukan kegagalan job: job SUCCEEDED bila semua
+  dokumen tervalidasi (meski run FAIL). Kalau job FAILED tiap ada
+  regresi, satu revisi template yang merusak banyak dokumen akan
+  menenggelamkan sinyal (job FAILED tanpa rincian per dokumen) dan
+  memicu redelivery yang tidak berguna — re-validasi yang sama akan
+  gagal lagi.
+- Marker di `parameters`, bukan kolom/enum baru: tanpa migrasi;
+  `GenerationJobKind` tetap SINGLE/BATCH; dispatch + tier + resume
+  semuanya membaca marker yang sama.
+- Override validasi via parameter, bukan duplikasi layer B: satu
+  jalur validasi, template content yang dipakai saja yang
+  diganti — perilaku tanpa override identik dengan sebelumnya.
+- Auto-enqueue fail-safe (try/except di `create_template_revision`):
+  revisi template adalah operasi pengguna yang harus berhasil
+  walau jalur impact rusak; kegagalan enqueue jatuh ke sync
+  fallback, kegagalan sync dicatat, revisi tetap tersimpan.
+
+**Kegagalan yang ditemui dan diperbaiki (selama penulisan tes).**
+- Tes awal mengambil job SINGLE dari `_generate` sebagai job impact
+  (query "job pertama proyek") → `KeyError: 'failing_rules'`.
+  Perbaikan: helper `_impact_job_id()` memilih job bermarker
+  `template_impact` secara eksplisit.
+- Objek ORM yang dipakai setelah session ditutup → 8 tes
+  `DetachedInstanceError` (commit di `create_impact_jobs`
+  meng-expire atribut). Perbaikan: tangkap id di dalam session,
+  baca ulang via `_job_row`, atau asersi di dalam session.
+- Asersi eksak `failing_rules == ["VAL-FRONT-MATTER"]` gagal:
+  fixture template-generated sudah gagal `VAL-PLACEHOLDER` di
+  baseline v1 (kontennya membawa token placeholder). Bukan cacat
+  implementasi — asersi diubah ke membership + tes kompatibilitas
+  membandingkan himpunan FAIL vs baseline.
+- `pytest.MonkeyPatch.context()` dipakai tanpa `with` →
+  `AttributeError`. Perbaikan: pakai sebagai context manager.
+- Asumsi bentuk return tool MCP di tes wiring salah (`jobs[].id`,
+  `report.job`/`report.impact_report`) — bentuk sebenarnya
+  `jobs[].job_id` dan laporan diratakan ke top-level. Tes
+  disesuaikan dengan implementasi (bukan sebaliknya — bentuk itu
+  sudah konsisten dengan `get_job`/`get_job_dag`).
+- Tidak ada kegagalan implementasi yang ditemukan tes: driver,
+  fan-out, tier, resume, dan pause bekerja pada percobaan pertama
+  setelah tes mengambil job yang benar.
+
+**Verifikasi.**
+- Tes baru 18: `tests/test_r2_3_template_impact.py` (12 —
+  discovery, override → VAL-FRONT-MATTER / tanpa temuan bila
+  kompatibel, auto-enqueue fan-out per proyek tier BATCH, zero
+  affected, sync fallback tanpa antrean, tier 1-dokumen, driver
+  end-to-end + kegagalan item terisolasi + resume + pause di batas
+  antar-dokumen) + `tests/test_mcp_r2_3_wiring.py` (6 — 2 tool
+  end-to-end incl. reviewer read, zero affected, argument/provider
+  errors, `get_template_impact` menolak job non-impact,
+  `get_job_dag` menolak job impact, inventaris 64).
+  Inventaris diperbarui: `tests/test_mcp_server.py`
+  (EXPECTED_TOOLS + 2 nama), `tests/test_mcp_p6.py` (62→64,
+  write 37→38, read 25→26), `tests/test_mcp_tool_versions.py`
+  (3× 62→64).
+- Full suite cabang: **405 passed, 1 skipped, 0 failed (527,96
+  dtk)** = 387 main + 18 tes baru, tanpa regresi.
+- Live smoke baru `~/workspace/gde-smoke/gde-r2-3-live-smoke.py`:
+  **15/15 checks passed** (uvicorn nyata port 8135 + Redis/Postgres
+  nyata + worker `--once` nyata + stdio via konektor `custom.gde`):
+  list-tools 64 (2 tool baru 1.0.0/stable); 2 dokumen pin template
+  PROJECT v1; v2 (field "reviewer") auto-enqueue 1 job BATCH QUEUED
+  (marker benar, depths batch=1); worker menjalankannya ke SUCCEEDED
+  dengan 2 item regressed VAL-FRONT-MATTER; `get_template_impact`
+  cocok; manual revalidate → job kedua, SUCCEEDED, laporan sama;
+  `get_job_dag` menolak ("no plan DAG"); zero affected → 0 job;
+  Redis down → v3 (field "auditor") sync fallback SUCCEEDED
+  langsung + laporan v3. Redis dipulihkan (PONG).
+- Konektor `custom.gde`: 2 tool ditambahkan ke ALLOWED_TOOLS di
+  `bin/client.py`; `tools.json` di-refresh dari list-tools live
+  cabang (**64 tool**); CONNECTOR.md diperbarui (64 tool, main
+  `53deca35`).
+- Dokumen dalam PR: `docs/MCP.md` (tabel tool + section R2.3),
+  `docs/MCP_TOOL_VERSIONS.md` (baseline 64), `CHANGELOG.md` (entry
+  Unreleased R2.3), `ROADMAP.md` (R2.3 → "**Status: MCP DONE**"),
+  `docs/MCP_ROADMAP.md` (sinkronisasi status: M8 DONE — file ini
+  masih menulis "Still open: M8 only" per 30 Nov, padahal M8 merge
+  PR #18 `a0f47ac` — dan R2.3 DONE).
+
+### Yang masih terbuka
+
+- **PR #TBD DRAFT (belum di-merge — merge hanya atas perintah
+  eksplisit user):** nomor PR + head SHA + CI diisi setelah push.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
+- R3.5 multi-host; `docker compose up` stack penuh belum pernah
+  dicoba (RAM bebas ~490 MB, risiko OOM; build image TERBUKTI di CI).
+- PR #2 "Spec v2 universal document mcp" (milik user) — tidak pernah
+  disentuh.
+- ROADMAP.md menandai R2.3 "**Status: MCP DONE**" — didukung angka
+  suite + smoke di atas.
+- Tidak ada migrasi baru di #TBD (alembic head tetap `59eec2d58166`).

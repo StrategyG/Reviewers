@@ -138,11 +138,12 @@ with evidence when it cannot.
   must agree (against the glossary's canonical value and against
   every sibling document). The provider semantic check itself is
   still advisory only (layer E, `NOT_VERIFIED`).
-- **R2.3 Template-change impact.** When a template revision lands, the
-  engine autonomously re-validates every document built on it.
-  Regressions are flagged per document with the failing rule.
-  (Still open — M6's per-call style surface does not depend on it;
-  see the M6 note in `docs/MCP.md`.)
+- **R2.3 Template-change impact. Status: MCP DONE** — branch
+  `worker/r2-3-template-impact` (draft PR #TBD, pending merge).
+  When a template revision lands, the engine autonomously
+  re-validates every document built on it. Regressions are flagged
+  per document with the failing rule. (M6's per-call style surface
+  does not depend on it; see the M6 note in `docs/MCP.md`.)
 - **R2.4 Provider semantic review, first pass — MCP DONE (29 Nov 2026, PR draft pending).**
   Provider review runs as an advisory reviewer; its findings are
   advisory (`NOT_VERIFIED` by default). Human review still gates

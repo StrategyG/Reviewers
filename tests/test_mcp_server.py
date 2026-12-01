@@ -65,6 +65,8 @@ EXPECTED_TOOLS = {
     "retire_template_version", "get_template_migration_guide",
     # R1.2+R1.3: priority queues + Job DAG (60 -> 62): 2 read.
     "get_priority_queue_depths", "get_job_dag",
+    # R2.3: template-change impact (62 -> 64): 1 write + 1 read.
+    "revalidate_template_documents", "get_template_impact",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).

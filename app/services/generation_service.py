@@ -1509,6 +1509,12 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
         # stands — or None when no such row exists — without touching
         # it. The owning worker, pause, or cancel decides its fate.
         return db.get(GenerationJob, job_id)
+    # R2.3: an impact job has no plan — dispatch on the marker FIRST,
+    # before the plan check below would fail it as plan-less.
+    if (job.parameters or {}).get("template_impact"):
+        from app.services import template_impact
+
+        return template_impact.run_impact_job(db, job=job)
     plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
     project = db.get(Project, job.project_id)
     actor = db.get(User, job.created_by_id)
@@ -2215,7 +2221,10 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
             "(worker requeue command), not via resume"
         )
     plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
-    if plan is None:
+    # R2.3: an impact job has no plan by design — the marker is its
+    # whole work description. Only a plan-less NON-impact job is an
+    # error (a plan that vanished after the job was created).
+    if plan is None and not (job.parameters or {}).get("template_impact"):
         raise NotFoundError("the batch job's plan no longer exists")
     project = db.get(Project, job.project_id)
     job.finished_at = None

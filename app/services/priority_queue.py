@@ -118,10 +118,17 @@ def queue_key_for_priority(project_id: Any, priority: JobPriority) -> str:
 def priority_for_job(job: Any) -> JobPriority:
     """Queue tier for a job row (see module docstring for the mapping).
 
-    SINGLE-kind jobs and one-node BATCH jobs (the async-first single
-    generation) are interactive: PLAN_GENERATION. Multi-node BATCH
-    jobs are bulk work: BATCH. Unknown shapes default to BATCH.
+    R2.3 impact jobs ride BATCH — checked FIRST, before the shape
+    rules: a one-document impact job must not fall into
+    PLAN_GENERATION (its single node is a document, not an
+    interactive single generation). SINGLE-kind jobs and one-node
+    BATCH jobs (the async-first single generation) are interactive:
+    PLAN_GENERATION. Multi-node BATCH jobs are bulk work: BATCH.
+    Unknown shapes default to BATCH.
     """
+    params = getattr(job, "parameters", None) or {}
+    if isinstance(params, dict) and params.get("template_impact"):
+        return JobPriority.BATCH
     kind = getattr(job, "kind", None)
     try:
         kind = kind if isinstance(kind, GenerationJobKind) else GenerationJobKind(str(kind))
