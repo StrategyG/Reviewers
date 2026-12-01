@@ -166,7 +166,7 @@ with evidence when it cannot.
   reports the per-node outcome table including the revision task per
   failed node. (Evidence: `IMPLEMENTATION_REPORT.md` addendum R2.5.)
 - **Fase 1 / G-1 Universal provider. Status: MCP DONE (stub-tested,
-  PR pending)** — generic `openai_compatible` adapter
+  merged PR #30 `1c5cc51`)** — generic `openai_compatible` adapter
   (`AI_PROVIDER=openai_compatible` + `OPENAI_COMPAT_BASE_URL` +
   `OPENAI_COMPAT_API_KEY` + `AI_MODEL`; OpenAI Chat Completions
   format — any vendor or local server; no universal default model).
@@ -226,7 +226,15 @@ Goal: external agents drive GDE autonomously, under the same gates.
   with its own state machine) to hold its project/brief/plan/approval
   records in GDE while executing stages itself. The mapping between
   executor stages and GDE plan nodes is explicit, and the approval gates
-  stay in GDE.
+  stay in GDE. **Status: MCP DONE** — branch
+  `worker/r4-4-control-plane-driver`, PR #31 draft (evidence:
+  `IMPLEMENTATION_REPORT.md` addendum R4.4, `docs/CONTROL_PLANE.md`).
+  Reference driver `app/control_plane/` (CLI `python -m
+  app.control_plane run`) drives brief → plan → generate → revise →
+  validate → review through MCP tools only (17 of 66, allowlist
+  enforced), with the bounded R2.5 revision loop; it stops at the
+  plan-approval and review gates and never approves / decides /
+  waives / releases (G-3 ceiling: DRAFT valid + ready for review).
 - **R4.5 Multi-agent patterns.** Reviewer agent and researcher agent as
   MCP clients; every agent's actions are attributed in the audit log.
 - **MCP hardening (docs/MCP_ROADMAP.md Track B, P1–P8 done).**

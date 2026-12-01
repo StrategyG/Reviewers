@@ -3070,7 +3070,7 @@ eksplisit.
   disentuh.
 - ROADMAP.md menandai R2.3 "**Status: MCP DONE**" — didukung angka
   suite + smoke di atas.
-- Tidak ada migrasi baru di #TBD (alembic head tetap `59eec2d58166`).
+- Tidak ada migrasi baru di #28 (alembic head tetap `59eec2d58166`).
 
 ## Addendum — R2.5 batch generation orchestration / revision tasks (PR #29, 1 Des 2026)
 
@@ -3242,7 +3242,7 @@ revision task, dan kunci `revision_task` di tabel outcome per node.
   satu job yatim run-1 di-enqueue ulang manual + dijalankan sampai
   terminal sebelum smoke ulang.
 
-## Addendum — Fase 1 / G-1 universal provider: generic OpenAI-compatible adapter (PR pending, 2 Des 2026)
+## Addendum — Fase 1 / G-1 universal provider: generic OpenAI-compatible adapter (PR #30, merged 2 Des 2026)
 
 User decision 2 Des 2026 01:40 WIB (approved design 01:46 WIB): the
 API does not have to be Gemini — the provider must be universal.
@@ -3352,3 +3352,175 @@ This PR adds the second built-in production adapter,
   the module constant instead of settings. Fixed in the adapter
   (`base_url=None` → settings) before any live-shaped call ran;
   no real network call was ever made.
+## Addendum — R4.4 GDE as control plane / reference driver (PR #31, draft, 2 Des 2026)
+
+Branch `worker/r4-4-control-plane-driver` dari main `2b4bc0c`
+(post-#29, 66 tool; PR #30 merged ke main `1c5cc51` saat branch ini
+berjalan — `2b4bc0c` tetap parent main baru, tidak perlu rebase;
+cabang kemudian di-merge dengan main `1c5cc51` (merge commit
+`2aed790`, lokal) agar diff PR bersih terhadap main saat ini —
+remote head `ca9b0b0`).
+Roadmap (ROADMAP.md §5 R4.4): "Documented pattern for an external
+autonomous executor to hold its project/brief/plan/approval records
+in GDE while executing stages itself. The mapping between executor
+stages and GDE plan nodes is explicit, and the approval gates stay
+in GDE." Evaluasi otonomi (§G-2): tidak ada driver/pemicu otonom —
+yang dibutuhkan satu executor otonom, entah driver di dalam GDE,
+entah executor eksternal yang memakai GDE sebagai control plane.
+Keputusan user G-3 (2 Des 02:13 WIB, MENGIKAT): plafon otonomi
+TETAP DRAFT valid + siap review.
+
+**Baseline audit (terverifikasi dari kode main sebelum wiring).**
+Rantai lengkap sudah ada lewat MCP (66 tool): `update_brief` →
+`propose_plan` → `approve_plan` (manusia, OWNER/ADMIN) →
+`generate_batch` → `get_job` / `get_job_dag` →
+`list_revision_tasks` → `revise_document` / `run_self_validation`
+→ `submit_review` → `decide_review` (manusia). Yang BELUM ADA:
+driver yang merangkainya. R2.5 (merge `2b4bc0c`) menutup celah
+terakhir: hasil per-node (`get_job_dag` + kunci `revision_task`)
+dan `list_revision_tasks` / `resolve_revision_task`. Worker
+menjalankan batch dari antrean Redis (fallback sinkron tanpa
+Redis). Engine template deterministik (TEMPLATE_DRAFT, tanpa
+provider). Paket autonomous-production-package SUDAH punya
+orkestrator nyata (`tools/orchestrator.py`, 2139 baris, mode
+mock/local, approval gate) tapi NOL integrasi GDE — status jujur
+DOCUMENT READY.
+
+**Keputusan desain (opsi (a) — driver referensi di dalam repo GDE,
+bukan adapter di paket).** Alasan: driver adalah executor
+EKSTERNAL terhadap batas MCP — ia tidak pernah menyentuh service
+layer / DB / HTTP API, hanya MCP tools — sehingga pola R4.4
+terbukti dengan infrastruktur tes + smoke repo sendiri (sesi
+FastMCP in-memory untuk pytest, server stdio nyata + worker nyata
+untuk live smoke). Opsi (b) (adapter di paket) akan membelah
+verifikasi ke dua sistem, butuh instansiasi paket (template penuh
+`[PLACEHOLDER]`), dan meninggalkan PR GDE sebagai dokumen saja.
+Paket tetap kandidat adopsi: `docs/CONTROL_PLANE.md` §8 memetakan
+Gate A–F → node plan sebagai contoh kanonis, dan syarat conformance
+adapter dirumuskan dari driver ini. TIDAK ADA tool MCP baru —
+semua langkah sudah ada; tool tetap 66, `tools.json` + allowlist
+`client.py` tidak berubah.
+
+**Driver (`app/control_plane/`).** `driver.py`:
+`ControlPlaneDriver` + `DriverConfig` + `DriverResult` +
+`run_driver()`; satu-satunya dependensi adalah protokol
+`ControlPlaneClient` (`call_tool(name, arguments) -> dict`).
+`stdio_client.py`: satu sesi MCP stdio persisten ke
+`python -m app.mcp_server` (auth sama seperti konektor
+`custom.gde`: `GDE_MCP_USER_EMAIL`). `__main__.py`: CLI
+`python -m app.control_plane run` (exit 0 = berhenti bersih di
+gate manusia; 1 = butuh perhatian manusia; 2 = usage error).
+Alur: BRIEF → PLAN → [GATE manusia: approve_plan] → GENERATE →
+REVISE → VALIDATE → REVIEW → AWAITING_HUMAN_REVIEW. Pemetaan
+stage ↔ node eksplisit di `result.stage_node_map`.
+
+**Gerbang + batas (fail-closed).** Allowlist 17 tool; `FORBIDDEN_TOOLS`
+19 tool (approve_plan, decide_review, create_waiver,
+mark_ready_for_export, create_export, upload_export_to_drive,
+resolve_revision_task, requeue_dead_letter, resume_job, …) —
+percobaan memanggil di luar allowlist melempar
+`ForbiddenToolError` SEBELUM pemanggilan. Ronde revisi maks 3,
+panggilan generasi maks 25, timeout poll job 300 dtk, iterasi
+self-validation maks 3 (batas tool M4). Temuan memblokir pada
+severity CRITICAL/MAJOR atau run FAIL (ambang yang sama dengan
+`list_blocking_findings`). Dokumen yang tetap memblokir setelah
+repair dilaporkan dengan temuannya dan TIDAK PERNAH disubmit.
+`PAUSED`/`CANCELLED` → BLOCKED (resume/requeue adalah tindakan
+operator). Setiap langkah masuk `result.audit`; state resumable
+(`project_id`, `plan_id`, `status`, `job_ids`) ditulis ke state
+file di setiap terminal return.
+
+**Loop revisi (R2.5).** Per ronde: baca OPEN tasks → bangun
+instruksi revisi dari error task + findings terbaru
+(`list_findings`) → `revise_document` best-effort (dokumen tanpa
+revision — generasinya gagal sebelum membuat revision — dilewati,
+re-run yang memperbaikinya) → `generate_batch(node_ids=[node
+gagal + node BLOCKED olehnya])` → poll → DAG ulang. Node yang
+sukses di run berikutnya auto-resolve task-nya (R2.5); driver
+tidak pernah resolve manual. Ronde habis + OPEN tersisa →
+`NEEDS_HUMAN_REVISION` dengan daftar task eksak (dokumen valid
+tetap disubmit).
+
+**Dua fakta identifier yang menentukan desain (ditemukan saat
+audit, sebelum menulis kode).** (1) Job item dan revision task
+menamai dokumen dengan kode stabil (`DOC-001`); tool dokumen
+butuh UUID baris Document — resolusi via `list_documents`
+(satu-satunya read MCP yang membawa `id` + `document_id` +
+`node_id`). (2) Draf template dari brief yang punya open
+questions SELALU gagal validasi (`VAL-PLACEHOLDER`, MAJOR —
+`[NEEDS_INPUT]` di tiap section) dan `run_self_validation`
+ESCALATED (placeholder tidak ada di `REPAIRABLE_RULES`) — jadi
+itu BUKAN kegagalan driver, melainkan terminal
+`NEEDS_HUMAN_REVISION` yang benar dengan info yang hilang
+disebut eksak; brief LENGKAP (tanpa open questions, semua topik
+section tercakup) menghasilkan draf yang lolos validasi dan
+mencapai review. Kedua perilaku ini dipatok oleh tes integrasi.
+
+**Tes (terverifikasi independen 2 Des 2026 ~02:53 WIB).**
+`tests/test_control_plane_driver.py`: **14/14 lolos (7,25 dtk)** —
+11 unit test atas fake
+client (gate plan DRAFT, allowlist/forbidden disjoint +
+penolakan sebelum pemanggilan, happy path 3 review, ronde
+revisi terbatas lalu eskalasi, node BLOCKED ikut re-run, budget
+generasi, timeout poll, resume dari state file, submit yang
+sudah pending, eskalasi validasi) + 3 tes integrasi atas sesi FastMCP in-memory nyata
+(brief lengkap → human review; BRIEF3 open questions →
+eskalasi VAL-PLACEHOLDER; node N002 gagal (injeksi
+`_generate_one`) → NEEDS_HUMAN_REVISION lalu pulih setelah flag
+mati + task auto-resolve). **Full suite cabang: 434 passed, 1 skipped,
+0 failed (588,12 dtk)** — cabang berbasis main `2b4bc0c` (pra-#30),
+jadi 8 tes lebih sedikit dari main `1c5cc51` (442): 22 tes provider
+PR #30 belum ada di cabang ini, 14 tes driver belum ada di main.
+**Full suite tree gabungan (merge `2aed790`, `1c5cc51` + driver):
+456 passed, 1 skipped, 0 failed (568,14 dtk)** — tepat 442 + 14,
+sesuai harapan. Verifikasi logika driver TANPA pytest
+sudah jalan (`/tmp/r44_driver_logic_check.py`, fake client):
+happy AWAITING_HUMAN_REVIEW 3 review / 1 panggilan generasi;
+gate AWAITING_PLAN_APPROVAL tanpa generate_batch; eskalasi
+NEEDS_HUMAN_REVISION 3 batch / 2 revise / 2 review.
+
+**Tiga temuan verifikasi (sudah diperbaiki di cabang ini, bukan
+di dokumen saja).** (1) `_make_owner` membuat bare `User` tanpa
+personal workspace — `create_project` via MCP gagal `[not_found]
+no workspace found for the caller`, ketiga tes integrasi gagal di
+BRIEF; diperbaiki ke `auth_service.register` (membuat workspace,
+pola `test_mcp_server.py`). (2) Helper `_driver` menduplikasi
+kwarg `poll_timeout_seconds` (TypeError) — diperbaiki agar override
+menang. (3) Asumsi "brief lengkap → validasi PASS" SALAH dalam
+bentuk awalnya: `{**BRIEF3, "open_questions": []}` saja masih
+menghasilkan 8× `[NEEDS_INPUT]` (draf 8 section — 5 template +
+Purpose/Scope/Audience — tak satu pun topiknya disebut di
+free_text/purpose/scope, dan `_section_is_covered` hanya membaca
+nilai field itu) sehingga ketiga dokumen FAIL `VAL-PLACEHOLDER`
+dan driver berakhir `NEEDS_HUMAN_REVISION` — itu perilaku
+fail-closed yang BENAR, bukan bug driver. Perbaikan: `BRIEF_COMPLETE`
+kini memperkaya free_text dengan semua topik section (meniru BRIEF
+smoke); barulah draf lolos validasi dan mencapai review. Komentar
+di file tes dikoreksi sesuai fakta ini.
+
+**Live smoke 17/17 (2 Des 2026 ~02:50 WIB).**
+`~/workspace/gde-smoke/gde-r4-4-live-smoke.py`: driver CLI nyata
+atas server MCP stdio + worker `--once` nyata (template engine,
+tanpa provider): list-tools 66; run 1 → AWAITING_PLAN_APPROVAL
+(exit 0, tanpa job, PLAN 3 node); approve_plan operator via MCP →
+run 2 dengan template poison → NEEDS_HUMAN_REVISION (exit 1),
+2 OPEN tasks (N002, N003, `validation_error` /
+`GEN-DUPLICATE-SECTION`), N001 valid disubmit (1 review), audit
+hanya tool allowlist; perbaiki template (revisi v2) → run 3
+resume → AWAITING_HUMAN_REVIEW (exit 0), 3 review, tasks
+auto-resolve (OPEN 0 / RESOLVED 2), batch terakhir SUCCEEDED di
+semua node, dokumen IN_REVIEW + DRAFT; Redis PONG.
+
+**Satu temuan smoke (sudah diperbaiki).** `_child_env` smoke
+meneruskan `DATABASE_URL` hasil konversi `postgresql://` ke proses
+anak — venv tidak punya psycopg2, `create_engine` gagal, uvicorn
+tidak pernah naik (`/health` timeout 30 dtk). Diperbaiki ke URL
+mentah `.env` (`postgresql+psycopg://`), pola yang sama dengan
+`gde-r2-5-live-smoke.py`; konversi hanya untuk koneksi psycopg
+mentah.
+
+**Yang masih NOT_VERIFIED.** Provider live lewat driver (engine
+`provider` diterima tapi belum diuji live — gerbang provider
+roadmap); adopsi executor eksternal (§8 CONTROL_PLANE.md baru
+pemetaan, belum implementasi adapter); operasi jangka panjang /
+multi-proyek.

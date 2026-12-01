@@ -6,7 +6,25 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR pending).**
+- **R4.4 — GDE as control plane / reference driver (PR #31, draft).**
+  Documented pattern (`docs/CONTROL_PLANE.md`) + reference driver
+  (`app/control_plane/`, CLI `python -m app.control_plane run`) that
+  chains brief → plan → generate → validate → revise → review through
+  MCP tools only (17 of 66, allowlist-enforced; no new MCP tool, 66
+  tools total). The driver stops at the plan-approval gate
+  (`AWAITING_PLAN_APPROVAL`) and at the review gate
+  (`AWAITING_HUMAN_REVIEW`) and never calls `approve_plan`,
+  `decide_review`, `create_waiver`, `mark_ready_for_export`,
+  `create_export`, `upload_export_to_drive`, `resolve_revision_task`,
+  or any other approval / release / manual-override tool (G-3
+  ceiling, user decision 2 Dec 2026: DRAFT valid + ready for review).
+  The revision loop is driven by the R2.5 per-node outcomes
+  (`get_job_dag` + `list_revision_tasks`): failed nodes are revised
+  and re-run with the nodes they blocked, bounded by 3 rounds and a
+  25-generation-call budget, both fail-closed. Resumable via a state
+  file; every step audited. Template engine by default; live-provider
+  behaviour stays NOT_VERIFIED.
+- **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR #30, merged 2 Des 2026).**
   New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
   `OpenAICompatibleAdapter` speaks OpenAI Chat Completions
   (`POST {base_url}/chat/completions`, `Authorization: Bearer`) against any
