@@ -3352,11 +3352,14 @@ This PR adds the second built-in production adapter,
   the module constant instead of settings. Fixed in the adapter
   (`base_url=None` → settings) before any live-shaped call ran;
   no real network call was ever made.
-## Addendum — R4.4 GDE as control plane / reference driver (PR pending, 2 Des 2026)
+## Addendum — R4.4 GDE as control plane / reference driver (PR #31, draft, 2 Des 2026)
 
 Branch `worker/r4-4-control-plane-driver` dari main `2b4bc0c`
 (post-#29, 66 tool; PR #30 merged ke main `1c5cc51` saat branch ini
-berjalan — `2b4bc0c` tetap parent main baru, tidak perlu rebase).
+berjalan — `2b4bc0c` tetap parent main baru, tidak perlu rebase;
+cabang kemudian di-merge dengan main `1c5cc51` (merge commit
+`2aed790`, lokal) agar diff PR bersih terhadap main saat ini —
+remote head `ca9b0b0`).
 Roadmap (ROADMAP.md §5 R4.4): "Documented pattern for an external
 autonomous executor to hold its project/brief/plan/approval records
 in GDE while executing stages itself. The mapping between executor
@@ -3467,9 +3470,10 @@ eskalasi VAL-PLACEHOLDER; node N002 gagal (injeksi
 mati + task auto-resolve). **Full suite cabang: 434 passed, 1 skipped,
 0 failed (588,12 dtk)** — cabang berbasis main `2b4bc0c` (pra-#30),
 jadi 8 tes lebih sedikit dari main `1c5cc51` (442): 22 tes provider
-PR #30 belum ada di cabang ini, 14 tes driver belum ada di main;
-gabungan pasca-merge yang diharapkan 456 (belum terverifikasi —
-suite pasca-merge urusan parent). Verifikasi logika driver TANPA pytest
+PR #30 belum ada di cabang ini, 14 tes driver belum ada di main.
+**Full suite tree gabungan (merge `2aed790`, `1c5cc51` + driver):
+456 passed, 1 skipped, 0 failed (568,14 dtk)** — tepat 442 + 14,
+sesuai harapan. Verifikasi logika driver TANPA pytest
 sudah jalan (`/tmp/r44_driver_logic_check.py`, fake client):
 happy AWAITING_HUMAN_REVIEW 3 review / 1 panggilan generasi;
 gate AWAITING_PLAN_APPROVAL tanpa generate_batch; eskalasi

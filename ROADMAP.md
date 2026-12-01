@@ -227,7 +227,7 @@ Goal: external agents drive GDE autonomously, under the same gates.
   records in GDE while executing stages itself. The mapping between
   executor stages and GDE plan nodes is explicit, and the approval gates
   stay in GDE. **Status: MCP DONE** — branch
-  `worker/r4-4-control-plane-driver` (evidence:
+  `worker/r4-4-control-plane-driver`, PR #31 draft (evidence:
   `IMPLEMENTATION_REPORT.md` addendum R4.4, `docs/CONTROL_PLANE.md`).
   Reference driver `app/control_plane/` (CLI `python -m
   app.control_plane run`) drives brief → plan → generate → revise →

@@ -6,7 +6,7 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **R4.4 — GDE as control plane / reference driver (PR pending).**
+- **R4.4 — GDE as control plane / reference driver (PR #31, draft).**
   Documented pattern (`docs/CONTROL_PLANE.md`) + reference driver
   (`app/control_plane/`, CLI `python -m app.control_plane run`) that
   chains brief → plan → generate → validate → revise → review through
