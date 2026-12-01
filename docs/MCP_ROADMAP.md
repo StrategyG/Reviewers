@@ -10,7 +10,7 @@ the two disagree, `ROADMAP.md` wins and this file is fixed to match.
 Status (updated 1 Des 2026, main `53deca35`): **M1–M8, P1–P8, R1.5-MCP,
 R1.2+R1.3, R1.4+R5, R1.6/R1.8 and R2.3 are DONE** (see §1 for the PR and
 verification numbers of each). M8 merged in PR #18 (`a0f47ac`); R2.3 is
-wired in draft PR #TBD, pending merge. Live provider verification is
+wired in draft PR #28, pending merge. Live provider verification is
 still **NOT_VERIFIED**.
 Every item was built in its own branch + draft PR, verified per §5, and
 merged only with the user's explicit approval, like every other change
@@ -144,7 +144,7 @@ through MCP alone, and a human reviews exact revisions.
   change impact) for the template side.
   **Status: Done — PR #17 (merge `dd3f707`), style module in 4
   generation tools; suite 267 passed; live smoke 34/34. R2.3
-  (template-change impact) wired in draft PR #TBD (pending merge).**
+  (template-change impact) wired in draft PR #28 (pending merge).**
 - **M7 Provider drafting feedback (R2.4).** The provider semantic
   review becomes a drafting input: findings from
   `run_validation(semantic_mode="provider")` feed the next

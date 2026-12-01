@@ -6,7 +6,7 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **R2.3 — template-change impact (PR #TBD, wired).**
+- **R2.3 — template-change impact (PR #28, wired).**
   Two new tools at `1.0.0` (`stable`): `revalidate_template_documents`
   (write), `get_template_impact` (read; `WRITE_TOOLS` 37 → 38;
   64 tools total). When a template revision lands, the engine

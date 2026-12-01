@@ -2853,7 +2853,7 @@ the branch (62 tools). Full suite on the branch: **387 passed,
   angka suite + smoke di atas.
 - Tidak ada migrasi baru di #21 (alembic head tetap `59eec2d58166`).
 
-## Addendum — R2.3 template-change impact wiring (PR #TBD, 1 Des 2026)
+## Addendum — R2.3 template-change impact wiring (PR #28, 1 Des 2026)
 
 Branch `worker/r2-3-template-impact` dari main `53deca35` (post-#27).
 Desain disetujui user 1 Des 2026 22:24 WIB (via options widget):
@@ -3059,8 +3059,10 @@ eksplisit.
 
 ### Yang masih terbuka
 
-- **PR #TBD DRAFT (belum di-merge — merge hanya atas perintah
-  eksplisit user):** nomor PR + head SHA + CI diisi setelah push.
+- **PR #28 DRAFT (belum di-merge — merge hanya atas perintah
+  eksplisit user):** branch `worker/r2-3-template-impact`, head
+  diperbarui setelah commit nomor PR ini; CI 4/4 hijau (lihat
+  laporan PR).
 - Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
 - R3.5 multi-host; `docker compose up` stack penuh belum pernah
   dicoba (RAM bebas ~490 MB, risiko OOM; build image TERBUKTI di CI).

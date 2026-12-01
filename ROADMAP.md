@@ -139,7 +139,7 @@ with evidence when it cannot.
   every sibling document). The provider semantic check itself is
   still advisory only (layer E, `NOT_VERIFIED`).
 - **R2.3 Template-change impact. Status: MCP DONE** — branch
-  `worker/r2-3-template-impact` (draft PR #TBD, pending merge).
+  `worker/r2-3-template-impact` (draft PR #28, pending merge).
   When a template revision lands, the engine autonomously
   re-validates every document built on it. Regressions are flagged
   per document with the failing rule. (M6's per-call style surface
