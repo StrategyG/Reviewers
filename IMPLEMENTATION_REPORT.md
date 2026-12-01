@@ -3072,7 +3072,7 @@ eksplisit.
   suite + smoke di atas.
 - Tidak ada migrasi baru di #TBD (alembic head tetap `59eec2d58166`).
 
-## Addendum — R2.5 batch generation orchestration / revision tasks (PR pending, 1 Des 2026)
+## Addendum — R2.5 batch generation orchestration / revision tasks (PR #29, 1 Des 2026)
 
 Branch `worker/r2-5-batch-orchestration` dari main `93bef31` (post-#28,
 64 tool). Roadmap (ROADMAP.md §R2.5): "`generate-batch` runs nodes in
@@ -3202,7 +3202,7 @@ revision task, dan kunci `revision_task` di tabel outcome per node.
   tetap manual, N003 auto-resolve; Redis PONG di akhir).
 - List-tools live cabang: **66 tool, 39 write / 27 read** (kedua tool
   baru 1.0.0/stable).
-- PR: TBD (draft).
+- PR: **#29 (draft)** — https://github.com/StrategyG/Reviewers/pull/29.
 
 **Kegagalan yang ditemui / diperbaiki selama pengerjaan.**
 - Tabrakan suite parent di `gde_test` (1 Des ~23:40 WIB): probe saya

@@ -6,7 +6,7 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **R2.5 — batch generation orchestration / revision tasks (PR pending, wired).**
+- **R2.5 — batch generation orchestration / revision tasks (PR #29, wired).**
   Two new tools at `1.0.0` (`stable`): `list_revision_tasks` (read),
   `resolve_revision_task` (write; `WRITE_TOOLS` 38 → 39; 66 tools
   total). A batch node that fails terminally now becomes a persistent,

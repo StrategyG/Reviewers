@@ -158,7 +158,7 @@ with evidence when it cannot.
   (`tone` formal/plain/concise, `heading_depth` 1–3) on the four
   generation tools, recorded in `provenance["style"]`.
 - **R2.5 Batch generation orchestration. Status: MCP DONE** — branch
-  `worker/r2-5-batch-orchestration` (draft PR pending). `generate-batch`
+  `worker/r2-5-batch-orchestration` (draft PR #29, pending merge). `generate-batch`
   runs nodes in dependency order (R1.3 DAG driver), tolerates partial
   failure — a node that fails terminally becomes a persistent, audited
   revision task (OPEN) and the rest proceed; a later run that generates

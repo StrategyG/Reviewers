@@ -24,7 +24,7 @@ client was built against.
 
 ## Baseline
 
-`1.0.0` is stamped on all 66 tools (47 at P7, PR #25, + 3 dead-letter tools in R1.5-MCP, PR #6, + 2 progress/cancellation tools in M8, PR #18, + 1 bulk job operations tool in R1.8, PR #23, + 7 governance tools in R1.4+R5, PR #24, + 2 priority-queue / DAG tools in R1.2+R1.3, PR #21, + 2 template-impact tools in R2.3, PR #28, + 2 revision-task tools in R2.5, PR pending).
+`1.0.0` is stamped on all 66 tools (47 at P7, PR #25, + 3 dead-letter tools in R1.5-MCP, PR #6, + 2 progress/cancellation tools in M8, PR #18, + 1 bulk job operations tool in R1.8, PR #23, + 7 governance tools in R1.4+R5, PR #24, + 2 priority-queue / DAG tools in R1.2+R1.3, PR #21, + 2 template-impact tools in R2.3, PR #28, + 2 revision-task tools in R2.5, PR #29).
 `MCP_TOOL_VERSION` in `app/mcp/tool_versions.py` is that baseline.
 New tools start at the current baseline version.
 
