@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (52)
+## Tools (53)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -203,6 +203,7 @@ form `[code] message`, using the same codes as the REST API
 | `list_dead_letters` | any member | Dead-lettered jobs of a project, newest first (`state`: DEAD / REQUEUED / ALL, default DEAD; `limit` 1–100) — attempts, last error, full payload snapshot |
 | `requeue_dead_letter` | OWNER/ADMIN/EDITOR | Requeue a DEAD job for a fresh attempt (manual human decision; job resumes from checkpoints, attempts reset; row stays REQUEUED as audit trail) |
 | `reconcile_stale_running` | OWNER/ADMIN/EDITOR | Find RUNNING jobs of one project presumed orphaned by a dead worker; dry-run by default (`apply: false`), `apply: true` retries/dead-letters them like a worker failure |
+| `bulk_job_action` | OWNER/ADMIN/EDITOR | Pause, resume, or cancel a project's jobs in one audited action (R1.8): terminal jobs are never mutated (reported as `skipped_job_ids`), other projects never touched; resume re-enqueues on the project queue; cancel is final (see "Worker watchdog + bulk job operations" below) |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
@@ -633,6 +634,46 @@ failed batch, sectional progress, export guard, cross-project
 isolation) on top of the tracker unit tests in
 `tests/test_mcp_m8.py`.
 
+## Worker watchdog + bulk job operations (R1.6/R1.8)
+
+- **Watchdog (R1.6).** The long-running worker (`python -m app.worker`)
+  also runs a `WatchdogLoop` in a daemon thread: every
+  `WORKER_WATCHDOG_INTERVAL_SECONDS` (default 60s) it sweeps for RUNNING
+  jobs untouched longer than `worker_stale_running_minutes` (default 15
+  min) and reconciles them exactly like a worker failure — retry with
+  backoff, or dead-letter when attempts are exhausted — then promotes
+  due retries. The staleness threshold is the guard: a legitimately
+  long-running batch touches its job row every checkpoint, so it is
+  never stale and never double-run. A failed sweep is logged and
+  recorded in the loop history; it never crashes the worker. The
+  manual `python -m app.worker reconcile` command (and the
+  `reconcile_stale_running` tool) expose the same sweep on demand
+  (dry-run by default). The loop does not run in `--once` mode.
+- **`bulk_job_action`** (OWNER/ADMIN/EDITOR) pauses, resumes, or
+  cancels a project's jobs in one audited action. `pause` affects
+  QUEUED / RUNNING / RETRY_QUEUED jobs; `resume` affects PAUSED jobs
+  only — it never auto-requeues dead-lettered or FAILED jobs
+  (requeue a dead-lettered job with `requeue_dead_letter` instead);
+  `cancel` affects QUEUED / RUNNING / RETRY_QUEUED / PAUSED jobs and
+  is final. Terminal jobs (SUCCEEDED, FAILED, CANCELLED) are never
+  mutated and are reported as `skipped_job_ids`; jobs of other
+  projects are never touched. The operation is recorded as ONE audit
+  event (`job.paused` / `job.resumed` / `job.cancelled` on the
+  project, with `operation_id`, affected and skipped ids in the
+  detail). Resume re-enqueues on the project's queue (R1.1 fairness,
+  not the legacy queue); when Redis is unavailable the resumed jobs
+  stay QUEUED in the database and `re_enqueued_count` reports how
+  many actually reached the queue. Cancel sets `cancel_requested`
+  (mirror of `cancel_job`), so an in-flight batch stops after its
+  current document — the worker re-reads the job row between
+  documents and checks both the DB flag and the status.
+
+Tests: `tests/test_mcp_r1_6_r1_8_wiring.py` (4 tests — bulk tool
+pause/resume/cancel with audit + queue routing, roles/errors, and
+the watchdog loop reconciling a stale job on its own + surviving a
+failed sweep) on top of the service unit tests in
+`tests/test_worker_r1_6_r1_8.py`.
+
 ## Tool versioning (P7) + deployment & recovery (P8)
 
 **Tool versioning (P7).** Every tool carries a semantic version
@@ -911,7 +952,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (52 / 4 / 2);
+- exact tool/resource/prompt inventory (53 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -972,7 +1013,7 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 34 write tools of 52),
+inventory (`WRITE_TOOLS` = exactly the 35 write tools of 53),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired

@@ -248,16 +248,24 @@ def reconcile_stale_running(*, older_than_minutes: int | None = None,
     presumed orphaned by a worker that died mid-run (their Redis
     payload is already consumed, so nothing will ever requeue them).
 
-    MANUAL ONLY: without ``apply`` this only reports what would
-    happen. With ``apply`` each stale job is handled exactly like a
-    worker failure (retry with backoff, or dead-letter when its
-    attempts are exhausted). Never run automatically: a
-    legitimately long-running batch must not be double-run.
+    Without ``apply`` this only reports what would happen. With
+    ``apply`` each stale job is handled exactly like a worker
+    failure (retry with backoff, or dead-letter when its attempts
+    are exhausted). A legitimately long-running batch is never
+    double-run: its job row is touched every checkpoint, so it is
+    never stale.
     ``project_id`` scopes the search to one project (the MCP tool
     passes the project it checked membership for; the CLI leaves it
     unset and sees everything). Returns one dict per stale job
     (job_id, worker_attempts, minutes_stale, outcome or
     "would_retry"/"would_dead_letter").
+
+    Automatic runs: the R1.6 watchdog loop (``WatchdogLoop`` in the
+    worker process) calls this periodically with ``apply=True``;
+    the staleness threshold is the guard — a legitimately
+    long-running batch touches its job row every checkpoint, so it
+    is never stale and never double-run. The MCP tool and the CLI
+    expose the same sweep on demand (dry-run by default).
     """
     threshold = older_than_minutes if older_than_minutes is not None \
         else settings.worker_stale_running_minutes

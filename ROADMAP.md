@@ -73,13 +73,24 @@ Goal: the worker runs unattended, safely, under load.
   across the real stdio transport).
   **API + UI explicitly NOT built**, per user decision 29 Nov 2026
   ("tidak menggunakan api, hanya mcp").
-- **R1.6 Watchdog.** Detects orphaned `RUNNING` jobs (worker died) and
+- **R1.6 Watchdog.** *(Done — Draft PR #23, wired)* Detects orphaned `RUNNING` jobs (worker died) and
   reconciles them to retry/dead-letter with an audit event. A long batch
-  is never silently double-run.
+  is never silently double-run. Wired: the worker starts a `WatchdogLoop`
+  (sweep every `WORKER_WATCHDOG_INTERVAL_SECONDS`, default 60s; stale
+  threshold `worker_stale_running_minutes`, default 15 min) — each sweep
+  runs `reconcile_stale_running` (apply) + promotes due retries; a failed
+  sweep is logged, never crashes the worker. Tests: 4 service unit +
+  wiring tests (full suite: 354 passed, 1 skipped, 0 failed; live smoke `gde-r1-6-r1-8-live-smoke.py`: 13/13 passed).
 - **R1.7 Shared rate-limit store.** Redis-backed token bucket shared
   across processes; per-provider budgets; 429 handling with backoff.
-- **R1.8 Bulk job operations.** Pause/resume/cancel across a project's
-  jobs in one audited action.
+- **R1.8 Bulk job operations.** *(Done — Draft PR #23, wired)* Pause/resume/cancel across a project's
+  jobs in one audited action. Wired: `bulk_job_action` MCP tool (53 tools
+  total, 35 write) — terminal jobs never mutated, other projects never
+  touched, one audit event per operation; resume re-enqueues on the
+  project's queue; cancel sets `cancel_requested`, so an in-flight batch
+  stops after its current document. Tests: wiring tests in
+  `tests/test_mcp_r1_6_r1_8_wiring.py` (full suite: 354 passed, 1 skipped,
+  0 failed; live smoke: 13/13 passed).
 
 Acceptance (per item): tests + live smoke against real Redis/Postgres;
 no regression in the full suite; docs updated in the same PR.

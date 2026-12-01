@@ -108,6 +108,8 @@ TOOL_VERSIONS: dict[str, dict] = {
     "list_dead_letters": _entry(),
     "requeue_dead_letter": _entry(),
     "reconcile_stale_running": _entry(),
+    # Bulk job operations (R1.8)
+    "bulk_job_action": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

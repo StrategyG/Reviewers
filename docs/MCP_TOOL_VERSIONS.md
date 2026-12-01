@@ -24,7 +24,7 @@ client was built against.
 
 ## Baseline
 
-`1.0.0` is stamped on all 52 tools (47 at P7, PR #25, + 3 dead-letter tools in R1.5-MCP, PR #6, + 2 progress/cancellation tools in M8, PR #18).
+`1.0.0` is stamped on all 53 tools (47 at P7, PR #25, + 3 dead-letter tools in R1.5-MCP, PR #6, + 2 progress/cancellation tools in M8, PR #18, + 1 bulk job operations tool in R1.8, PR #23).
 `MCP_TOOL_VERSION` in `app/mcp/tool_versions.py` is that baseline.
 New tools start at the current baseline version.
 

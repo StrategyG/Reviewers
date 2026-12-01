@@ -6,6 +6,18 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R1.6/R1.8 — worker watchdog + bulk job operations (PR #23, wired).**
+  One new tool at `1.0.0` (`stable`): `bulk_job_action` (write,
+  `WRITE_TOOLS` 34 → 35; 53 tools total). The worker starts a
+  `WatchdogLoop` (sweep every `WORKER_WATCHDOG_INTERVAL_SECONDS`,
+  default 60s; stale threshold `worker_stale_running_minutes`,
+  default 15 min) that reconciles orphaned RUNNING jobs and promotes
+  due retries. `bulk_job_action` pauses/resumes/cancels a project's
+  jobs in one audited action (terminal jobs never mutated, resume
+  re-enqueues on the project queue, cancel sets `cancel_requested`
+  so an in-flight batch stops at the next checkpoint). No breaking
+  changes — every other tool keeps its name and signature.
+
 - **M8 — progress + cancellation (PR #18, wired).** Two new tools
   at `1.0.0` (`stable`): `get_progress` (read) and `request_cancel`
   (write, `WRITE_TOOLS` 33 → 34). Worker reports progress per

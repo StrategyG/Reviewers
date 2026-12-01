@@ -114,9 +114,18 @@ class Settings(BaseSettings):
     # ``worker_max_attempts`` is raised above 3.
     worker_backoff_seconds: str = "5,15,45"
     # A RUNNING job untouched longer than this is presumed orphaned by
-    # a worker that died mid-job; the manual ``worker reconcile``
-    # command (never automatic) may retry or dead-letter it.
+    # A RUNNING job untouched for this long is presumed orphaned by
+    # a worker that died mid-job. The R1.6 watchdog loop (started by
+    # ``python -m app.worker``) reconciles it automatically once it
+    # is this stale — retry with backoff, or dead-letter when its
+    # attempts are exhausted; the manual ``worker reconcile`` command
+    # does the same on demand.
     worker_stale_running_minutes: int = 15
+    # R1.6 watchdog loop: how often the worker sweeps for stale
+    # RUNNING jobs and promotes due retries (``--watchdog-interval``
+    # is not a CLI flag; set WORKER_WATCHDOG_INTERVAL_SECONDS to
+    # change it, e.g. a few seconds in a live smoke test).
+    worker_watchdog_interval_seconds: float = 60.0
     # Worker concurrency (R1.1): how many jobs one ``python -m
     # app.worker`` process runs at once (``--concurrency`` overrides
     # this). 1 is the historical single-job behaviour; raise it for

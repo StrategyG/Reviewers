@@ -2427,8 +2427,87 @@ cancellation (M8)").**
 
 ### Yang masih terbuka
 
-- PR #18 masih draft, **belum di-merge** (butuh perintah eksplisit
+- PR #18 **DIMERGE 1 Des 09:40 WIB** (merge commit `a0f47ac`, atas
+  perintah eksplisit user); full suite di main pasca-merge: 346
+  passed, 1 skipped, 0 failed (462,82 dtk). Track A (M1–M8) lengkap.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
+- R2.3 (template-change impact) tetap terbuka; #21/#24 draft,
+  belum di-wire; #23 (R1.6/R1.8) sedang di-wire di cabang ini.
+
+## Addendum — R1.6/R1.8: worker watchdog + bulk job operations, wired — 1 Des 2026 (branch `rebase/pr23-r16-r18`, Draft PR #23)
+
+R1.6 (`app/services/watchdog_service.py`: `run_watchdog_sweep` +
+`WatchdogLoop`) dan R1.8 (`app/services/bulk_job_service.py`:
+`execute_bulk_job_action`) sudah ada di PR #23 sejak awal sebagai
+service yang tidak dipanggil siapa pun. Addendum ini me-wire keduanya
+ke jalur produksi: loop watchdog di worker + satu tool MCP baru.
+Tidak ada REST API / UI baru, per keputusan user 29 Nov 2026
+("tidak menggunakan api, hanya mcp").
+
+### Yang dibangun
+
+**Loop watchdog di worker (`app/worker.py`, R1.6).**
+- `start_watchdog_loop(client, interval_seconds=None)` memulai
+  `WatchdogLoop` di thread daemon; `main()` memanggilnya di jalur
+  long-running (setelah `reconcile_retries`, sebelum `run_worker`)
+  dan menghentikannya di `finally` saat worker berhenti. Mode
+  `--once` dan subcommand CLI tidak menjalankan loop.
+- Interval dari setting baru `worker_watchdog_interval_seconds`
+  (default 60 dtk); ambang stale dari `worker_stale_running_minutes`
+  (default 15 mnt). Setiap sweep menjalankan
+  `reconcile_stale_running` (apply) + `promote_due_retries`;
+  sweep yang gagal dicatat di history loop, tidak pernah
+  menjatuhkan worker.
+- Komentar/dokstring yang mengklaim reconcile "tidak pernah
+  otomatis" diperbarui di `app/core/config.py` dan
+  `app/services/redelivery.py`: loop watchdog-lah yang
+  menjalankannya secara berkala, dengan ambang stale sebagai
+  penjaga (job batch yang sah menyentuh baris job-nya tiap
+  checkpoint, jadi tidak pernah stale dan tidak pernah double-run).
+
+**Tool MCP baru (`app/mcp/server.py`, seksi "Bulk job operations
+(R1.8)").**
+- `bulk_job_action` (WRITE_ROLES, `project_id`, `action`
+  pause/resume/cancel, `reason`): memuat semua `GenerationJob`
+  proyek, memanggil `execute_bulk_job_action`, commit, mengembalikan
+  report + `redis_available`. Satu audit event per operasi
+  (`JOB_PAUSED`/`JOB_RESUMED`/`JOB_CANCELLED` pada proyek, detail
+  memuat `operation_id` + affected/skipped ids) — tanpa nilai enum
+  baru, jadi tanpa migrasi (kolom audit memakai Postgres ENUM).
+- Total tool **53** (`WRITE_TOOLS` 34→35);
+  `app/mcp/tool_versions.py`: entri `bulk_job_action` (1.0.0/stable).
+
+**Perbaikan service yang ditemukan saat wiring (R1.8).**
+- Bulk resume kini enqueue ke antrean proyek (`enqueue_job(jid,
+  project_id=pid)`), bukan antrean legacy — sebelumnya semua job
+  proyek yang di-resume mendarat di antrean tunggal dan melewati
+  fairness round-robin R1.1 (worker tetap mem-pop antrean legacy
+  terakhir, jadi bukan kehilangan job, tapi jalur yang salah).
+- Bulk cancel kini menyetel `cancel_requested = True` (bila atribut
+  ada), cerminan `cancel_job` — loop batch memeriksa flag ini
+  (selain status) antar dokumen, jadi job yang sedang berjalan
+  berhenti setelah dokumen saat ini. Verifikasi: loop batch
+  melakukan `db.refresh(job)` sebelum tiap item, jadi perubahan
+  status bulk PAUSED/CANCELLED dari proses lain terlihat di
+  checkpoint berikutnya.
+
+### Verifikasi
+
+- Tes unit service: `tests/test_worker_r1_6_r1_8.py` (4 passed).
+- Tes wiring baru `tests/test_mcp_r1_6_r1_8_wiring.py` (4 tes):
+  bulk pause/resume/cancel lewat tool (terminal di-skip, proyek
+  lain tak tersentuh, satu audit event per operasi, resume
+  re-enqueue di antrean proyek, cancel final); roles/errors
+  (REVIEWER forbidden, action tak dikenal → validation_error,
+  proyek tak dikenal → 404); loop watchdog merekonsiliasi job
+  RUNNING stale dengan sendirinya (RETRY_QUEUED + retry
+  ter-promote ke antrean proyek); loop bertahan saat sweep gagal.
+- Full suite: 354 passed, 1 skipped, 0 failed (475,72 dtk). Live smoke
+  `~/workspace/gde-smoke/gde-r1-6-r1-8-live-smoke.py`: 13/13 passed.
+
+### Yang masih terbuka
+
+- PR #23 masih draft, **belum di-merge** (butuh perintah eksplisit
   user). CI 4/4 harus dicek setelah push.
 - Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
-- R2.3 (template-change impact) tetap terbuka; #21/#23/#24
-  draft, belum di-wire.
+- #21/#24 draft, belum di-wire; R2.3 tetap terbuka.
