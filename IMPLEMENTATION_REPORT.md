@@ -2833,10 +2833,22 @@ the branch (62 tools). Full suite on the branch: **387 passed,
 
 ### Yang masih terbuka
 
-- PR #21 masih draft, **belum di-merge** (butuh perintah eksplisit
-  user). CI 4/4 harus dicek setelah push.
+- **PR #21 DIMERGE 1 Des 13:44 WIB (merge commit `2e3fc2c`,
+  merge-commit bukan squash, atas perintah eksplisit user "Merge #21
+  sekarang"):** pra-merge terverifikasi ulang (open/draft, head
+  `cf746bd`, base main `34711cb`, CI 4/4 hijau); pasca-merge
+  origin/main = `2e3fc2c`, PR closed/merged=true, list-tools live di
+  main = **62 tool** (2 baru 1.0.0/stable), `tools.json` konektor
+  ter-refresh dari main. VM berganti lagi (~12:52 WIB) —
+  Postgres/Redis hilang, dipulihkan dengan resep terbukti (alembic
+  head `59eec2d58166`, admin+template ter-seed, Redis PONG). Full
+  suite di main pasca-merge: **387 passed, 1 skipped, 0 failed
+  (479,28 dtk, 1 Des ~13:53 WIB)** — sama persis dengan angka
+  cabang, tanpa regresi.
 - Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
 - R2.3 tetap terbuka.
+- PR #2 "Spec v2 universal document mcp" (milik user) — tidak pernah
+  disentuh.
 - ROADMAP.md menandai R1.2 + R1.3 "**Status: MCP DONE**" — didukung
   angka suite + smoke di atas.
 - Tidak ada migrasi baru di #21 (alembic head tetap `59eec2d58166`).
