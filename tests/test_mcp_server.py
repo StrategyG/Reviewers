@@ -67,6 +67,8 @@ EXPECTED_TOOLS = {
     "get_priority_queue_depths", "get_job_dag",
     # R2.3: template-change impact (62 -> 64): 1 write + 1 read.
     "revalidate_template_documents", "get_template_impact",
+    # R2.5: revision tasks (64 -> 66): 1 write + 1 read.
+    "list_revision_tasks", "resolve_revision_task",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).

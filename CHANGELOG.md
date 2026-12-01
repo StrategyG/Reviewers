@@ -6,6 +6,25 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R2.5 — batch generation orchestration / revision tasks (PR pending, wired).**
+  Two new tools at `1.0.0` (`stable`): `list_revision_tasks` (read),
+  `resolve_revision_task` (write; `WRITE_TOOLS` 38 → 39; 66 tools
+  total). A batch node that fails terminally now becomes a persistent,
+  audited revision task (new `revision_tasks` table + Alembic
+  migration): one OPEN task per (plan, node) — a repeated failure
+  refreshes it, a resolved task is never reopened, a later failure
+  opens a new one. Tasks are created when a batch run settles with a
+  FAILED item (normal end or clean pause/cancel); failures the engine
+  recovers from on its own (bounded provider retries, redelivery
+  retries) create none, and SKIPPED dependents get none. A later run
+  that generates the node successfully auto-resolves its task
+  (`auto_resolved_on_success`); a human may also resolve it manually
+  via the new tool (audited; resolving a RESOLVED task is a conflict).
+  `get_job_dag` gains a `revision_task` key per node result (null
+  unless the node failed). Bookkeeping is fail-safe: it can never
+  fail the run. No breaking changes — every other tool keeps its name
+  and signature.
+
 - **R2.3 — template-change impact (PR #28, wired).**
   Two new tools at `1.0.0` (`stable`): `revalidate_template_documents`
   (write), `get_template_impact` (read; `WRITE_TOOLS` 37 → 38;

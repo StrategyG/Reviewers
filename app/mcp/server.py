@@ -122,6 +122,7 @@ from app.services import (
     project_service,
     provider_feedback,
     redelivery,
+    revision_tasks,
     review_service,
     self_validation,
     source_service,
@@ -313,7 +314,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (64 tools, 38 write + 26 read).
+# against EXPECTED_TOOLS (66 tools, 39 write + 27 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -323,7 +324,7 @@ WRITE_TOOLS = frozenset({
     "generate_batch", "generate_long_document", "resume_job",
     "requeue_dead_letter", "reconcile_stale_running", "bulk_job_action",
     "deprecate_template_version", "retire_template_version",
-    "revalidate_template_documents",
+    "revalidate_template_documents", "resolve_revision_task",
     "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
@@ -1975,7 +1976,15 @@ def get_job_dag(
                 f"job {job.id} is a template-impact job and has no plan DAG; "
                 "use get_template_impact for its per-document report")
         plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
-        report = generation_service.build_dag_report(job.items or [], plan)
+        # R2.5: each node's revision task rides along (the OPEN task
+        # for a failed node, or the task a later successful run
+        # resolved); BLOCKED nodes have none of their own.
+        tasks_by_node = (
+            revision_tasks.tasks_by_node_for_plan(db, plan_id=plan.id)
+            if plan is not None else None
+        )
+        report = generation_service.build_dag_report(
+            job.items or [], plan, tasks_by_node)
         return {"job_id": str(job.id), "project_id": str(job.project_id),
                 "kind": job.kind.value, "status": job.status.value,
                 "dag": report}
@@ -2060,6 +2069,61 @@ def get_template_impact(
         return {"job_id": str(job.id), "project_id": str(job.project_id),
                 "kind": job.kind.value, "status": job.status.value,
                 **template_impact.impact_report(job)}
+
+
+# ---------------------------------------------------------------------------
+# Revision tasks (R2.5)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("list_revision_tasks"))
+def list_revision_tasks(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    plan_id: Annotated[str | None, Field(description="Optional plan UUID: only tasks of this plan.")] = None,
+    status: Annotated[str | None, Field(description="Optional status filter: 'OPEN' or 'RESOLVED' (default: all).")] = None,
+) -> dict:
+    """List a project's revision tasks (R2.5, any member): one row
+    per plan node that failed terminally in a batch run and still
+    needs a human revision. Newest first. The summary counts the
+    returned (filtered) tasks by status; both statuses are always
+    present (0 when absent)."""
+    with _session("list_revision_tasks") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        plan_uuid = _uuid(plan_id, "plan_id") if plan_id is not None else None
+        if plan_uuid is not None:
+            plan = plan_service.get_plan(db, plan_id=plan_uuid)
+            if str(plan.project_id) != str(project.id):
+                raise NotFoundError("plan not found in this project")
+        tasks = revision_tasks.list_tasks(
+            db, project_id=project.id, plan_id=plan_uuid,
+            status=revision_tasks.parse_status(status))
+        summary: dict[str, int] = {"OPEN": 0, "RESOLVED": 0}
+        for t in tasks:
+            summary[t.status.value] = summary.get(t.status.value, 0) + 1
+        return {"project_id": str(project.id),
+                "plan_id": str(plan_uuid) if plan_uuid is not None else None,
+                "status": status,
+                "summary": summary,
+                "tasks": [revision_tasks.task_to_dict(t) for t in tasks]}
+
+
+@mcp.tool(meta=tool_meta("resolve_revision_task"))
+def resolve_revision_task(
+    task_id: Annotated[str, Field(description="Revision task UUID (from list_revision_tasks).")],
+    note: Annotated[str | None, Field(description="Optional note recorded with the resolution.")] = None,
+) -> dict:
+    """Resolve a revision task manually (R2.5, OWNER/ADMIN/EDITOR):
+    a human decision that the failed node no longer needs revision
+    — e.g. it was fixed outside the engine, or superseded by a plan
+    change. Audited. Refuses an already-RESOLVED task. (A node that
+    succeeds in a later run resolves its task automatically; this
+    tool is for the cases no run covers.)"""
+    with _session("resolve_revision_task") as (db, user):
+        task = revision_tasks.get_task(db, task_id=_uuid(task_id, "task_id"))
+        require_membership(db, project_id=task.project_id, user=user,
+                           allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, task.project_id)
+        resolved = revision_tasks.resolve_task(db, task=task, actor=user, note=note)
+        return {"task": revision_tasks.task_to_dict(resolved)}
 
 
 # ---------------------------------------------------------------------------

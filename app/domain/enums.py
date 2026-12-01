@@ -122,6 +122,22 @@ class TemplateLifecycleState(str, enum.Enum):
     RETIRED = "RETIRED"
 
 
+class RevisionTaskStatus(str, enum.Enum):
+    """Lifecycle of a revision task (R2.5).
+
+    OPEN: the node still needs a human revision (fix the brief,
+    template, source, or instruction, then re-run the node).
+    RESOLVED: the node generated successfully in a later run
+    (``resolution="auto_resolved_on_success"``), or a human resolved
+    the task explicitly (``resolution="manual"``). A resolved task is
+    never reopened: a later failure of the same node creates a NEW
+    task (the partial unique index only guards the OPEN one).
+    """
+
+    OPEN = "OPEN"
+    RESOLVED = "RESOLVED"
+
+
 class DeadLetterState(str, enum.Enum):
     """State of a dead-lettered job row (worker redelivery).
 
@@ -273,6 +289,11 @@ class AuditEventType(str, enum.Enum):
     # unaffected — the ZIP on disk stays the source of truth).
     EXPORT_DRIVE_UPLOADED = "export.drive.uploaded"
     EXPORT_DRIVE_UPLOAD_FAILED = "export.drive.upload_failed"
+    # R2.5: a batch node that failed terminally becomes a revision
+    # task; resolving it is a human decision (manual) or follows a
+    # later successful run of the same node (automatic).
+    REVISION_TASK_CREATED = "revision_task.created"
+    REVISION_TASK_RESOLVED = "revision_task.resolved"
     # P6: agent-token lifecycle — a scoped MCP credential was
     # created, revoked, or rotated (rotation audits ROTATED on the
     # old token and CREATED on the new one).

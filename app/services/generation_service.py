@@ -73,7 +73,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, style as style_service, template_service
+from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, revision_tasks, style as style_service, template_service
 from app.services.context_service import assemble_context
 from app.services.sync_redelivery import execute_sync_with_redelivery
 
@@ -232,7 +232,8 @@ def _dag_nodes_for_job(items: list[dict], plan: DocumentPlan) -> list:
     ]
 
 
-def build_dag_report(items: list[dict], plan: DocumentPlan | None) -> dict:
+def build_dag_report(items: list[dict], plan: DocumentPlan | None,
+                     tasks_by_node: dict[str, dict] | None = None) -> dict:
     """DAG execution report for a batch job, reconstructed from its
     persisted items (R1.3, read path for ``get_job_dag``).
 
@@ -287,6 +288,12 @@ def build_dag_report(items: list[dict], plan: DocumentPlan | None) -> dict:
             "error": item.get("error") if dag_status in ("FAILED", "BLOCKED") else None,
             "blocked_by": blocked_by,
             "reason": reason if dag_status in ("FAILED", "BLOCKED") else "",
+            # R2.5: the node's revision task, if one exists (the OPEN
+            # one for a failed node, or the task a successful run
+            # resolved); None when the node never failed. BLOCKED
+            # nodes have no task of their own — their upstream's task
+            # covers the work.
+            "revision_task": (tasks_by_node or {}).get(node_id),
         }
     succeeded = tuple(n for n in order if results[n]["status"] == "SUCCEEDED")
     failed = tuple(n for n in order if results[n]["status"] == "FAILED")
@@ -1712,6 +1719,13 @@ def _run_batch_items(
         job.result_revision_id = revision.id
         processed += 1
         db.commit()  # checkpoint after every document
+        # R2.5: a node that succeeded in this run closes its OPEN
+        # revision task (if any) — e.g. a resume that fixed it. The
+        # hook is fail-safe (its own commit; bookkeeping must never
+        # fail the run).
+        revision_tasks.resolve_tasks_for_succeeded_nodes(
+            db, job=job, plan=plan, project=project, actor=actor,
+            node_ids=[node.node_id])
         # M8: report the finished document (checkpoint first, progress
         # second — a progress failure never loses the checkpoint).
         _m8_report(
@@ -1730,6 +1744,10 @@ def _run_batch_items(
     except job_dag.DagStop:
         # Clean stop: the job is already PAUSED/CANCELLED with its
         # checkpoints committed; the remaining nodes stay PENDING.
+        # R2.5: nodes that failed BEFORE the stop still need tasks —
+        # their failure is terminal for this run (resume is manual).
+        revision_tasks.sync_tasks_for_failed_items(
+            db, job=job, plan=plan, project=project, actor=actor, items=items)
         return
     # The executor marked dependents of failed nodes BLOCKED; the
     # persisted checkpoint vocabulary stays SKIPPED, with the DAG's
@@ -1741,6 +1759,12 @@ def _run_batch_items(
             blocked_item["error"] = dag_report.results[node_id].reason
         job.items = items
         db.commit()
+    # R2.5: every node that failed terminally in this run becomes
+    # (or refreshes) a revision task. SKIPPED dependents get none —
+    # they never ran. The sync is fail-safe: bookkeeping must never
+    # fail the run.
+    revision_tasks.sync_tasks_for_failed_items(
+        db, job=job, plan=plan, project=project, actor=actor, items=items)
     logger.info(
         "batch job %s DAG: %d succeeded, %d failed, %d blocked",
         job.id, len(dag_report.succeeded_ids), len(dag_report.failed_ids),
