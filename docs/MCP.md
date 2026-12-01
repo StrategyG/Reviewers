@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (64)
+## Tools (66)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -821,6 +821,31 @@ Tests: `tests/test_r2_3_template_impact.py` (12 tests — validation override fl
 - **The outcome table.** `get_job_dag` now carries a `revision_task` key on every node result — null for a node that never failed, the task (id, status, resolution) for a FAILED node, including a task resolved by a later successful run. BLOCKED/SKIPPED nodes carry none (they have no task of their own).
 
 Tests: `tests/test_r2_5_revision_tasks.py` (9 tests — failed node creates an OPEN task with the exact error, skipped dependents get none, a transient failure that recovers creates none, resume success auto-resolves, a repeated failure refreshes instead of duplicating, a resolved task is not reopened by a later failure, manual resolve + double-resolve conflict, pause after a failed node still creates the task, list filters + unknown task + bad status) and `tests/test_mcp_r2_5_wiring.py` (5 tests — the two tools end-to-end incl. reviewer read / reviewer cannot resolve, filters, `get_job_dag` carrying the task id per node, manual resolve + conflict, resume success auto-resolving via MCP, 66-tool inventory).
+
+## Control-plane driver (R4.4)
+
+GDE as control plane: an external autonomous executor holds its
+project / brief / plan / approval records in GDE while executing
+the stages itself — brief → plan → generate → validate → revise
+→ review, stopping at the human gates (plan approval, review
+decision). The reference driver (`app/control_plane/`, CLI
+`python -m app.control_plane run`) drives GDE through MCP tools
+only (17 of the 66), with a bounded R2.5 revision loop, explicit
+stage ↔ plan-node mapping, and fail-closed bounds. It never
+approves, decides a review, waives, or releases anything
+(G-3 ceiling: DRAFT valid + ready for review). Full pattern,
+tool sequence, failure modes, and the adoption mapping for the
+autonomous production package: `docs/CONTROL_PLANE.md`.
+
+Tests: `tests/test_control_plane_driver.py` (11 unit tests over a
+scripted fake client — plan-gate stop, allowlist / forbidden
+tools, bounded revision rounds, blocked nodes joining the rerun,
+generation budget, poll timeout, resume from a state file,
+already-pending submit, blocking-validation escalation — plus 3
+integration tests over the real in-memory FastMCP session:
+complete brief → human review, open questions → placeholder
+escalation, failed-node revision loop → recovery with
+auto-resolve).
 
 ## Tool versioning (P7) + deployment & recovery (P8)
 

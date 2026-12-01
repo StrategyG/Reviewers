@@ -3070,7 +3070,7 @@ eksplisit.
   disentuh.
 - ROADMAP.md menandai R2.3 "**Status: MCP DONE**" — didukung angka
   suite + smoke di atas.
-- Tidak ada migrasi baru di #TBD (alembic head tetap `59eec2d58166`).
+- Tidak ada migrasi baru di #28 (alembic head tetap `59eec2d58166`).
 
 ## Addendum — R2.5 batch generation orchestration / revision tasks (PR #29, 1 Des 2026)
 
@@ -3242,113 +3242,171 @@ revision task, dan kunci `revision_task` di tabel outcome per node.
   satu job yatim run-1 di-enqueue ulang manual + dijalankan sampai
   terminal sebelum smoke ulang.
 
-## Addendum — Fase 1 / G-1 universal provider: generic OpenAI-compatible adapter (PR pending, 2 Des 2026)
+## Addendum — R4.4 GDE as control plane / reference driver (PR pending, 2 Des 2026)
 
-User decision 2 Des 2026 01:40 WIB (approved design 01:46 WIB): the
-API does not have to be Gemini — the provider must be universal.
-This PR adds the second built-in production adapter,
-`openai_compatible`, next to `gemini` (untouched). No new MCP tools
-(66 total), no migration, no breaking changes.
+Branch `worker/r4-4-control-plane-driver` dari main `2b4bc0c`
+(post-#29, 66 tool; PR #30 merged ke main `1c5cc51` saat branch ini
+berjalan — `2b4bc0c` tetap parent main baru, tidak perlu rebase).
+Roadmap (ROADMAP.md §5 R4.4): "Documented pattern for an external
+autonomous executor to hold its project/brief/plan/approval records
+in GDE while executing stages itself. The mapping between executor
+stages and GDE plan nodes is explicit, and the approval gates stay
+in GDE." Evaluasi otonomi (§G-2): tidak ada driver/pemicu otonom —
+yang dibutuhkan satu executor otonom, entah driver di dalam GDE,
+entah executor eksternal yang memakai GDE sebagai control plane.
+Keputusan user G-3 (2 Des 02:13 WIB, MENGIKAT): plafon otonomi
+TETAP DRAFT valid + siap review.
 
-### Design
+**Baseline audit (terverifikasi dari kode main sebelum wiring).**
+Rantai lengkap sudah ada lewat MCP (66 tool): `update_brief` →
+`propose_plan` → `approve_plan` (manusia, OWNER/ADMIN) →
+`generate_batch` → `get_job` / `get_job_dag` →
+`list_revision_tasks` → `revise_document` / `run_self_validation`
+→ `submit_review` → `decide_review` (manusia). Yang BELUM ADA:
+driver yang merangkainya. R2.5 (merge `2b4bc0c`) menutup celah
+terakhir: hasil per-node (`get_job_dag` + kunci `revision_task`)
+dan `list_revision_tasks` / `resolve_revision_task`. Worker
+menjalankan batch dari antrean Redis (fallback sinkron tanpa
+Redis). Engine template deterministik (TEMPLATE_DRAFT, tanpa
+provider). Paket autonomous-production-package SUDAH punya
+orkestrator nyata (`tools/orchestrator.py`, 2139 baris, mode
+mock/local, approval gate) tapi NOL integrasi GDE — status jujur
+DOCUMENT READY.
 
-- `app/infra/providers/openai_compatible.py` (new):
-  `OpenAICompatibleAdapter(BaseProviderAdapter)`, registry name
-  `openai_compatible`. Real HTTP via httpx (`trust_env=False` — the
-  VM quirk from the Gemini live smoke applies here too):
-  `POST {base_url}/chat/completions`, `Authorization: Bearer <key>`,
-  body `{model, messages: [{role: "user", content: prompt}]}` +
-  parameter mapping (`temperature`, `top_p`, `max_tokens`,
-  `response_format` passthrough). Parses `choices[0].message.content`
-  (empty/missing → non-transient `ProviderError` with the
-  `finish_reason`), `usage` → `prompt_tokens`/`completion_tokens`/
-  `total_tokens`, `id` → `provider_request_id`, `finish_reason`.
-  Error split mirrors `gemini.py`: 429/5xx → transient; 400/401/403/
-  404 → non-transient; timeout → `ProviderTimeoutError`; network
-  failure → transient `ProviderError`; non-JSON / non-object →
-  non-transient. Timeout 120 s, max retries 2, no internal retry
-  (the generation service owns the bounded retry).
-- `app/core/config.py`: `openai_compat_api_key` (env
-  `OPENAI_COMPAT_API_KEY`), `openai_compat_base_url` (env
-  `OPENAI_COMPAT_BASE_URL`, default `https://api.openai.com/v1`).
-  The key is sent only as the Bearer header, never logged, never in
-  a URL. The model comes from `settings.ai_model` — there is
-  deliberately NO universal default model: a model id that exists on
-  one vendor means nothing on another.
-- `app/infra/providers/registry.py`: `_build_openai_compatible_adapter`
-  mirrors `_build_gemini_adapter` (lazy, no client/network at import
-  time). Missing key → `ProviderNotConfiguredError` naming
-  `OPENAI_COMPAT_API_KEY`; missing/blank model → same naming
-  `AI_MODEL`; missing/blank base URL → same naming
-  `OPENAI_COMPAT_BASE_URL`. Never a fallback to template or mock.
-  `is_provider_configured` requires key + non-blank model + non-blank
-  base URL (or an explicitly registered adapter). `resolve_adapter`
-  resolves `openai_compatible` the same lazy way as `gemini`.
-- `capabilities` reports honestly: `structured_output=True` because
-  `response_format` passthrough IS implemented (sent verbatim when
-  the caller asks); whether a given server honors it is the server's
-  contract — a server that rejects it answers 400 (non-transient).
-  Token limits are `None`: they depend on the model behind the
-  endpoint, which a generic adapter cannot know.
+**Keputusan desain (opsi (a) — driver referensi di dalam repo GDE,
+bukan adapter di paket).** Alasan: driver adalah executor
+EKSTERNAL terhadap batas MCP — ia tidak pernah menyentuh service
+layer / DB / HTTP API, hanya MCP tools — sehingga pola R4.4
+terbukti dengan infrastruktur tes + smoke repo sendiri (sesi
+FastMCP in-memory untuk pytest, server stdio nyata + worker nyata
+untuk live smoke). Opsi (b) (adapter di paket) akan membelah
+verifikasi ke dua sistem, butuh instansiasi paket (template penuh
+`[PLACEHOLDER]`), dan meninggalkan PR GDE sebagai dokumen saja.
+Paket tetap kandidat adopsi: `docs/CONTROL_PLANE.md` §8 memetakan
+Gate A–F → node plan sebagai contoh kanonis, dan syarat conformance
+adapter dirumuskan dari driver ini. TIDAK ADA tool MCP baru —
+semua langkah sudah ada; tool tetap 66, `tools.json` + allowlist
+`client.py` tidak berubah.
 
-### Decisions taken (and why)
+**Driver (`app/control_plane/`).** `driver.py`:
+`ControlPlaneDriver` + `DriverConfig` + `DriverResult` +
+`run_driver()`; satu-satunya dependensi adalah protokol
+`ControlPlaneClient` (`call_tool(name, arguments) -> dict`).
+`stdio_client.py`: satu sesi MCP stdio persisten ke
+`python -m app.mcp_server` (auth sama seperti konektor
+`custom.gde`: `GDE_MCP_USER_EMAIL`). `__main__.py`: CLI
+`python -m app.control_plane run` (exit 0 = berhenti bersih di
+gate manusia; 1 = butuh perhatian manusia; 2 = usage error).
+Alur: BRIEF → PLAN → [GATE manusia: approve_plan] → GENERATE →
+REVISE → VALIDATE → REVIEW → AWAITING_HUMAN_REVIEW. Pemetaan
+stage ↔ node eksplisit di `result.stage_node_map`.
 
-- One generic adapter instead of one adapter per vendor: the
-  OpenAI Chat Completions shape is the de-facto lingua franca
-  (OpenAI, DeepSeek, Groq, OpenRouter, Together, Mistral, local
-  Ollama / vLLM / LM Studio). Per-vendor adapters would be more
-  code per vendor without being more universal.
-- Default base URL is the real OpenAI endpoint (not a placeholder):
-  the adapter must work out of the box for the most common vendor,
-  and the registry + direct construction both honor
-  `OPENAI_COMPAT_BASE_URL` overrides.
-- `base_url=None` in direct construction means "from settings"
-  (not the module constant): during the smoke run this caught a
-  real trap — a directly-constructed adapter would otherwise have
-  silently called `api.openai.com` even with `OPENAI_COMPAT_BASE_URL`
-  pointed at a stub. Fixed before the smoke re-run (see below).
-- Keyless local servers still need a non-empty placeholder key:
-  the task's contract is missing key → `ProviderNotConfiguredError`,
-  so the adapter cannot distinguish "keyless server" from
-  "misconfigured". Documented in the config comment.
+**Gerbang + batas (fail-closed).** Allowlist 17 tool; `FORBIDDEN_TOOLS`
+19 tool (approve_plan, decide_review, create_waiver,
+mark_ready_for_export, create_export, upload_export_to_drive,
+resolve_revision_task, requeue_dead_letter, resume_job, …) —
+percobaan memanggil di luar allowlist melempar
+`ForbiddenToolError` SEBELUM pemanggilan. Ronde revisi maks 3,
+panggilan generasi maks 25, timeout poll job 300 dtk, iterasi
+self-validation maks 3 (batas tool M4). Temuan memblokir pada
+severity CRITICAL/MAJOR atau run FAIL (ambang yang sama dengan
+`list_blocking_findings`). Dokumen yang tetap memblokir setelah
+repair dilaporkan dengan temuannya dan TIDAK PERNAH disubmit.
+`PAUSED`/`CANCELLED` → BLOCKED (resume/requeue adalah tindakan
+operator). Setiap langkah masuk `result.audit`; state resumable
+(`project_id`, `plan_id`, `status`, `job_ids`) ditulis ke state
+file di setiap terminal return.
 
-### Evidence
+**Loop revisi (R2.5).** Per ronde: baca OPEN tasks → bangun
+instruksi revisi dari error task + findings terbaru
+(`list_findings`) → `revise_document` best-effort (dokumen tanpa
+revision — generasinya gagal sebelum membuat revision — dilewati,
+re-run yang memperbaikinya) → `generate_batch(node_ids=[node
+gagal + node BLOCKED olehnya])` → poll → DAG ulang. Node yang
+sukses di run berikutnya auto-resolve task-nya (R2.5); driver
+tidak pernah resolve manual. Ronde habis + OPEN tersisa →
+`NEEDS_HUMAN_REVISION` dengan daftar task eksak (dokumen valid
+tetap disubmit).
 
-- 22 new tests (`tests/test_provider_openai_compatible.py`,
-  MockTransport, no network): success + usage/id/finish_reason +
-  request contract (endpoint, Bearer header, body), parameter
-  mapping, default base URL + trailing-slash strip, model from
-  settings, capabilities, empty choices / empty content, 4xx ×4
-  non-transient, 429/5xx ×4 transient, timeout, missing key (adapter
-  + registry), missing model (adapter `ProviderError` non-transient
-  + registry `ProviderNotConfiguredError`), missing base URL.
-  22 passed.
-- Live smoke `~/workspace/gde-smoke/gde-openai-compat-live-smoke.py`
-  (real httpx to a local `http.server` stub, NOT MockTransport):
-  11/11 checks passed — round-trip content, identity, usage/id/
-  finish_reason, request contract seen by the stub, 401
-  non-transient, 429 + 500 transient, registry resolve +
-  `is_provider_configured`, missing key, slow-stub timeout
-  (3 s stub + 0.5 s client → `ProviderTimeoutError`).
-- `--live` mode exists (one real `generate()` against
-  `OPENAI_COMPAT_BASE_URL` / `OPENAI_COMPAT_API_KEY` / `AI_MODEL`
-  from env, key never printed) and is DOCUMENTED, not run: it needs
-  a user-chosen endpoint + key via Secure Vault + spend approval.
-  Until then the provider gate stays NOT_VERIFIED for a real vendor
-  call — stub + MockTransport evidence is not live evidence.
-- Full suite (branch): see PR checks. `alembic check` clean (no
-  migration in this PR).
+**Dua fakta identifier yang menentukan desain (ditemukan saat
+audit, sebelum menulis kode).** (1) Job item dan revision task
+menamai dokumen dengan kode stabil (`DOC-001`); tool dokumen
+butuh UUID baris Document — resolusi via `list_documents`
+(satu-satunya read MCP yang membawa `id` + `document_id` +
+`node_id`). (2) Draf template dari brief yang punya open
+questions SELALU gagal validasi (`VAL-PLACEHOLDER`, MAJOR —
+`[NEEDS_INPUT]` di tiap section) dan `run_self_validation`
+ESCALATED (placeholder tidak ada di `REPAIRABLE_RULES`) — jadi
+itu BUKAN kegagalan driver, melainkan terminal
+`NEEDS_HUMAN_REVISION` yang benar dengan info yang hilang
+disebut eksak; brief LENGKAP (tanpa open questions, semua topik
+section tercakup) menghasilkan draf yang lolos validasi dan
+mencapai review. Kedua perilaku ini dipatok oleh tes integrasi.
 
-### Failures met & fixed
+**Tes (terverifikasi independen 2 Des 2026 ~02:53 WIB).**
+`tests/test_control_plane_driver.py`: **14/14 lolos (7,25 dtk)** —
+11 unit test atas fake
+client (gate plan DRAFT, allowlist/forbidden disjoint +
+penolakan sebelum pemanggilan, happy path 3 review, ronde
+revisi terbatas lalu eskalasi, node BLOCKED ikut re-run, budget
+generasi, timeout poll, resume dari state file, submit yang
+sudah pending, eskalasi validasi) + 3 tes integrasi atas sesi FastMCP in-memory nyata
+(brief lengkap → human review; BRIEF3 open questions →
+eskalasi VAL-PLACEHOLDER; node N002 gagal (injeksi
+`_generate_one`) → NEEDS_HUMAN_REVISION lalu pulih setelah flag
+mati + task auto-resolve). **Full suite cabang: 434 passed, 1 skipped,
+0 failed (588,12 dtk)** — cabang berbasis main `2b4bc0c` (pra-#30),
+jadi 8 tes lebih sedikit dari main `1c5cc51` (442): 22 tes provider
+PR #30 belum ada di cabang ini, 14 tes driver belum ada di main;
+gabungan pasca-merge yang diharapkan 456 (belum terverifikasi —
+suite pasca-merge urusan parent). Verifikasi logika driver TANPA pytest
+sudah jalan (`/tmp/r44_driver_logic_check.py`, fake client):
+happy AWAITING_HUMAN_REVIEW 3 review / 1 panggilan generasi;
+gate AWAITING_PLAN_APPROVAL tanpa generate_batch; eskalasi
+NEEDS_HUMAN_REVISION 3 batch / 2 revise / 2 review.
 
-- Smoke 10/11 on the first run: `is_provider_configured()` returned
-  False — the smoke set key/model/base URL but not `AI_PROVIDER`
-  itself. Smoke bug, not adapter bug: the script now sets
-  `settings.ai_provider = "openai_compatible"` in stub setup.
-  Re-run: 11/11.
-- Direct-construction base-URL trap (above): first smoke draft
-  would have called the real OpenAI endpoint from a bare
-  `OpenAICompatibleAdapter()` because the constructor defaulted to
-  the module constant instead of settings. Fixed in the adapter
-  (`base_url=None` → settings) before any live-shaped call ran;
-  no real network call was ever made.
+**Tiga temuan verifikasi (sudah diperbaiki di cabang ini, bukan
+di dokumen saja).** (1) `_make_owner` membuat bare `User` tanpa
+personal workspace — `create_project` via MCP gagal `[not_found]
+no workspace found for the caller`, ketiga tes integrasi gagal di
+BRIEF; diperbaiki ke `auth_service.register` (membuat workspace,
+pola `test_mcp_server.py`). (2) Helper `_driver` menduplikasi
+kwarg `poll_timeout_seconds` (TypeError) — diperbaiki agar override
+menang. (3) Asumsi "brief lengkap → validasi PASS" SALAH dalam
+bentuk awalnya: `{**BRIEF3, "open_questions": []}` saja masih
+menghasilkan 8× `[NEEDS_INPUT]` (draf 8 section — 5 template +
+Purpose/Scope/Audience — tak satu pun topiknya disebut di
+free_text/purpose/scope, dan `_section_is_covered` hanya membaca
+nilai field itu) sehingga ketiga dokumen FAIL `VAL-PLACEHOLDER`
+dan driver berakhir `NEEDS_HUMAN_REVISION` — itu perilaku
+fail-closed yang BENAR, bukan bug driver. Perbaikan: `BRIEF_COMPLETE`
+kini memperkaya free_text dengan semua topik section (meniru BRIEF
+smoke); barulah draf lolos validasi dan mencapai review. Komentar
+di file tes dikoreksi sesuai fakta ini.
+
+**Live smoke 17/17 (2 Des 2026 ~02:50 WIB).**
+`~/workspace/gde-smoke/gde-r4-4-live-smoke.py`: driver CLI nyata
+atas server MCP stdio + worker `--once` nyata (template engine,
+tanpa provider): list-tools 66; run 1 → AWAITING_PLAN_APPROVAL
+(exit 0, tanpa job, PLAN 3 node); approve_plan operator via MCP →
+run 2 dengan template poison → NEEDS_HUMAN_REVISION (exit 1),
+2 OPEN tasks (N002, N003, `validation_error` /
+`GEN-DUPLICATE-SECTION`), N001 valid disubmit (1 review), audit
+hanya tool allowlist; perbaiki template (revisi v2) → run 3
+resume → AWAITING_HUMAN_REVIEW (exit 0), 3 review, tasks
+auto-resolve (OPEN 0 / RESOLVED 2), batch terakhir SUCCEEDED di
+semua node, dokumen IN_REVIEW + DRAFT; Redis PONG.
+
+**Satu temuan smoke (sudah diperbaiki).** `_child_env` smoke
+meneruskan `DATABASE_URL` hasil konversi `postgresql://` ke proses
+anak — venv tidak punya psycopg2, `create_engine` gagal, uvicorn
+tidak pernah naik (`/health` timeout 30 dtk). Diperbaiki ke URL
+mentah `.env` (`postgresql+psycopg://`), pola yang sama dengan
+`gde-r2-5-live-smoke.py`; konversi hanya untuk koneksi psycopg
+mentah.
+
+**Yang masih NOT_VERIFIED.** Provider live lewat driver (engine
+`provider` diterima tapi belum diuji live — gerbang provider
+roadmap); adopsi executor eksternal (§8 CONTROL_PLANE.md baru
+pemetaan, belum implementasi adapter); operasi jangka panjang /
+multi-proyek.

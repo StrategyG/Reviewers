@@ -6,23 +6,24 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR pending).**
-  New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
-  `OpenAICompatibleAdapter` speaks OpenAI Chat Completions
-  (`POST {base_url}/chat/completions`, `Authorization: Bearer`) against any
-  vendor or local server (OpenAI, DeepSeek, Groq, OpenRouter, Together,
-  Mistral, Ollama / vLLM / LM Studio). New settings `OPENAI_COMPAT_API_KEY`
-  + `OPENAI_COMPAT_BASE_URL` (default `https://api.openai.com/v1`); the
-  model comes from `AI_MODEL` — there is deliberately no universal default
-  model, and a missing key/model/base URL raises `ProviderNotConfiguredError`
-  (never a fallback to template or mock). Parameter mapping: `temperature`,
-  `top_p`, `max_tokens`, `response_format` passthrough; `usage` /
-  request id / `finish_reason` normalized like the Gemini adapter; 429/5xx
-  transient, 400/401/403/404 non-transient, timeout 120 s, max retries 2.
-  `capabilities` reports `structured_output=True` (response_format
-  passthrough is implemented; whether a server honors it is the server's
-  contract) and unknown token limits (`None`). The Gemini adapter is
-  untouched. No new MCP tools (66 total), no migration, no breaking changes.
+- **R4.4 — GDE as control plane / reference driver (PR pending).**
+  Documented pattern (`docs/CONTROL_PLANE.md`) + reference driver
+  (`app/control_plane/`, CLI `python -m app.control_plane run`) that
+  chains brief → plan → generate → validate → revise → review through
+  MCP tools only (17 of 66, allowlist-enforced; no new MCP tool, 66
+  tools total). The driver stops at the plan-approval gate
+  (`AWAITING_PLAN_APPROVAL`) and at the review gate
+  (`AWAITING_HUMAN_REVIEW`) and never calls `approve_plan`,
+  `decide_review`, `create_waiver`, `mark_ready_for_export`,
+  `create_export`, `upload_export_to_drive`, `resolve_revision_task`,
+  or any other approval / release / manual-override tool (G-3
+  ceiling, user decision 2 Dec 2026: DRAFT valid + ready for review).
+  The revision loop is driven by the R2.5 per-node outcomes
+  (`get_job_dag` + `list_revision_tasks`): failed nodes are revised
+  and re-run with the nodes they blocked, bounded by 3 rounds and a
+  25-generation-call budget, both fail-closed. Resumable via a state
+  file; every step audited. Template engine by default; live-provider
+  behaviour stays NOT_VERIFIED.
 
 - **R2.5 — batch generation orchestration / revision tasks (PR #29, wired).**
   Two new tools at `1.0.0` (`stable`): `list_revision_tasks` (read),
