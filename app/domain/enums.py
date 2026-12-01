@@ -87,6 +87,26 @@ class GenerationJobKind(str, enum.Enum):
     BATCH = "BATCH"
 
 
+class JobPriority(str, enum.Enum):
+    """Queue priority tier (R1.2).
+
+    Moved here from ``app.services.priority_queue`` during the R1.2
+    wiring (PR #21) so both the queue and the services that choose a
+    tier can share one enum without an import cycle. Order is
+    highest-first: PLAN_GENERATION > BATCH > EXPORT.
+
+    Wiring decision (user, 1 Des 2026): PRIORITY PER PROJECT — the
+    tier applies WITHIN each project's queues; the worker still
+    round-robins across projects (R1.1 fairness). The branch built
+    GLOBAL tier queues; those would let one busy project monopolize
+    the worker.
+    """
+
+    PLAN_GENERATION = "plan_generation"
+    BATCH = "batch"
+    EXPORT = "export"
+
+
 class TemplateLifecycleState(str, enum.Enum):
     """Lifecycle state of one template revision (R5.4).
 

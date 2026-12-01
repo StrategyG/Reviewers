@@ -22,7 +22,7 @@ import fakeredis
 import pytest
 
 from app.core.config import settings
-from app.domain.enums import GenerationJobStatus
+from app.domain.enums import GenerationJobStatus, JobPriority
 from app.models.job import GenerationJob
 from app.services import generation_service, job_queue
 from app.worker import process_next, run_worker
@@ -155,26 +155,37 @@ def test_retry_member_routes_to_project_queue(client, fake_redis):
     job_id = uuid.UUID(job["id"])
     project_id = uuid.UUID(project["id"])
     # Drop the job's original enqueue so the retry is counted alone.
-    assert fake_redis.rpop(job_queue.project_queue_key(project_id)) is not None
+    # (BATCH jobs enqueue on the project's BATCH tier, R1.2.)
+    assert fake_redis.rpop(
+        job_queue.project_priority_queue_key(project_id, JobPriority.BATCH)
+    ) is not None
     assert job_queue.queue_depth() == 0
 
     assert job_queue.schedule_retry(fake_redis, job_id, 0, project_id=project_id)
     assert job_queue.promote_due_retries(fake_redis) == 1
-    assert fake_redis.llen(job_queue.project_queue_key(project_id)) == 1
+    assert fake_redis.llen(
+        job_queue.project_priority_queue_key(project_id, JobPriority.BATCH)
+    ) == 1
     assert fake_redis.llen(settings.redis_queue_key) == 0
     assert job_queue.queue_depth() == 1
 
     # Legacy bare member + resolver.
     job2 = _batch(client, headers, plan)
-    assert fake_redis.rpop(job_queue.project_queue_key(project_id)) is not None
+    assert fake_redis.rpop(
+        job_queue.project_priority_queue_key(project_id, JobPriority.BATCH)
+    ) is not None
     assert job_queue.schedule_retry(fake_redis, uuid.UUID(job2["id"]), 0)
     assert job_queue.promote_due_retries(
         fake_redis, resolve_project=lambda jid: project_id) == 1
-    assert fake_redis.llen(job_queue.project_queue_key(project_id)) == 2
+    assert fake_redis.llen(
+        job_queue.project_priority_queue_key(project_id, JobPriority.BATCH)
+    ) == 2
 
     # Legacy bare member, no resolver: dropped, not promoted.
     job3 = _batch(client, headers, plan)
-    assert fake_redis.rpop(job_queue.project_queue_key(project_id)) is not None
+    assert fake_redis.rpop(
+        job_queue.project_priority_queue_key(project_id, JobPriority.BATCH)
+    ) is not None
     assert job_queue.schedule_retry(fake_redis, uuid.UUID(job3["id"]), 0)
     assert job_queue.promote_due_retries(fake_redis) == 0
     assert job_queue.retry_depth(fake_redis) == 0
@@ -186,9 +197,10 @@ def test_legacy_queue_still_drains(client, fake_redis):
     headers, project, plan = _setup_approved(client)
     job = _batch(client, headers, plan)
     # Move the payload to the legacy key by hand: drop the project
-    # queue entry and re-push it under the old key.
+    # queue entry (the BATCH tier, R1.2) and re-push it under the old key.
     assert job_queue.queue_depth() == 1
-    payload = fake_redis.rpop(job_queue.project_queue_key(project["id"]))
+    payload = fake_redis.rpop(
+        job_queue.project_priority_queue_key(project["id"], JobPriority.BATCH))
     assert payload is not None
     fake_redis.lpush(settings.redis_queue_key, payload)
     assert job_queue.queue_depth() == 1

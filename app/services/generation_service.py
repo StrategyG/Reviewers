@@ -73,7 +73,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_events, job_queue, local_draft, provider_usage, redelivery, style as style_service, template_service
+from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, style as style_service, template_service
 from app.services.context_service import assemble_context
 from app.services.sync_redelivery import execute_sync_with_redelivery
 
@@ -200,6 +200,105 @@ def topological_order(nodes: list[DocumentNode], deps: list[Dependency]) -> list
             "generation order cannot be determined"
         )
     return order
+
+
+def _dag_nodes_for_job(items: list[dict], plan: DocumentPlan) -> list:
+    """DAG nodes for a batch job's items (R1.3).
+
+    Prerequisites are computed with exactly the edge rules of
+    ``topological_order`` above (only ``_ORDERING_DEP_TYPES`` count;
+    REQUIRED_BY flips the edge; a dependency on a node the job does
+    not cover is dropped, so the executor's fail-closed unknown-dep
+    check never fires for out-of-job prerequisites — the job simply
+    does not own that upstream). The executor (``job_dag``) derives
+    the same topological order from these edges.
+    """
+    node_ids = [it["node_id"] for it in items]
+    id_set = set(node_ids)
+    prereqs: dict[str, set[str]] = {nid: set() for nid in node_ids}
+    for dep in plan.dependencies:
+        if dep.type.value not in _ORDERING_DEP_TYPES:
+            continue
+        src, tgt = dep.source_node_id, dep.target_node_id
+        if src not in id_set or tgt not in id_set:
+            continue
+        if dep.direction.value == "DEPENDS_ON":
+            prereqs[src].add(tgt)  # source needs target first
+        else:  # REQUIRED_BY: source is needed by target -> source first
+            prereqs[tgt].add(src)
+    return [
+        job_dag.DagNode(nid, depends_on=tuple(sorted(prereqs[nid])))
+        for nid in node_ids
+    ]
+
+
+def build_dag_report(items: list[dict], plan: DocumentPlan | None) -> dict:
+    """DAG execution report for a batch job, reconstructed from its
+    persisted items (R1.3, read path for ``get_job_dag``).
+
+    The driver computes the same report in memory while running; this
+    rebuilds it from the checkpoint vocabulary so a finished job's
+    report survives the process: SUCCEEDED / FAILED stay; SKIPPED
+    reads as BLOCKED with ``blocked_by`` = the prerequisites that
+    failed or are themselves blocked, and ``reason`` = the item's
+    stored error (the driver's exact DAG reason for jobs run after
+    the R1.3 wiring); PENDING / RUNNING read as PENDING. Same dict
+    shape as ``DagExecutionReport.to_dict()``.
+    """
+    if plan is not None:
+        nodes = _dag_nodes_for_job(items, plan)
+    else:
+        nodes = [job_dag.DagNode(it["node_id"]) for it in items]
+    try:
+        order = [n.node_id for n in job_dag.topological_order(nodes)]
+    except ValueError:
+        # A cyclic plan cannot have run; report the stored order.
+        order = [it["node_id"] for it in items]
+    prereqs = {n.node_id: set(n.depends_on) for n in nodes}
+    by_id = {it["node_id"]: it for it in items}
+    results: dict[str, dict] = {}
+    for node_id in order:
+        item = by_id.get(node_id, {})
+        status = item.get("status", "PENDING")
+        if status == "SUCCEEDED":
+            dag_status = "SUCCEEDED"
+        elif status == "FAILED":
+            dag_status = "FAILED"
+        elif status == "SKIPPED":
+            dag_status = "BLOCKED"
+        else:
+            dag_status = "PENDING"
+        blocked_by: list[str] = []
+        reason = item.get("error") or ""
+        if dag_status == "BLOCKED":
+            blocked_by = sorted(
+                p for p in prereqs.get(node_id, set())
+                if by_id.get(p, {}).get("status") in ("FAILED", "SKIPPED")
+            )
+            if not reason:
+                reason = (
+                    "Blocked by upstream dependency failure: "
+                    + "; ".join(blocked_by)
+                )
+        results[node_id] = {
+            "node_id": node_id,
+            "status": dag_status,
+            "output": None,
+            "error": item.get("error") if dag_status in ("FAILED", "BLOCKED") else None,
+            "blocked_by": blocked_by,
+            "reason": reason if dag_status in ("FAILED", "BLOCKED") else "",
+        }
+    succeeded = tuple(n for n in order if results[n]["status"] == "SUCCEEDED")
+    failed = tuple(n for n in order if results[n]["status"] == "FAILED")
+    blocked = tuple(n for n in order if results[n]["status"] == "BLOCKED")
+    return {
+        "execution_order": list(order),
+        "results": results,
+        "succeeded_ids": list(succeeded),
+        "failed_ids": list(failed),
+        "blocked_ids": list(blocked),
+        "blocked_reasons": {n: results[n]["reason"] for n in blocked},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1121,7 +1220,10 @@ def generate_single(
             target_revision_id=target_revision_id, provider_feedback=provider_feedback,
             allow_unapproved_plan=allow_unapproved_plan, style=style,
         )
-        if job_queue.enqueue_job(job.id):
+        if job_queue.enqueue_job(
+            job.id, job.project_id,
+            priority=priority_queue.priority_for_job(job),
+        ):
             db.refresh(job)
             return job, None, None
         # Enqueue failed after the availability check: fall through
@@ -1279,7 +1381,10 @@ def generate_batch(
         stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
         style=style,
     )
-    if async_mode and job_queue.enqueue_job(job.id, job.project_id):
+    if async_mode and job_queue.enqueue_job(
+        job.id, job.project_id,
+        priority=priority_queue.priority_for_job(job),
+    ):
         db.refresh(job)
         return job
     # No queue (or the enqueue failed): run in-process behind the P3
@@ -1491,7 +1596,6 @@ def _run_batch_items(
     # checkpoint). After a rollback the list is re-synced from the
     # database row and the loop continues by index.
     items: list[dict] = [dict(it) for it in (job.items or [])]
-    failed_nodes: set[str] = {it["node_id"] for it in items if it.get("status") == "FAILED"}
     processed = sum(1 for it in items if it.get("status") == "SUCCEEDED")
     # M8: track this run (kept across resume/retry; restarted when the
     # previous run reached a terminal state). Sync already-SUCCEEDED
@@ -1502,23 +1606,39 @@ def _run_batch_items(
             _m8_report(job.id, completed_units=processed,
                        finished_document_id=it["node_id"],
                        finished_revision_id=it.get("revision_id"))
-    idx = 0
-    while idx < len(items):
-        item = items[idx]
-        if item.get("status") == "SUCCEEDED":
-            idx += 1
-            continue
-        # Dependents of a failed document are skipped, not generated
-        # from a missing upstream.
-        deps = [d for d in plan.dependencies
-                if d.source_node_id == item["node_id"] and d.type.value in _ORDERING_DEP_TYPES]
-        if any(d.target_node_id in failed_nodes for d in deps):
-            item["status"] = "SKIPPED"
-            item["error"] = "skipped: an upstream document failed to generate"
-            job.items = items
+    # R1.3: drive the batch through the Job DAG executor. Nodes are the
+    # job's items; execute_dag runs them in topological order and marks
+    # dependents of a failed node BLOCKED (with the exact reason)
+    # instead of generating from a missing upstream — the loop's old
+    # skip check, now with a report. A cycle fails closed here, before
+    # any generation (the executor raises ValueError; surfaced as the
+    # same ValidationError the plan-ordering helper raises).
+    dag_nodes = _dag_nodes_for_job(items, plan)
+    try:
+        ordered_nodes = job_dag.topological_order(dag_nodes)
+    except ValueError as exc:
+        raise ValidationError(str(exc)) from exc
+    order_ids = [n.node_id for n in ordered_nodes]
+
+    def _find_item(node_id: str) -> dict:
+        return next(it for it in items if it["node_id"] == node_id)
+
+    def _restore_project_state() -> None:
+        if project.state == ProjectState.GENERATING:
+            project.state = previous_state
             db.commit()
-            idx += 1
-            continue
+
+    def _run_dag_node(node: job_dag.DagNode) -> None:
+        """Generate one DAG node (one document). Already-SUCCEEDED
+        nodes are no-ops. Pause/cancel/stop_after raise DagStop — a
+        clean stop, NOT a node failure: the remaining nodes stay
+        PENDING for a later resume. A DomainError marks the item
+        FAILED and re-raises so the executor marks it FAILED and
+        BLOCKs only its dependents."""
+        nonlocal job, processed
+        item = _find_item(node.node_id)
+        if item.get("status") == "SUCCEEDED":
+            return
         # Pause / cancel requested between documents (DB flag, or the
         # M8 tracker flag set by request_cancel).
         db.refresh(job)
@@ -1531,17 +1651,13 @@ def _run_batch_items(
                    project_id=project.id, entity_type="generation_job", entity_id=job.id,
                    detail={"processed": processed})
             db.commit()
-            if project.state == ProjectState.GENERATING:
-                project.state = previous_state
-                db.commit()
-            return
+            _restore_project_state()
+            raise job_dag.DagStop("job cancelled")
         if job.status == GenerationJobStatus.PAUSED:
             job.items = items
             db.commit()
-            if project.state == ProjectState.GENERATING:
-                project.state = previous_state
-                db.commit()
-            return
+            _restore_project_state()
+            raise job_dag.DagStop("job paused")
         if stop_after is not None and processed >= stop_after:
             job.status = GenerationJobStatus.PAUSED
             job.items = items
@@ -1549,18 +1665,16 @@ def _run_batch_items(
                    entity_type="generation_job", entity_id=job.id,
                    detail={"reason": "stop_after limit reached", "processed": processed})
             db.commit()
-            if project.state == ProjectState.GENERATING:
-                project.state = previous_state
-                db.commit()
-            return
-        node = nodes_by_id[item["node_id"]]
+            _restore_project_state()
+            raise job_dag.DagStop("stop_after limit reached")
+        node_obj = nodes_by_id[item["node_id"]]
         item["status"] = "RUNNING"
         job.items = items
         job.status = GenerationJobStatus.RUNNING
         db.commit()
         try:
             revision = _generate_one(
-                db, project=project, plan=plan, node=node, actor=actor, job=job,
+                db, project=project, plan=plan, node=node_obj, actor=actor, job=job,
                 mode=item_mode, engine=engine, provider_name=provider_name,
                 instruction=instruction, section=item_section,
                 target_format=item_target_format,
@@ -1573,17 +1687,16 @@ def _run_batch_items(
             db.rollback()
             job = db.get(GenerationJob, job.id)
             # Re-sync the canonical list from the persisted row (the
-            # rollback discarded the in-memory RUNNING state).
-            items = [dict(it) for it in (job.items or [])]
-            item = items[idx]
+            # rollback discarded the in-memory RUNNING state). The
+            # slice assignment keeps the closure's list object.
+            items[:] = [dict(it) for it in (job.items or [])]
+            item = _find_item(node.node_id)
             item["status"] = "FAILED"
             item["error"] = f"{exc.code}: {exc.message}"
             item["attempts"] = job.attempts
-            failed_nodes.add(item["node_id"])
             job.items = items
             db.commit()
-            idx += 1
-            continue
+            raise
         item["status"] = "SUCCEEDED"
         item["revision_id"] = str(revision.id)
         item["revision_version"] = revision.version
@@ -1598,14 +1711,35 @@ def _run_batch_items(
         _m8_report(
             job.id, completed_units=processed,
             current_document_id=next(
-                (it["node_id"] for it in items[idx + 1:]
-                 if it.get("status") != "SUCCEEDED"),
+                (nid for nid in order_ids[order_ids.index(node.node_id) + 1:]
+                 if _find_item(nid).get("status") != "SUCCEEDED"),
                 None,
             ),
             finished_document_id=item["node_id"],
             finished_revision_id=str(revision.id),
         )
-        idx += 1
+
+    try:
+        dag_report = job_dag.execute_dag(dag_nodes, _run_dag_node)
+    except job_dag.DagStop:
+        # Clean stop: the job is already PAUSED/CANCELLED with its
+        # checkpoints committed; the remaining nodes stay PENDING.
+        return
+    # The executor marked dependents of failed nodes BLOCKED; the
+    # persisted checkpoint vocabulary stays SKIPPED, with the DAG's
+    # exact reason as the error so the job report says why.
+    if dag_report.blocked_ids:
+        for node_id in dag_report.blocked_ids:
+            blocked_item = _find_item(node_id)
+            blocked_item["status"] = "SKIPPED"
+            blocked_item["error"] = dag_report.results[node_id].reason
+        job.items = items
+        db.commit()
+    logger.info(
+        "batch job %s DAG: %d succeeded, %d failed, %d blocked",
+        job.id, len(dag_report.succeeded_ids), len(dag_report.failed_ids),
+        len(dag_report.blocked_ids),
+    )
     # All items reached a terminal state.
     items = list(job.items or [])
     if any(it.get("status") in ("FAILED", "SKIPPED") for it in items):
@@ -2014,7 +2148,10 @@ def generate_long_document(
     job.parameters = params
     db.commit()
     async_mode = run_async if run_async is not None else job_queue.queue_available()
-    if async_mode and job_queue.enqueue_job(job.id):
+    if async_mode and job_queue.enqueue_job(
+        job.id, job.project_id,
+        priority=priority_queue.priority_for_job(job),
+    ):
         db.refresh(job)
         return job
     # No queue (or the enqueue failed): run in-process behind the P3
@@ -2109,7 +2246,10 @@ def resume_job(db: Session, *, job: GenerationJob, actor: User) -> GenerationJob
     if job_queue.queue_available():
         job.status = GenerationJobStatus.QUEUED
         db.commit()
-        if job_queue.enqueue_job(job.id, job.project_id):
+        if job_queue.enqueue_job(
+            job.id, job.project_id,
+            priority=priority_queue.priority_for_job(job),
+        ):
             db.refresh(job)
             return job
         # Enqueue failed after the availability check: fall through

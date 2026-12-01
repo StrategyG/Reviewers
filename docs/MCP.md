@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (60)
+## Tools (62)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -211,6 +211,8 @@ form `[code] message`, using the same codes as the REST API
 | `deprecate_template_version` | OWNER/ADMIN/EDITOR of the template's project (any user for a global template) | Deprecate one template revision (R5.4): ACTIVE → DEPRECATED; requires the replacement revision to exist + a migration guide; audited as `template.deprecated` |
 | `retire_template_version` | OWNER/ADMIN/EDITOR of the template's project (any user for a global template) | Retire one template revision (R5.4): DEPRECATED → RETIRED; a never-deprecated revision cannot be retired; audited as `template.retired` |
 | `get_template_migration_guide` | any member of the template's project (any user for a global template) | Lifecycle record for one template revision (R5.4): state, replacement version, migration guide |
+| `get_priority_queue_depths` | any member | Waiting jobs per priority tier for one project (R1.2): plan_generation / batch / export counts, the pre-wiring per-project queue (drain tier), and the total |
+| `get_job_dag` | any member | DAG execution report for one job (R1.3): topological execution order, per-node status (SUCCEEDED / FAILED / BLOCKED / PENDING), and for blocked nodes exactly which upstream nodes failed and why |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
@@ -745,6 +747,57 @@ lifecycle persistence + transition enforcement + roles/errors) on top
 of the service unit tests in `tests/test_r1_4_r5_governance.py`
 (6 tests) and the redelivery helpers in `app/services/redelivery.py`.
 
+## Priority queues + Job DAG (R1.2+R1.3)
+
+- **R1.2 — priority queues, PER PROJECT.** Each project has its own
+  set of tier LISTs in Redis
+  (`{queue_key}:{project_id}:priority:{plan_generation|batch|export}`),
+  popped highest-tier first with a per-project starvation guard
+  (after 4 consecutive PLAN_GENERATION pops for a project, the next
+  pop is forced from a lower tier of that project). The worker still
+  round-robins ACROSS projects (R1.1 fairness is kept): priority
+  never lets one project jump another project's turn. The tier for a
+  job is derived from its shape — SINGLE-kind jobs and one-node BATCH
+  jobs (the async-first single generation, P3, creates a one-node
+  BATCH job, not a SINGLE row) ride PLAN_GENERATION; multi-node
+  BATCH jobs ride BATCH; EXPORT is reserved (exports are synchronous
+  today, so the tier is normally empty). Retries keep their original
+  tier: promotion resolves it from the job row
+  (`redelivery.resolve_job_priority`, used by the worker loop and the
+  watchdog sweep alike). Payloads enqueued before the wiring sit in
+  the old per-project queue and drain as the project's lowest tier;
+  the legacy single queue still drains last, globally. The old
+  `BLMPOP`-over-project-queues pop is replaced by a polling pop
+  (same `dequeue_job_id` contract: None on timeout, malformed
+  payloads logged and skipped) because a single blocking pop cannot
+  express a guard that depends on per-project state.
+- **R1.3 — Job DAG.** The batch driver (`_run_batch_items`) runs the
+  job's items through `job_dag.execute_dag`: nodes in topological
+  order (same edge rules as `generation_service.topological_order` —
+  only REQUIRES / DERIVES_FROM / INFORMS count, REQUIRED_BY flips
+  the edge, dependencies on nodes outside the job are dropped), a
+  node's failure BLOCKs only its dependents (with the exact reason:
+  which upstream failed and its error), and a dependency cycle fails
+  closed with `ValidationError` before any generation. Pause /
+  cancel / `stop_after` raise `DagStop` — a clean stop, not a node
+  failure — so the remaining nodes stay PENDING for a later resume.
+  The persisted checkpoint vocabulary stays SKIPPED for blocked
+  nodes (their error carries the DAG's exact reason); `get_job_dag`
+  rebuilds the report from the checkpoints (SKIPPED reads as
+  BLOCKED), so it works for finished, running, and never-started
+  jobs. Sectional (M2) jobs still dispatch to the section runner —
+  the DAG applies to the plain batch path only.
+
+Tests: `tests/test_mcp_r1_2_r1_3_wiring.py` (8 tests — worker
+round-robin fairness across projects, guard within one project,
+enqueue tier mapping single-vs-batch, retry promotion keeping the
+single tier, DAG failure blocking only dependents with the exact
+reason, DAG failure leaving an independent branch running, cycle
+fail-closed, pause stopping cleanly with remaining nodes PENDING,
+plus the two MCP tools' roles/errors) on top of the service unit
+tests in `tests/test_worker_r1_2_r1_3.py` (9 tests, incl. the
+per-project guard isolation and the legacy-queue drain tier).
+
 ## Tool versioning (P7) + deployment & recovery (P8)
 
 **Tool versioning (P7).** Every tool carries a semantic version
@@ -1023,7 +1076,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (60 / 4 / 2);
+- exact tool/resource/prompt inventory (62 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -1084,7 +1137,7 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 37 write tools of 60),
+inventory (`WRITE_TOOLS` = exactly the 37 write tools of 62),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired

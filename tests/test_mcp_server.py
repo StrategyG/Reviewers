@@ -63,6 +63,8 @@ EXPECTED_TOOLS = {
     "get_finding_analytics", "get_approval_latency", "export_audit_trail",
     "get_template_lifecycle", "deprecate_template_version",
     "retire_template_version", "get_template_migration_guide",
+    # R1.2+R1.3: priority queues + Job DAG (60 -> 62): 2 read.
+    "get_priority_queue_depths", "get_job_dag",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).

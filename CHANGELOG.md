@@ -6,6 +6,26 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R1.2+R1.3 — per-project priority queues + Job DAG driver (PR #21, wired).**
+  Two new tools at `1.0.0` (`stable`): `get_priority_queue_depths`,
+  `get_job_dag` (read; `WRITE_TOOLS` stays 37; 62 tools total). R1.2:
+  each project has its own tier queues
+  (`{queue_key}:{project_id}:priority:{plan_generation|batch|export}`),
+  popped highest-tier first with a per-project starvation guard
+  (4 consecutive plan-tier pops force a lower tier); the worker still
+  round-robins across projects (R1.1 fairness kept). The tier is
+  derived from the job shape — SINGLE-kind and one-node BATCH jobs
+  (async-first single generation) ride PLAN_GENERATION, multi-node
+  BATCH jobs ride BATCH; retries keep their tier. Pre-wiring payloads
+  drain as the lowest tier; the legacy single queue still drains
+  last. R1.3: the batch driver runs through `job_dag.execute_dag`
+  (topological order; a failure BLOCKs only its dependents, with the
+  exact reason; cycles fail closed before any generation; pause /
+  cancel / `stop_after` stop cleanly via `DagStop`, leaving nodes
+  PENDING). No breaking changes — every other tool keeps its name
+  and signature; the worker pop changes from one `BLMPOP` to a
+  polling pop with the same timeout contract.
+
 - **R1.4+R5 — sync-path redelivery + governance (PR #24, wired).**
   Seven new tools at `1.0.0` (`stable`): `get_finding_analytics`,
   `get_approval_latency`, `export_audit_trail` (read),

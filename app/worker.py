@@ -147,6 +147,14 @@ def _resolve_project(job_id) -> uuid.UUID | None:
         return None
 
 
+def _resolve_job_priority(job_id):
+    """Queue tier for a job id (R1.2) — used at retry promotion so a
+    retried job keeps its original tier instead of dropping to the
+    default. Delegates to the one canonical resolver in redelivery
+    (the watchdog sweep uses the same one)."""
+    return redelivery.resolve_job_priority(job_id)
+
+
 def start_watchdog_loop(
     *, client=None, interval_seconds: float | None = None,
 ) -> WatchdogLoop:
@@ -184,7 +192,7 @@ def _slot_loop(client, *, timeout: int, stop_event: threading.Event) -> int:
             # Promote due retries before every poll: a retry whose
             # eligibility time arrived while BLMPOP was blocking must
             # not wait for the next queue event.
-            job_queue.promote_due_retries(client, resolve_project=_resolve_project)
+            job_queue.promote_due_retries(client, resolve_project=_resolve_project, resolve_priority=_resolve_job_priority)
             process_next(client, timeout=timeout)
         except Exception:  # noqa: BLE001 - a broken Redis client is fatal; exit for the supervisor
             logger.exception("worker: Redis client failed; exiting")
@@ -321,7 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                 settings.redis_queue_key, concurrency)
     redelivery.reconcile_retries(client=client)
     if args.once:
-        job_queue.promote_due_retries(client, resolve_project=_resolve_project)
+        job_queue.promote_due_retries(client, resolve_project=_resolve_project, resolve_priority=_resolve_job_priority)
         try:
             process_next(client, timeout=args.timeout)
         except Exception:  # noqa: BLE001 - a broken Redis client is fatal; exit for the supervisor

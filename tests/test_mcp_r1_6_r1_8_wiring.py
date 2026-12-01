@@ -32,6 +32,7 @@ from sqlalchemy import select, text
 from app.domain.enums import (
     AuditEventType,
     GenerationJobStatus,
+    JobPriority,
     Role,
 )
 from app.models.audit import AuditEvent
@@ -134,16 +135,17 @@ def test_bulk_pause_resume_cancel_via_tool(
     assert events[0].detail["affected_job_ids"] == [job_ids[0]]
 
     # 2. RESUME: PAUSED -> QUEUED, re-enqueued on the PROJECT queue.
-    # (The queue already holds the 3 creation payloads; the resume
-    # must add exactly one more, on the project queue — not legacy.)
+    # (The queue already holds the 3 creation payloads, on the BATCH
+    # tier; the resume must add exactly one more, on the project
+    # queue — not legacy.)
     queue_before = fake_redis.llen(
-        job_queue.project_queue_key(project["id"]))
+        job_queue.project_priority_queue_key(project["id"], JobPriority.BATCH))
     out = _call_bulk(monkeypatch, owner, project["id"], "resume")
     assert out["affected_job_ids"] == [job_ids[0]]
     assert out["re_enqueued_count"] == 1
     assert _job_row(job_ids[0]).status == GenerationJobStatus.QUEUED
     assert fake_redis.llen(
-        job_queue.project_queue_key(project["id"])) == queue_before + 1
+        job_queue.project_priority_queue_key(project["id"], JobPriority.BATCH)) == queue_before + 1
     assert fake_redis.llen("gde:jobs:queue") == 0  # not the legacy queue
 
     # 3. CANCEL: terminal jobs untouched; cancel_requested mirrors cancel_job.
@@ -226,10 +228,10 @@ def test_watchdog_loop_reconciles_stale_job_on_its_own(
         )
         db.commit()
 
-    # The queue already holds the creation payload; the sweep must
-    # add exactly one more (the promoted retry).
+    # The queue already holds the creation payload (BATCH tier); the
+    # sweep must add exactly one more (the promoted retry).
     queue_before = fake_redis.llen(
-        job_queue.project_queue_key(project["id"]))
+        job_queue.project_priority_queue_key(project["id"], JobPriority.BATCH))
     loop = start_watchdog_loop(client=fake_redis, interval_seconds=0.05)
     try:
         time.sleep(0.35)
@@ -247,7 +249,7 @@ def test_watchdog_loop_reconciles_stale_job_on_its_own(
     # on the project's queue, ready for the worker.
     assert job_queue.retry_depth(fake_redis) == 0
     assert fake_redis.llen(
-        job_queue.project_queue_key(project["id"])) == queue_before + 1
+        job_queue.project_priority_queue_key(project["id"], JobPriority.BATCH)) == queue_before + 1
 
 
 def test_watchdog_loop_keeps_running_when_a_sweep_fails(monkeypatch):

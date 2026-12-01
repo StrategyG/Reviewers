@@ -54,12 +54,33 @@ from app.domain.errors import ConflictError, NotFoundError
 from app.infra.db.session import SessionLocal
 from app.models.dead_letter import DeadLetterJob
 from app.models.job import GenerationJob
-from app.services import audit_service, job_events, job_queue
+from app.services import audit_service, job_events, job_queue, priority_queue
 
 logger = logging.getLogger(__name__)
 
 # Error code on the job row when its delivery attempts are exhausted.
 WORKER_ATTEMPTS_EXHAUSTED = "worker_attempts_exhausted"
+
+
+def resolve_job_priority(job_id):
+    """Queue tier for a job id (R1.2) — used at retry promotion so a
+    retried job keeps its original tier instead of dropping to the
+    default. Returns a ``JobPriority`` or None (the caller defaults
+    to BATCH). Never raises. One canonical resolver: the worker loop
+    and the watchdog sweep both use it."""
+    import uuid as _uuid
+
+    try:
+        job_uuid = job_id if isinstance(job_id, _uuid.UUID) else _uuid.UUID(str(job_id))
+    except (ValueError, TypeError):
+        return None
+    try:
+        with SessionLocal() as db:
+            job = db.get(GenerationJob, job_uuid)
+            return priority_queue.priority_for_job(job) if job is not None else None
+    except Exception:
+        logger.exception("could not resolve priority for job %s", job_id)
+        return None
 
 
 def _utcnow() -> datetime:
@@ -469,7 +490,13 @@ def requeue_dead_letter(job_id: uuid.UUID, *, client=None) -> GenerationJob:
         db.refresh(job)
         if client is None:
             client = job_queue.get_redis_client()
-        enqueued = job_queue.enqueue_job(job.id, job.project_id) if client is not None else False
+        enqueued = (
+            job_queue.enqueue_job(
+                job.id, job.project_id,
+                priority=priority_queue.priority_for_job(job),
+            )
+            if client is not None else False
+        )
         if not enqueued:
             logger.warning(
                 "requeued job %s is QUEUED but Redis is unavailable; "
