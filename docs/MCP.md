@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (53)
+## Tools (60)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -204,6 +204,13 @@ form `[code] message`, using the same codes as the REST API
 | `requeue_dead_letter` | OWNER/ADMIN/EDITOR | Requeue a DEAD job for a fresh attempt (manual human decision; job resumes from checkpoints, attempts reset; row stays REQUEUED as audit trail) |
 | `reconcile_stale_running` | OWNER/ADMIN/EDITOR | Find RUNNING jobs of one project presumed orphaned by a dead worker; dry-run by default (`apply: false`), `apply: true` retries/dead-letters them like a worker failure |
 | `bulk_job_action` | OWNER/ADMIN/EDITOR | Pause, resume, or cancel a project's jobs in one audited action (R1.8): terminal jobs are never mutated (reported as `skipped_job_ids`), other projects never touched; resume re-enqueues on the project queue; cancel is final (see "Worker watchdog + bulk job operations" below) |
+| `get_finding_analytics` | any member | Recurring validation findings + waivers aggregated into advisory template-improvement suggestions (R5.1): strictly advisory (`advisory_only=true`, `auto_applied=false`) — a human applies them as a new template revision |
+| `get_approval_latency` | any member | Time-in-review per document with SLA escalation (R5.2): reviews pending longer than `sla_hours` (default 48) escalate to the project owner; escalation never auto-approves |
+| `export_audit_trail` | any member | One-click export of the project's full audit trail (R5.3): JSON or CSV (`format`, default `json`), oldest first, with `event_count` |
+| `get_template_lifecycle` | any member of the template's project (any user for a global template) | Every revision of a template with its lifecycle state (R5.4): ACTIVE / DEPRECATED / RETIRED; a revision with no stored record is ACTIVE |
+| `deprecate_template_version` | OWNER/ADMIN/EDITOR of the template's project (any user for a global template) | Deprecate one template revision (R5.4): ACTIVE → DEPRECATED; requires the replacement revision to exist + a migration guide; audited as `template.deprecated` |
+| `retire_template_version` | OWNER/ADMIN/EDITOR of the template's project (any user for a global template) | Retire one template revision (R5.4): DEPRECATED → RETIRED; a never-deprecated revision cannot be retired; audited as `template.retired` |
+| `get_template_migration_guide` | any member of the template's project (any user for a global template) | Lifecycle record for one template revision (R5.4): state, replacement version, migration guide |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
@@ -674,6 +681,70 @@ the watchdog loop reconciling a stale job on its own + surviving a
 failed sweep) on top of the service unit tests in
 `tests/test_worker_r1_6_r1_8.py`.
 
+## Sync-path redelivery + governance (R1.4+R5)
+
+- **R1.4 — sync-path redelivery.** When Redis is down, `generate_batch`
+  / `generate_document` run in-process behind the P3 timeout guard.
+  That path used to fail a job at the first unexpected exception; it
+  now gets the same retry / dead-letter semantics as the Redis path:
+  the sync thread wraps the run in `execute_sync_with_redelivery`
+  (`worker_max_attempts`, default 3; `worker_backoff_seconds`,
+  default `5,15,45`). Each failed attempt records `RETRY_QUEUED` +
+  `next_retry_at` + a `JOB_RETRIED` audit (batch jobs are re-claimed
+  by the next attempt; single jobs stay RUNNING — the worker never
+  claims singles, so parking one as `RETRY_QUEUED` would strand it).
+  A job cancelled / paused mid-run is never resurrected by a retry
+  or dead-lettered. On the last attempt the job is dead-lettered
+  directly (same row + `worker_attempts_exhausted` code +
+  `JOB_DEAD_LETTERED` audit as the worker path) — there is no Redis
+  queue to schedule a retry through. A job that fails once and then
+  succeeds has its stale retry error fields cleared, so a SUCCEEDED
+  row never carries an error. The P3 timeout guard is unchanged:
+  worst-case backoff (5 + 15s) fits inside the 120s guard; past the
+  guard the thread keeps retrying in the background like any other
+  backgrounded run. Scope note: the wrapper retries exceptions
+  escaping to the thread entry — the same scope as the worker's
+  `handle_worker_failure`. Failures handled inside a run (a
+  deterministic validation failure, a per-item failure) keep their
+  existing handling and are not retried by the wrapper.
+- **R5.1 — finding/waiver analytics** (`get_finding_analytics`).
+  Findings and waivers of a project are aggregated by (rule, section)
+  and recurring ones (count ≥ `recurrence_threshold`, default 2) are
+  proposed as template improvements — strictly advisory. Waivers map
+  by scope: RULE → the waived rule (section `general`), FINDING → the
+  finding's rule/section, DOCUMENT → rule `UNKNOWN` / section
+  `general`.
+- **R5.2 — approval latency** (`get_approval_latency`). Time-in-review
+  per document; submitted time is the review's `created_at`. Reviews
+  pending longer than `sla_hours` (default 48) escalate to the project
+  owner (`escalated_to_owner_id`, `auto_approved: false`) — escalation
+  only notifies, it never approves.
+- **R5.3 — audit export** (`export_audit_trail`). The first read
+  surface over the audit log: every `AuditEvent` of the project,
+  oldest first, as JSON or CSV.
+- **R5.4 — template lifecycle** (`get_template_lifecycle`,
+  `deprecate_template_version`, `retire_template_version`,
+  `get_template_migration_guide`). Lifecycle state is durable: the
+  in-memory `TemplateLifecycleRegistry` (pure transition logic) is
+  hydrated from `template_lifecycle` rows and persisted back — it
+  cannot survive across MCP stdio calls on its own, so a database
+  table (`alembic 59eec2d58166`) is the store. A revision with no row
+  is ACTIVE. `deprecate` requires ACTIVE + an existing replacement
+  revision + a migration guide; `retire` requires DEPRECATED. Both
+  writes are audited (`template.deprecated` / `template.retired`,
+  actor recorded). Access: project-scoped templates require project
+  membership (WRITE_ROLES for writes, READ_ROLES for reads); global
+  templates are shared infrastructure — any authenticated MCP user
+  may act on them.
+
+Tests: `tests/test_mcp_r1_4_r5_wiring.py` (9 tests — sync batch
+retry-then-succeed, sync batch exhaust-into-dead-letter, redelivery
+guards, sync single retry-keeping-RUNNING, analytics advisory-only,
+latency escalation without auto-approval, audit JSON+CSV export,
+lifecycle persistence + transition enforcement + roles/errors) on top
+of the service unit tests in `tests/test_r1_4_r5_governance.py`
+(6 tests) and the redelivery helpers in `app/services/redelivery.py`.
+
 ## Tool versioning (P7) + deployment & recovery (P8)
 
 **Tool versioning (P7).** Every tool carries a semantic version
@@ -952,7 +1023,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (53 / 4 / 2);
+- exact tool/resource/prompt inventory (60 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -1013,7 +1084,7 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 35 write tools of 53),
+inventory (`WRITE_TOOLS` = exactly the 37 write tools of 60),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired

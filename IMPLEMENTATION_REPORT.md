@@ -2511,3 +2511,141 @@ Tidak ada REST API / UI baru, per keputusan user 29 Nov 2026
   user). CI 4/4 harus dicek setelah push.
 - Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
 - #21/#24 draft, belum di-wire; R2.3 tetap terbuka.
+
+## Addendum — R1.4+R5 wiring (PR #24, 1 Des 2026)
+
+Wiring cabang `roadmap/r1-4-r5-governance` (rebased bersih ke main
+`f8e6b35`, squash 1 commit). Branch membawa service
+`sync_redelivery.py` + `governance_service.py` dan 6 tes service;
+wiring menambah tool MCP, dead-letter/redelivery di jalur sync, dan
+penyimpanan durable untuk lifecycle template.
+
+### Keputusan desain
+
+**R5.4 — registry branch tidak cukup (penyimpanan durable).**
+Registry `TemplateLifecycleRegistry` di `governance_service.py`
+bersifat in-memory per proses; server MCP berjalan stdio (satu
+proses per panggilan), jadi deprecate di satu panggilan hilang di
+panggilan berikutnya. Wiring menambahkan tabel `template_lifecycle`
+(migrasi Alembic baru `59eec2d58166`, di atas `f6a7b8c9d0e1`):
+kolom `template_id` FK templates.id, `version`, state enum baru
+`template_lifecycle_state` (ACTIVE/DEPRECATED/RETIRED),
+`replaced_by_version`, `migration_guide`, `updated_by_id`,
+UniqueConstraint (template_id, version), index template_id; nilai
+enum audit baru `TEMPLATE_DEPRECATED` / `TEMPLATE_RETIRED`
+(`ALTER TYPE ... ADD VALUE IF NOT EXISTS`). Enum tunggal
+`TemplateLifecycleState` kini tinggal di `app/domain/enums.py`
+(enum lokal duplikat di governance_service dihapus); model
+`TemplateLifecycle` di `app/models/template.py`. Registry mendapat
+metode `restore_record(...)` untuk hidrasi dari DB tanpa melanggar
+aturan transisi. Service baru `app/services/template_lifecycle_service.py`
+menghidrasi semua TemplateRevision + baris tersimpan saat dipakai
+(versi MCP = int, registry = str, konversi di batas service).
+
+**R1.4 — retry jalur sync memakai semantik yang sama dengan worker.**
+`app/services/redelivery.py` mendapat dua helper publik:
+`record_sync_retry(db, *, job, attempt, delay_seconds, error,
+reset_status=True)` → "retry"/"terminal" (hanya untuk status
+RUNNING/RETRY_QUEUED; bila `reset_status` menyetel RETRY_QUEUED +
+`next_retry_at` + audit JOB_RETRIED; TANPA `schedule_retry` Redis)
+dan `dead_letter_job_now(db, *, job, error)` → row atau None (None
+bila terminal/PAUSED; memakai `_dead_letter` privat + audit
+JOB_DEAD_LETTERED). Kedua thread sync di
+`generation_service.py` dibungkus
+`execute_sync_with_redelivery(max_attempts=3, backoff_seconds=(5,15,45))`:
+- `_run_batch_job_thread`: on_retry me-`rollback`, memuat ulang job,
+  memanggil `record_sync_retry` (reset_status default True — job
+  kembali RETRY_QUEUED agar klaim atomik `run_batch_job`, yang
+  hanya menerima QUEUED/RETRY_QUEUED, bisa mengklaim ulang).
+- `_run_single_job_thread`: on_retry memakai `reset_status=False` —
+  **single job tetap RUNNING antar retry**: single TIDAK PERNAH
+  diklaim worker, jadi RETRY_QUEUED akan men-strand-kannya.
+- Dead-letter jalur sync LANGSUNG via helper `_sync_dead_letter`
+  (sesi fresh → `dead_letter_job_now` → commit → event
+  `job.dead_lettered`), BUKAN `_record_failure` — fungsi itu
+  menjadwalkan retry lewat Redis, yang justru mati saat jalur sync
+  dipakai.
+- `_clear_stale_sync_error`: setelah wrapper, bila job berakhir
+  SUCCEEDED, field error_code/error_message/next_retry_at
+  dibersihkan — jalur sukses memang tidak pernah membersihkan
+  field error (wart lama, juga di jalur worker; perbaikan hanya
+  untuk jalur sync, jalur worker tidak disentuh). `_fail_stuck_job`
+  tetap last resort untuk exception yang lolos dari wrapper.
+
+**R5 — akses lifecycle.** Helper `_template_for`: template
+PROJECT-scoped digerbang membership proyek (reads READ_ROLES,
+writes WRITE_ROLES; 404 bila tak terbaca); template GLOBAL adalah
+infrastruktur bersama — user MCP terautentikasi mana pun boleh
+membaca/mengubah lifecycle-nya (setiap perubahan diaudit dengan
+actor). R5.1 analytics bersifat advisory-only (`advisory_only:
+true`, `auto_applied: false`); R5.2 melaporkan eskalasi tanpa
+auto-approve; R5.3 mengekspor audit trail JSON/CSV terurut
+created_at.
+
+**Tool MCP baru (7, seksi "R1.4+R5: governance" di
+`app/mcp/server.py`).** `get_finding_analytics` (read),
+`get_approval_latency` (read), `export_audit_trail` (read),
+`get_template_lifecycle` (read), `deprecate_template_version`
+(write), `retire_template_version` (write),
+`get_template_migration_guide` (read). Total tool **60**
+(`WRITE_TOOLS` 35→37); `app/mcp/tool_versions.py`: 7 entri
+(1.0.0/stable) di grup "Governance (R5.1-R5.4)".
+
+### Perbaikan yang ditemukan saat wiring
+
+- Jalur sukses sync tidak membersihkan field error job yang
+  sebelumnya gagal lalu berhasil di-retry (lihat
+  `_clear_stale_sync_error` di atas). Tanpa ini, job SUCCEEDED
+  menampilkan `error_code` usang di `get_job`.
+- `record_sync_retry` menolak status terminal/PAUSED dengan
+  "terminal" (bukan exception) — resume job CANCELLED di tengah
+  retry tidak lagi me-raise dari dalam wrapper.
+
+### Verifikasi
+
+- Tes service branch `tests/test_r1_4_r5_governance.py` (6 passed).
+- Tes wiring baru `tests/test_mcp_r1_4_r5_wiring.py` (9 passed,
+  ~12 dtk): batch retry-then-succeed (3 delivery, 2 JOB_RETRIED,
+  0 dead-letter); batch exhaust→dead-letter (FAILED +
+  worker_attempts_exhausted + DeadLetterJob attempts=3 + audit);
+  guard redelivery (CANCELLED/PAUSED/SUCCEEDED → "terminal"/None);
+  single retry-keeping-RUNNING via HTTP `_generate` (status 201,
+  status terlihat RUNNING di kedua attempt, error stale
+  dibersihkan); analytics advisory-only; latency escalation tanpa
+  auto-approve (pending 50 jam → escalated_to owner, avg completed
+  24 jam); audit export JSON+CSV; lifecycle persist+transisi+audit;
+  lifecycle REVIEWER forbidden (template PROJECT-scoped) + OWNER
+  bisa. Tes inventory (test_mcp_server.py, test_mcp_p6.py,
+  test_mcp_tool_versions.py): 36 passed.
+- Full suite cabang: **369 passed, 1 skipped, 0 failed**
+  (487,62 dtk) = 354 main + 6 service + 9 wiring, tanpa regresi.
+- Live smoke `~/workspace/gde-smoke/gde-r1-4-r5-live-smoke.py`:
+  **15/15 passed** — list-tools 60 + 7 tool baru 1.0.0/stable;
+  R5.1 (0 findings, no suggestions), R5.2 (0 pending, 0
+  escalations), R5.3 (JSON 4 event + CSV header+rows); R5.4
+  deprecate→retire pada template project-scoped, dengan
+  `get_template_migration_guide` di proses client.py TERPISAH
+  tetap melihat DEPRECATED (bukti persistensi lintas proses);
+  R1.4 happy path dengan Redis mati: batch SUCCEEDED lewat
+  fallback sync; R1.4 retry/dead-letter dengan Redis mati: job
+  BOGUS-mode di-resume → 22,8 dtk (backoff riil 5+15 dtk) →
+  FAILED + worker_attempts_exhausted + DeadLetterJob attempts=3
+  + 2 JOB_RETRIED + 1 JOB_DEAD_LETTERED; Redis selalu dinyalakan
+  kembali (try/finally).
+- Konektor `custom.gde`: 7 tool ditambahkan ke ALLOWED_TOOLS di
+  `bin/client.py`; `tools.json` di-refresh dari list-tools live
+  cabang (60 tool).
+
+### Yang masih terbuka
+
+- PR #24 masih draft, **belum di-merge** (butuh perintah eksplisit
+  user). CI 4/4 harus dicek setelah push.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
+- #21 draft, belum di-wire; R2.3 tetap terbuka — R5.1 analytics
+  jalan tanpa R2.3 untuk sisi advisory; sisi apply butuh R2.3.
+- ROADMAP.md menandai R1.4 + R5.1–R5.4 "**Status: MCP DONE**" —
+  didukung angka suite + smoke di atas.
+- Migrasi `59eec2d58166` sudah diterapkan di DB dev saat wiring
+  (alembic head cabang = `59eec2d58166`; main masih
+  `f6a7b8c9d0e1` sampai PR di-merge — setelah merge jalankan
+  `alembic upgrade head` di tiap DB).

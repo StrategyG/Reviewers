@@ -110,6 +110,14 @@ TOOL_VERSIONS: dict[str, dict] = {
     "reconcile_stale_running": _entry(),
     # Bulk job operations (R1.8)
     "bulk_job_action": _entry(),
+    # Governance (R5.1-R5.4)
+    "get_finding_analytics": _entry(),
+    "get_approval_latency": _entry(),
+    "export_audit_trail": _entry(),
+    "get_template_lifecycle": _entry(),
+    "deprecate_template_version": _entry(),
+    "retire_template_version": _entry(),
+    "get_template_migration_guide": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

@@ -87,6 +87,21 @@ class GenerationJobKind(str, enum.Enum):
     BATCH = "BATCH"
 
 
+class TemplateLifecycleState(str, enum.Enum):
+    """Lifecycle state of one template revision (R5.4).
+
+    The state lives in the database (``template_lifecycle`` rows), NOT
+    in memory: the MCP server is spawned fresh per stdio call, so an
+    in-memory registry would forget every transition. A revision with
+    no row is ACTIVE. ``deprecate`` requires ACTIVE and a replacement
+    version + migration guide; ``retire`` requires DEPRECATED.
+    """
+
+    ACTIVE = "ACTIVE"
+    DEPRECATED = "DEPRECATED"
+    RETIRED = "RETIRED"
+
+
 class DeadLetterState(str, enum.Enum):
     """State of a dead-lettered job row (worker redelivery).
 
@@ -192,6 +207,8 @@ class AuditEventType(str, enum.Enum):
     BRIEF_COMPLETED = "brief.completed"
     TEMPLATE_CREATED = "template.created"
     TEMPLATE_REVISION_CREATED = "template.revision.created"
+    TEMPLATE_DEPRECATED = "template.deprecated"
+    TEMPLATE_RETIRED = "template.retired"
     SCHEMA_CREATED = "schema.created"
     SCHEMA_REVISION_CREATED = "schema.revision.created"
     DOCUMENT_CREATED = "document.created"

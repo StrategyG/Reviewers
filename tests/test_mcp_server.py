@@ -59,6 +59,10 @@ EXPECTED_TOOLS = {
     "list_dead_letters", "requeue_dead_letter", "reconcile_stale_running",
     # R1.8: bulk job operations (52 -> 53).
     "bulk_job_action",
+    # R5: governance (53 -> 60): 5 read + 2 write.
+    "get_finding_analytics", "get_approval_latency", "export_audit_trail",
+    "get_template_lifecycle", "deprecate_template_version",
+    "retire_template_version", "get_template_migration_guide",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).
