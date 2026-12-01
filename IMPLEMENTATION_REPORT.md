@@ -2649,3 +2649,194 @@ created_at.
   (alembic head cabang = `59eec2d58166`; main masih
   `f6a7b8c9d0e1` sampai PR di-merge — setelah merge jalankan
   `alembic upgrade head` di tiap DB).
+
+## Addendum — R1.2+R1.3 wiring (PR #21, 1 Des 2026)
+
+Branch `worker/r1-2-r1-3-priority-dag` (draft), rebased onto main
+`34711cb` (post-#24) as local branch `rebase/pr21-r12-r13` — the
+rebase conflicted only in ROADMAP.md, resolved by taking main's
+version explicitly. The branch as authored built a GLOBAL priority
+queue (no project dimension); the wiring below implements the
+user's decision instead (1 Des 2026, via options widget):
+**priority PER PROJECT** — each project has its own tier queues;
+the worker keeps round-robin fairness ACROSS projects (R1.1), and
+priority applies WITHIN each project. A global queue was rejected
+because one busy project could monopolise the worker.
+
+**Branch defect found during wiring:** `priority_queue.py` as
+authored ended with a ~36-line dangling duplicate of its own header
+(imports + enum, repeated). It parsed, but it was dead weight — the
+file was rewritten per-project and the duplicate is gone.
+
+**Baseline audit (verified from main's code before wiring).**
+`job_queue.py` (R1.1): per-project LIST
+`{redis_queue_key}:{project_id}` + SET `{redis_queue_key}:projects`;
+pop is BLMPOP round-robin (cursor INCR in Redis, in-process
+fallback counter); the legacy single queue drains last;
+`promote_due_retries` RPUSHes to the project queue; retry members
+are `<project_id>:<job_id>`. `GenerationJob.kind` has only SINGLE
+and BATCH — **export is not a job** (`create_export` is
+synchronous) and **plan proposal is synchronous, never queued**.
+`_run_batch_items` already processed "in dependency order" with
+per-document checkpoint commits, pause/cancel/stop_after checks,
+M8 reporting, and list resync after rollback. Real plan
+dependencies exist: table `Dependency` (source = dependent, target
+= prerequisite; only REQUIRES / DERIVES_FROM / INFORMS order,
+`REQUIRED_BY` flips the edge) and
+`generation_service.topological_order` already exists (fail-closed
+ValidationError on cycles, drops deps on nodes outside the set).
+
+**R1.2 — per-project priority queues.**
+`JobPriority` moved to `app/domain/enums.py` (same pattern as
+`TemplateLifecycleState` in #24; avoids import cycles);
+`priority_queue.py` re-exports it. Queue keys
+`{queue_key}:{project_id}:priority:{plan_generation|batch|export}`
+(builder `job_queue.project_priority_queue_key`); the starvation
+guard counter is a per-PROJECT dict (4 consecutive
+PLAN_GENERATION pops force the next pop from a lower tier of that
+project — the counter lives in the worker process, so each worker
+guards independently); the per-project pop includes the pre-wiring
+project queue as its lowest (drain) tier; malformed payloads are
+logged and skipped (the payload is already LPOP-consumed).
+`priority_queue.enqueue_priority_job` delegates to
+`job_queue.enqueue_job` (the client is resolved in priority_queue
+first — an early bug: enqueue returned False because the test
+client set on priority_queue was never forwarded).
+`job_queue.enqueue_job(job_id, project_id=None, priority=None,
+client=None)` (default tier BATCH); `queue_depth()` sums tiers +
+old project queues + legacy; `promote_due_retries(...,
+resolve_priority=None)` promotes onto the tier key (BATCH default
+when no resolver). `dequeue_job_id` was rewritten as a POLLING pop
+(BLMPOP cannot express a guard that depends on per-project state):
+the project rotation is computed once per call (one INCR), each
+pass tries the guarded pop per project, then the legacy queue, and
+sleeps 0.05 s until `timeout`; the old contract is kept (None on
+timeout, raise only for a broken client); a drained project is
+SREM'd from the projects set. Tier mapping —
+`priority_for_job(job)` keys on the job SHAPE, not just the kind:
+SINGLE-kind jobs and ONE-NODE BATCH jobs ride PLAN_GENERATION,
+multi-node BATCH jobs ride BATCH, unknown shapes default to BATCH.
+The shape rule is load-bearing: `generate_single` in async mode
+(P3) creates a one-node BATCH job, not a SINGLE row (its own
+docstring: "with a Redis queue available the work is a QUEUED
+BATCH job for the one node") — a kind-only mapping would have left
+the top tier permanently empty and every queued single generation
+on the bulk tier. The first wiring-test run caught this (the
+single's job row was BATCH, not SINGLE); the mapping was fixed,
+not the test. Four enqueue sites in `generation_service.py`
+(generate_single ~1124, generate_batch ~1282, generate_long_document
+~2017, resume_job ~2112) now pass `job.project_id` + the tier (the
+first two previously enqueued WITHOUT a project, i.e. onto the
+legacy queue — they now route to the project). Retries keep their
+tier through the canonical resolver
+`redelivery.resolve_job_priority(job_id)` (loads the job row,
+maps the shape, never raises) — used by `worker.py`
+(`_resolve_job_priority` delegates to it), both
+`promote_due_retries` call sites, `watchdog_service.py`'s sweep,
+and `bulk_job_service.py`'s bulk resume.
+
+**R1.3 — Job DAG.** `job_dag.py` gained `DagStop(Exception)`;
+`execute_dag` re-raises it (a clean stop, not a failure).
+`_run_batch_items` is now a DAG driver: the order comes from
+`job_dag.topological_order` (cycle ValueError → ValidationError,
+fail-closed before any generation), the runner `_run_dag_node`
+carries the old per-item logic verbatim (no-op when SUCCEEDED;
+pause/cancel/stop_after → commit + restore project state + raise
+DagStop; RUNNING + commit; `_generate_one`; DomainError → rollback
++ in-place resync of `items[:]` + FAILED + commit + re-raise — the
+executor catches it, records FAILED, and BLOCKs only its
+dependents); DagStop is caught → return (job already
+PAUSED/CANCELLED, the rest stay PENDING); after `execute_dag`,
+BLOCKED nodes are marked SKIPPED in the persisted items (the
+checkpoint vocabulary stays SKIPPED) with the DAG's exact reason
+("Blocked by upstream dependency failure: N002 (provider_error:
+simulated provider failure)") as the error, then commit. The
+terminal code after the loop is unchanged. The sectional path
+(`_run_sectional_items`, M2) is NOT DAG-driven. Public helper
+`build_dag_report(items, plan)` rebuilds the report from persisted
+checkpoints (SKIPPED → BLOCKED + blocked_by + reason;
+PENDING/RUNNING → PENDING; same dict shape as
+`DagExecutionReport.to_dict()`), so `get_job_dag` works for
+finished, running, and never-started jobs.
+
+**Two new MCP read tools** (`app/mcp/server.py`, section "R1.2+R1.3"
+after the R1.4+R5 section): `get_priority_queue_depths`
+(project_id; READ_ROLES via `_project_for`; tiers + legacy
+project queue + total; zeroes when Redis is down) and
+`get_job_dag` (job_id; membership READ_ROLES; via
+`build_dag_report`). `tool_versions.py`: 2 entries at 1.0.0/stable.
+**Total 62 tools (37 write / 25 read).** Inventory updated:
+`test_mcp_server.py` EXPECTED_TOOLS +2, `test_mcp_p6.py` 60→62 /
+23→25, `test_mcp_tool_versions.py` 60→62 (3 places), p6 docstring.
+Inventory tests: 30 passed.
+
+**Tests.** `tests/test_worker_r1_2_r1_3.py` (branch, 9 tests —
+updated to the per-project API + 2 new: guard isolation across
+projects, legacy-queue drain tier). Four old tests asserted the
+pre-wiring queue key and were updated to the BATCH tier key
+(`test_worker_multi.py`: retry-member routing + legacy drain;
+`test_mcp_r1_6_r1_8_wiring.py`: bulk pause/resume/cancel + watchdog
+reconcile). Combined related suite (worker redis/multi/r1.6-r1.8/
+redelivery/r1.2-r1.3 + mcp batch/r1.6-r1.8/r1.4-r5/dead-letter/p3/
+r1.2-r1.3-wiring + mcp server/p6/tool-versions): **110 passed**
+(140,05 dtk) — the 71 passed earlier was the same set before the
+9 wiring tests + 30 inventory tests were added. `tests/test_mcp_r1_2_r1_3_wiring.py` (new, 9 tests):
+worker round-robin fairness across projects, guard within one
+project, enqueue tier mapping (single = one-node BATCH → plan
+tier), retry promotion keeping the single tier, DAG failure
+blocking only dependents with the exact reason (plan BRIEF3's real
+edges, probed 1 Des 2026: N002→N001, N003→N001 — both REQUIRE —
+so failing N001 blocks N002+N003), DAG failure leaving an
+independent branch running (failing N002 leaves N001+N003
+SUCCEEDED), cycle fail-closed (one added edge N001→N002 closes
+the cycle through the existing N002→N001 edge), pause stopping
+cleanly with remaining nodes PENDING, and the two tools'
+roles/errors. **9 passed in 9.69 s.**
+
+**Two wiring-test failures worth recording.** (1) The first
+version of the DAG tests inserted a chain N002→N001, N003→N002
+into the plan — the plan ALREADY had dependencies (N002→N001,
+N003→N001), so the inserts violated `uq_dependency_edge`
+(IntegrityError). The tests now use the plan's real edges; the
+cycle test adds only the single closing edge. (2) The pause test
+first paused from INSIDE `_generate_one` — and deadlocked: the
+batch session holds the job row in an open transaction across the
+generation call, so a second session's UPDATE on that row waits
+forever (verified live: pg_stat_activity showed the pause UPDATE
+blocked on a transaction lock held by the idle-in-transaction
+batch session; the pytest run hung 12 minutes and was killed).
+The pause is now applied at the NODE boundary — wrapping
+`job_dag.execute_dag`'s runner, after the first node returns and
+its checkpoint is committed. Lesson: in tests, never UPDATE a job
+row from a second session while the run under test is mid-node;
+hook the boundary between nodes instead. (In production the same
+UPDATE from the pause endpoint only waits until the worker's next
+checkpoint commit — the deadlock is specific to pausing from
+inside the generation call itself.)
+
+**Docs.** `docs/MCP.md` (62 tools, 2 rows added, new section
+"Priority queues + Job DAG (R1.2+R1.3)"), `docs/MCP_TOOL_VERSIONS.md`
+(62), `CHANGELOG.md` (Unreleased R1.2+R1.3 entry), `ROADMAP.md`
+(R1.2 + R1.3 → "**Status: MCP DONE**"). Live smoke
+`~/workspace/gde-smoke/gde-r1-2-r1-3-live-smoke.py` (9 checks:
+list-tools 62, depths zero / batch+single, pop order plan-first,
+guard 4×plan then batch, cross-project fairness, sync-batch DAG
+happy path with Redis down). Live smoke run: **9/9 passed** — the
+sync-batch DAG happy path SUCCEEDED with Redis down and
+`get_job_dag` reported order [N001, N002, N003] all SUCCEEDED;
+Redis restored after (PONG).
+Connector `custom.gde`: 2 tools added to ALLOWED_TOOLS in
+`bin/client.py`; `tools.json` refreshed from list-tools live on
+the branch (62 tools). Full suite on the branch: **387 passed,
+1 skipped, 0 failed (497,24 dtk)** = 369 main + 9 service tests
+(branch) + 9 wiring tests, tanpa regresi.
+
+### Yang masih terbuka
+
+- PR #21 masih draft, **belum di-merge** (butuh perintah eksplisit
+  user). CI 4/4 harus dicek setelah push.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
+- R2.3 tetap terbuka.
+- ROADMAP.md menandai R1.2 + R1.3 "**Status: MCP DONE**" — didukung
+  angka suite + smoke di atas.
+- Tidak ada migrasi baru di #21 (alembic head tetap `59eec2d58166`).

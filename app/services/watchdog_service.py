@@ -67,7 +67,8 @@ def run_watchdog_sweep(
         if apply:
             r = client if client is not None else job_queue.get_redis_client()
             if r is not None:
-                promoted = int(job_queue.promote_due_retries(r))
+                promoted = int(job_queue.promote_due_retries(
+                    r, resolve_priority=redelivery.resolve_job_priority))
 
         return WatchdogSweepReport(
             swept_at=_now_iso(),

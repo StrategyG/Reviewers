@@ -111,6 +111,7 @@ from app.services import (
     governance_service,
     job_queue,
     plan_service,
+    priority_queue,
     project_service,
     provider_feedback,
     redelivery,
@@ -1909,6 +1910,60 @@ def get_template_migration_guide(
             db, template_id=template.id,
             version=version)
         return {"template_id": str(template.id), **record}
+
+
+# ---------------------------------------------------------------------------
+# R1.2+R1.3: priority queues + Job DAG (observability)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("get_priority_queue_depths"))
+def get_priority_queue_depths(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+) -> dict:
+    """Queue depths for one project (R1.2, any member): waiting jobs
+    per priority tier (plan_generation / batch / export), plus the
+    pre-wiring per-project queue (drain tier). Zeros when Redis is
+    unavailable — the queue is empty by definition then, since
+    nothing can be enqueued either.
+    """
+    with _session("get_priority_queue_depths") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, project.id)
+        client = job_queue.get_redis_client()
+        tiers = priority_queue.priority_depths(
+            project_id=str(project.id), client=client)
+        legacy = 0
+        if client is not None:
+            try:
+                legacy = int(client.llen(job_queue.project_queue_key(project.id)))
+            except Exception:
+                legacy = 0
+        return {"project_id": str(project.id), "tiers": tiers,
+                "legacy_project_queue": legacy,
+                "total": sum(tiers.values()) + legacy}
+
+
+@mcp.tool(meta=tool_meta("get_job_dag"))
+def get_job_dag(
+    job_id: Annotated[str, Field(description="Generation job UUID.")],
+) -> dict:
+    """DAG execution report for a generation job (R1.3, any member):
+    the topological execution order of its nodes, per-node status
+    (SUCCEEDED / FAILED / BLOCKED / PENDING), and for blocked nodes
+    exactly which upstream nodes failed and why. Rebuilt from the
+    job's persisted checkpoints, so it works for finished, running,
+    and never-started jobs alike. SKIPPED checkpoints read as
+    BLOCKED here (the checkpoint vocabulary stays SKIPPED).
+    """
+    with _session("get_job_dag") as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, job.project_id)
+        plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
+        report = generation_service.build_dag_report(job.items or [], plan)
+        return {"job_id": str(job.id), "project_id": str(job.project_id),
+                "kind": job.kind.value, "status": job.status.value,
+                "dag": report}
 
 
 # ---------------------------------------------------------------------------

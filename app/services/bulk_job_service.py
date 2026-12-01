@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Iterable
 
-from app.services import job_queue
+from app.services import job_queue, priority_queue
 
 
 class BulkJobAction(str, Enum):
@@ -105,10 +105,14 @@ def execute_bulk_job_action(
                 if hasattr(job, "updated_at"):
                     job.updated_at = now
                 affected.append(jid)
-                # Enqueue on the project's queue (R1.1 fairness):
-                # the legacy single queue is only a fallback for
-                # callers that do not know the project.
-                if enqueue_on_resume and job_queue.enqueue_job(jid, project_id=pid):
+                # Enqueue on the project's queue (R1.1 fairness): the
+                # legacy single queue is only a fallback for callers
+                # that do not know the project. The tier follows the
+                # job kind (R1.2); fakes without a kind default to BATCH.
+                if enqueue_on_resume and job_queue.enqueue_job(
+                    jid, project_id=pid,
+                    priority=priority_queue.priority_for_job(job),
+                ):
                     re_enqueued += 1
             else:
                 skipped.append(jid)

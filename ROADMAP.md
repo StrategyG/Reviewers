@@ -60,9 +60,18 @@ Goal: the worker runs unattended, safely, under load.
   (10/10 across real processes, run twice)).
 - **R1.2 Priority queues.** Per-job priority (plan generation > batch >
   export) with a starvation guard so low-priority jobs still finish.
+  **Status: MCP DONE** — branch `worker/r1-2-r1-3-priority-dag`
+  (evidence: `IMPLEMENTATION_REPORT.md` addendum R1.2+R1.3; 8 wiring
+  tests + 9 service tests; live smoke `gde-r1-2-r1-3-live-smoke.py`).
+  Wiring decision (user, 1 Des 2026): priority PER PROJECT — each
+  project has its own tier queues; the worker keeps round-robin
+  fairness across projects.
 - **R1.3 Job DAG.** Plan nodes execute as a dependency graph
   (topological order). A node's failure blocks only its dependents and
   reports exactly what is blocked and why.
+  **Status: MCP DONE** — same branch/evidence as R1.2 (the batch
+  driver runs through `job_dag.execute_dag`; `get_job_dag` rebuilds
+  the report from the checkpoints).
 - **R1.4 Sync-path redelivery.** The in-process fallback gets the same
   retry/dead-letter semantics as the Redis path. **Status: MCP DONE** —
   branch `roadmap/r1-4-r5-governance` (evidence:

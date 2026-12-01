@@ -59,7 +59,7 @@ def test_every_registered_tool_carries_semver_meta(monkeypatch):
             assert names == set(TOOL_VERSIONS), (
                 f"registry/server drift: only-registry={set(TOOL_VERSIONS) - names}, "
                 f"only-server={names - set(TOOL_VERSIONS)}")
-            assert len(tools.tools) == 60
+            assert len(tools.tools) == 62
             for tool in tools.tools:
                 meta = tool.meta or {}
                 assert SEMVER_RE.match(meta.get("tool_version", "")), (
@@ -81,7 +81,7 @@ def test_get_tool_versions_manifest_matches_registry(monkeypatch):
             await session.initialize()
             manifest = await _call(session, "get_tool_versions", {})
             assert manifest["mcp_tool_version"] == MCP_TOOL_VERSION
-            assert manifest["tool_count"] == len(TOOL_VERSIONS) == 60
+            assert manifest["tool_count"] == len(TOOL_VERSIONS) == 62
             assert manifest["policy"] == "docs/MCP_TOOL_VERSIONS.md"
             by_name = {t["name"]: t for t in manifest["tools"]}
             assert set(by_name) == set(TOOL_VERSIONS)
@@ -107,7 +107,7 @@ def test_old_shape_call_still_works_after_versioning(monkeypatch):
             await session.initialize()
             # get_tool_versions takes no arguments at all.
             manifest = await _call(session, "get_tool_versions", {})
-            assert manifest["tool_count"] == 60
+            assert manifest["tool_count"] == 62
             # list_projects takes no arguments; create_project only
             # the original required `name`.
             listed = await _call(session, "list_projects", {})

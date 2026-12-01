@@ -118,6 +118,9 @@ TOOL_VERSIONS: dict[str, dict] = {
     "deprecate_template_version": _entry(),
     "retire_template_version": _entry(),
     "get_template_migration_guide": _entry(),
+    # Priority queues + Job DAG (R1.2+R1.3)
+    "get_priority_queue_depths": _entry(),
+    "get_job_dag": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),
