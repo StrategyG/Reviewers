@@ -57,6 +57,8 @@ EXPECTED_TOOLS = {
     "get_progress", "request_cancel",
     # R1.5-MCP: dead-letter tools (47 -> 50).
     "list_dead_letters", "requeue_dead_letter", "reconcile_stale_running",
+    # R1.8: bulk job operations (52 -> 53).
+    "bulk_job_action",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).

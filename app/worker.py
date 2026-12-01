@@ -47,6 +47,20 @@ Queues are per-project (``{queue_key}:{project_id}``) and the worker
 pops them round-robin with ``BLMPOP``, so no project starves
 another. SIGINT/SIGTERM stop the loop cleanly after the in-flight
 jobs finish.
+
+Watchdog (R1.6): the long-running worker also runs a
+``WatchdogLoop`` in a daemon thread — every
+``WORKER_WATCHDOG_INTERVAL_SECONDS`` (default 60s) it sweeps for
+RUNNING jobs untouched longer than
+``worker_stale_running_minutes`` (default 15 min) and reconciles
+them exactly like a worker failure (retry with backoff, or
+dead-letter when attempts are exhausted), and promotes due
+retries. The staleness threshold is the guard: a legitimately
+long-running batch is never double-run — its job row is touched
+every checkpoint, so it is never stale. The loop never raises: a
+failed sweep is logged and reported in the loop history. The
+manual ``python -m app.worker reconcile`` command does the same
+sweep on demand (dry-run by default).
 """
 
 from __future__ import annotations
@@ -64,6 +78,7 @@ from app.core.logging import configure_json_logging
 from app.infra.db.session import SessionLocal
 from app.models.job import GenerationJob
 from app.services import generation_service, job_queue, redelivery
+from app.services.watchdog_service import WatchdogLoop
 
 logger = logging.getLogger("gde.worker")
 
@@ -130,6 +145,32 @@ def _resolve_project(job_id) -> uuid.UUID | None:
     except Exception:
         logger.exception("could not resolve project for job %s", job_id)
         return None
+
+
+def start_watchdog_loop(
+    *, client=None, interval_seconds: float | None = None,
+) -> WatchdogLoop:
+    """Start the R1.6 watchdog loop in a daemon thread and return it.
+
+    The loop sweeps for stale RUNNING jobs (worker died mid-run)
+    every ``interval_seconds`` (default
+    ``WORKER_WATCHDOG_INTERVAL_SECONDS``) and reconciles them like
+    a worker failure. The caller stops the loop (``loop.stop()``)
+    when the worker shuts down. A sweep never raises — a failure is
+    logged and recorded in the loop's history.
+    """
+    loop = WatchdogLoop(
+        interval_seconds=(
+            settings.worker_watchdog_interval_seconds
+            if interval_seconds is None else interval_seconds
+        ),
+        client=client,
+    )
+    loop.start()
+    logger.info(
+        "worker: watchdog loop started (interval=%.1fs, stale threshold=%d min)",
+        loop.interval_seconds, settings.worker_stale_running_minutes)
+    return loop
 
 
 def _slot_loop(client, *, timeout: int, stop_event: threading.Event) -> int:
@@ -287,8 +328,16 @@ def main(argv: list[str] | None = None) -> int:
             logger.exception("worker: Redis client failed; exiting")
             return 1
         return 0
-    rc = run_worker(client, timeout=args.timeout, concurrency=concurrency,
-                    stop_event=stop_event)
+    # R1.6: the watchdog loop runs beside the job slots (not in
+    # --once mode, which exits after one job). It is stopped in the
+    # finally below so a clean shutdown never leaves it sweeping.
+    watchdog = start_watchdog_loop(client=client)
+    try:
+        rc = run_worker(client, timeout=args.timeout, concurrency=concurrency,
+                        stop_event=stop_event)
+    finally:
+        watchdog.stop()
+        logger.info("worker: watchdog loop stopped")
     logger.info("worker: stopping")
     return rc
 

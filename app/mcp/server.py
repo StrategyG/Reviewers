@@ -102,6 +102,7 @@ from app.services import (
     agent_token_service,
     audit_service,
     brief_service,
+    bulk_job_service,
     export_service,
     generation_service,
     glossary_service,
@@ -298,7 +299,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (52 tools, 34 write + 18 read).
+# against EXPECTED_TOOLS (53 tools, 35 write + 18 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -306,7 +307,7 @@ WRITE_TOOLS = frozenset({
     "add_glossary_term", "update_glossary_term", "remove_glossary_term",
     "create_document", "generate_document", "revise_document",
     "generate_batch", "generate_long_document", "resume_job",
-    "requeue_dead_letter", "reconcile_stale_running",
+    "requeue_dead_letter", "reconcile_stale_running", "bulk_job_action",
     "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
@@ -1611,6 +1612,71 @@ def resume_job(
         _check_project_rate_limit(user, job.project_id)
         job = generation_service.resume_job(db, job=job, actor=user)
         return _job_result(job)
+
+
+# ---------------------------------------------------------------------------
+# Bulk job operations (R1.8, MCP only — no HTTP endpoints, no UI)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("bulk_job_action"))
+def bulk_job_action(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    action: Annotated[str, Field(description="Bulk action across the project's jobs: 'pause', 'resume', or 'cancel'.")],
+    reason: Annotated[str, Field(description="Human-readable reason recorded in the audit event (default: 'bulk <action> by operator').")] = "",
+) -> dict:
+    """Pause, resume, or cancel a project's jobs in one audited action
+    (OWNER/ADMIN/EDITOR of the project).
+
+    - ``pause``: QUEUED / RUNNING / RETRY_QUEUED jobs become PAUSED.
+      An in-flight batch stops after its current document (the
+      worker re-reads the job row between documents), so a paused
+      job never starts new work.
+    - ``resume``: PAUSED jobs go back to QUEUED and are re-enqueued
+      on the project's queue. Dead-lettered and FAILED jobs are
+      NEVER resumed this way — requeue a dead-lettered job with
+      ``requeue_dead_letter`` instead.
+    - ``cancel``: QUEUED / RUNNING / RETRY_QUEUED / PAUSED jobs
+      become CANCELLED (final — a cancelled job can never be
+      resumed). An in-flight batch stops after its current document.
+
+    Terminal jobs (SUCCEEDED, FAILED, CANCELLED) are never mutated
+    and are reported as ``skipped_job_ids``; jobs of other projects
+    are never touched. The operation is recorded as ONE audit event
+    (``job.paused`` / ``job.resumed`` / ``job.cancelled`` on the
+    project, with ``operation_id``, affected and skipped job ids in
+    the detail). When Redis is unavailable, resumed jobs stay QUEUED
+    in the database (``re_enqueued_count`` reports how many actually
+    reached the queue) and the worker picks them up once Redis
+    returns.
+    """
+    with _session("bulk_job_action") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=WRITE_ROLES)
+        act = _enum(action, bulk_job_service.BulkJobAction, "action")
+        event_type = {
+            bulk_job_service.BulkJobAction.PAUSE: AuditEventType.JOB_PAUSED,
+            bulk_job_service.BulkJobAction.RESUME: AuditEventType.JOB_RESUMED,
+            bulk_job_service.BulkJobAction.CANCEL: AuditEventType.JOB_CANCELLED,
+        }[act]
+
+        def _audit_bulk(payload: dict) -> None:
+            audit_service.record_event(
+                db, event_type=event_type, user_id=user.id,
+                project_id=project.id, entity_type="project",
+                entity_id=str(project.id),
+                detail={**payload, "operation": act.value},
+            )
+
+        jobs = db.execute(
+            select(GenerationJob).where(
+                GenerationJob.project_id == project.id)
+        ).scalars().all()
+        report = bulk_job_service.execute_bulk_job_action(
+            jobs, project_id=str(project.id), actor_id=str(user.id),
+            action=act, reason=reason, audit_callback=_audit_bulk,
+        )
+        db.commit()
+        return {**report.to_dict(), "project_id": str(project.id),
+                "redis_available": job_queue.queue_available()}
 
 
 # ---------------------------------------------------------------------------
