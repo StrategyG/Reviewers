@@ -1216,6 +1216,66 @@ def claim_job_for_worker(db: Session, *, job_id: uuid.UUID) -> GenerationJob | N
     return job
 
 
+# ---------------------------------------------------------------------------
+# M8: progress reporting + cancellation hooks
+# ---------------------------------------------------------------------------
+# The tracker lives in ``app.mcp.progress``; importing it at module top
+# would be circular (``app.mcp.__init__`` imports ``app.mcp.server``,
+# which imports this module), so the helpers below import it lazily.
+# Every hook is fail-safe: progress is observability, and a tracker or
+# Redis failure must never fail the generation itself.
+
+def _m8_tracker():
+    from app.mcp.progress import progress_tracker
+    return progress_tracker
+
+
+def _m8_start_or_resume(job_id: uuid.UUID, document_ids: list[str], total_units: int | None = None) -> None:
+    """(Re)start progress tracking for one worker run.
+
+    A snapshot from a previous SUCCEEDED/FAILED run is stale — restart
+    it. A RUNNING snapshot (resume / retry) is kept so progress is not
+    reset, and a CANCELLED snapshot is kept so the loop's cancel check
+    fires on the first iteration instead of silently restarting a
+    cancelled job.
+    """
+    try:
+        tracker = _m8_tracker()
+        snap = tracker.get_progress(str(job_id))
+        if snap is None or snap.status in ("SUCCEEDED", "FAILED"):
+            tracker.start_job(str(job_id), document_ids=document_ids, total_units=total_units)
+    except Exception:
+        logger.warning("m8 progress start failed for job %s", job_id, exc_info=True)
+
+
+def _m8_is_cancelled(job_id: uuid.UUID) -> bool:
+    """Has this job been cancelled via the progress tracker? Fail-open
+    (False) on any tracker error — the DB cancel flag in the same
+    condition is the other half of the check."""
+    try:
+        return _m8_tracker().is_cancelled(str(job_id))
+    except Exception:
+        logger.warning("m8 cancel check failed for job %s", job_id, exc_info=True)
+        return False
+
+
+def _m8_report(job_id: uuid.UUID, **kwargs) -> None:
+    """Report one progress step. Never raises (see module note)."""
+    try:
+        _m8_tracker().report_progress(str(job_id), **kwargs)
+    except Exception:
+        logger.warning("m8 progress report failed for job %s", job_id, exc_info=True)
+
+
+def _m8_mark_failed(job_id: uuid.UUID) -> None:
+    """Mark a tracked job FAILED so get_progress stays truthful.
+    Never raises."""
+    try:
+        _m8_tracker().mark_failed(str(job_id))
+    except Exception:
+        logger.warning("m8 mark-failed failed for job %s", job_id, exc_info=True)
+
+
 def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
     """Worker entry point: run one queued batch job to completion
     (or to PAUSED/FAILED) in this process. Returns the job, or None
@@ -1325,6 +1385,15 @@ def _run_batch_items(
     items: list[dict] = [dict(it) for it in (job.items or [])]
     failed_nodes: set[str] = {it["node_id"] for it in items if it.get("status") == "FAILED"}
     processed = sum(1 for it in items if it.get("status") == "SUCCEEDED")
+    # M8: track this run (kept across resume/retry; restarted when the
+    # previous run reached a terminal state). Sync already-SUCCEEDED
+    # checkpoints so a resumed run does not restart at 0%.
+    _m8_start_or_resume(job.id, [it["node_id"] for it in items], total_units=len(items))
+    for it in items:
+        if it.get("status") == "SUCCEEDED":
+            _m8_report(job.id, completed_units=processed,
+                       finished_document_id=it["node_id"],
+                       finished_revision_id=it.get("revision_id"))
     idx = 0
     while idx < len(items):
         item = items[idx]
@@ -1342,9 +1411,11 @@ def _run_batch_items(
             db.commit()
             idx += 1
             continue
-        # Pause / cancel requested between documents.
+        # Pause / cancel requested between documents (DB flag, or the
+        # M8 tracker flag set by request_cancel).
         db.refresh(job)
-        if job.cancel_requested or job.status == GenerationJobStatus.CANCELLED:
+        if (job.cancel_requested or job.status == GenerationJobStatus.CANCELLED
+                or _m8_is_cancelled(job.id)):
             job.status = GenerationJobStatus.CANCELLED
             job.finished_at = _utcnow()
             job.items = items
@@ -1414,11 +1485,24 @@ def _run_batch_items(
         job.result_revision_id = revision.id
         processed += 1
         db.commit()  # checkpoint after every document
+        # M8: report the finished document (checkpoint first, progress
+        # second — a progress failure never loses the checkpoint).
+        _m8_report(
+            job.id, completed_units=processed,
+            current_document_id=next(
+                (it["node_id"] for it in items[idx + 1:]
+                 if it.get("status") != "SUCCEEDED"),
+                None,
+            ),
+            finished_document_id=item["node_id"],
+            finished_revision_id=str(revision.id),
+        )
         idx += 1
     # All items reached a terminal state.
     items = list(job.items or [])
     if any(it.get("status") in ("FAILED", "SKIPPED") for it in items):
         job.status = GenerationJobStatus.FAILED
+        _m8_mark_failed(job.id)
         job.error_code = "batch_partial_failure"
         job.error_message = "; ".join(
             f"{it['node_id']}: {it.get('error') or it['status']}"
@@ -1623,15 +1707,29 @@ def _run_sectional_items(
     db.commit()
 
     processed = sum(1 for cp in checkpoints if cp.get("status") == "SUCCEEDED")
+    # M8: track this run per section (one document, total_units =
+    # section count). Sync already-SUCCEEDED sections so a resumed
+    # run does not restart at 0%.
+    _m8_start_or_resume(job.id, [node.node_id], total_units=len(checkpoints))
+    if processed:
+        _m8_report(job.id, completed_units=processed,
+                   current_document_id=node.node_id,
+                   current_section=next(
+                       (cp["title"] for cp in checkpoints
+                        if cp.get("status") != "SUCCEEDED"),
+                       None,
+                   ))
     idx = 0
     while idx < len(checkpoints):
         cp = checkpoints[idx]
         if cp.get("status") == "SUCCEEDED":
             idx += 1
             continue
-        # Pause / cancel requested between sections.
+        # Pause / cancel requested between sections (DB flag, or the
+        # M8 tracker flag set by request_cancel).
         db.refresh(job)
-        if job.cancel_requested or job.status == GenerationJobStatus.CANCELLED:
+        if (job.cancel_requested or job.status == GenerationJobStatus.CANCELLED
+                or _m8_is_cancelled(job.id)):
             job.status = GenerationJobStatus.CANCELLED
             job.finished_at = _utcnow()
             job.parameters = {**params, "sections": checkpoints}
@@ -1694,6 +1792,7 @@ def _run_sectional_items(
             cp["error"] = f"{exc.code}: {exc.message}"
             job.parameters = {**params, "sections": checkpoints}
             job.status = GenerationJobStatus.FAILED
+            _m8_mark_failed(job.id)
             job.error_code = "long_document_partial_failure"
             job.error_message = f"section '{cp['title']}': {exc.code}: {exc.message}"
             job.finished_at = _utcnow()
@@ -1718,6 +1817,20 @@ def _run_sectional_items(
         job.result_revision_id = revision.id
         processed += 1
         db.commit()  # checkpoint after every section
+        # M8: report the finished section (checkpoint first, progress
+        # second). The document itself is finished only on the last
+        # section — only then is it marked completed with its revision.
+        _m8_report(
+            job.id, completed_units=processed,
+            current_document_id=node.node_id,
+            current_section=next(
+                (c["title"] for c in checkpoints[idx + 1:]
+                 if c.get("status") != "SUCCEEDED"),
+                None,
+            ),
+            finished_document_id=node.node_id if idx + 1 >= len(checkpoints) else None,
+            finished_revision_id=str(revision.id) if idx + 1 >= len(checkpoints) else None,
+        )
         idx += 1
     # All sections reached SUCCEEDED.
     job.status = GenerationJobStatus.SUCCEEDED

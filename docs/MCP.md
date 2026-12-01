@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (50)
+## Tools (52)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -198,6 +198,8 @@ form `[code] message`, using the same codes as the REST API
 | `upload_export_to_drive` | OWNER/ADMIN/EXPORTER | Upload one export package's ZIP to the configured Google Drive folder (manual upload / retry). A re-upload UPDATES the existing Drive file instead of creating a duplicate. A failed upload never touches the local export — the ZIP on disk stays the source of truth |
 | `get_export` | any member | Export package metadata (manifest, hashes, documents, waivers) — including `drive_file_id` / `drive_web_link` / `drive_uploaded_at` when the package has a Drive copy |
 | `get_job` | any member | Generation job status, per-document items, error |
+| `get_progress` | any member | Live progress of a batch / long-document job (M8): percent, completed/unfinished document (node) ids, current document/section, cancellation state. 404 when the worker never started tracking the job |
+| `request_cancel` | OWNER/ADMIN/EDITOR | Cancel a running batch / long-document job (M8): marks the job CANCELLED (audit `JOB_CANCELLED`) and sets the shared tracker flag the worker checks between documents/sections. Terminal jobs are rejected (409); a second cancel reports `already_cancelled: true` |
 | `list_dead_letters` | any member | Dead-lettered jobs of a project, newest first (`state`: DEAD / REQUEUED / ALL, default DEAD; `limit` 1–100) — attempts, last error, full payload snapshot |
 | `requeue_dead_letter` | OWNER/ADMIN/EDITOR | Requeue a DEAD job for a fresh attempt (manual human decision; job resumes from checkpoints, attempts reset; row stays REQUEUED as audit trail) |
 | `reconcile_stale_running` | OWNER/ADMIN/EDITOR | Find RUNNING jobs of one project presumed orphaned by a dead worker; dry-run by default (`apply: false`), `apply: true` retries/dead-letters them like a worker failure |
@@ -579,6 +581,58 @@ a new one with the same name, scopes, and expiry. Tokens have
 no project scope — a token's owner still needs a project
 membership (with the right role) for every project-scoped tool.
 
+## Progress + cancellation (M8)
+
+The worker reports progress as a batch runs, and an operator can stop
+a running batch between documents (or between sections for a
+long-document job):
+
+- **Tracking.** At the start of a run the worker opens a progress
+  snapshot for the job (document ids = plan node ids, total units =
+  document or section count). After every checkpoint commit it
+  reports the finished document (batch) or section (long document)
+  with its revision id; a resumed run syncs its already-SUCCEEDED
+  checkpoints instead of restarting at 0%. The snapshot lives in
+  shared Redis (`gde:mcp:progress:{job_id}`, 24 h TTL) with an
+  in-process copy, so the MCP server and the worker see the same
+  state across processes. A snapshot from a previous SUCCEEDED/FAILED
+  run is restarted; a CANCELLED snapshot is kept so the cancel check
+  fires instead of silently restarting a cancelled job.
+- **`get_progress`** (any member) returns the snapshot: `status`
+  (`RUNNING` / `SUCCEEDED` / `FAILED` / `CANCELLED`), `percent`,
+  `completed_document_ids` / `completed_revision_ids`,
+  `unfinished_document_ids`, `current_document_id` /
+  `current_section`, `cancelled` / `cancelled_by` / `cancel_reason`.
+  A job the worker never started tracking is 404.
+- **`request_cancel`** (OWNER/ADMIN/EDITOR) marks the job CANCELLED
+  through the existing cancel path (audit `JOB_CANCELLED`,
+  `job.cancelled` event) and sets the tracker flag
+  (`gde:mcp:cancel:{job_id}`) the worker checks between documents /
+  sections, alongside the DB `cancel_requested` flag — either half
+  stops the run at the next checkpoint. Terminal jobs are rejected
+  (409); cancelling an already-cancelled job reports
+  `already_cancelled: true`. A job the worker never tracked (still
+  QUEUED) is cancelled through the DB flag alone.
+- **Export guard.** A document left unfinished by a cancelled job
+  never ships in an export: `create_export` excludes it (optional
+  document, listed in `excluded_documents` with reason
+  `cancelled_job_unfinished`) or blocks the export with 409
+  (required document, or explicitly selected). Finished revisions
+  stay DRAFT and are never auto-released by a cancel. The guard is
+  scoped per project — another project's cancelled job never affects
+  an export.
+- **Fail-safe.** Progress is observability, not the generation
+  itself: every worker hook (start / report / cancel check /
+  mark-failed) swallows tracker or Redis failures and logs a warning,
+  so a tracker outage never fails a generation. A batch that ends
+  FAILED marks its snapshot FAILED so `get_progress` stays truthful
+  instead of reporting RUNNING forever.
+
+Tests: `tests/test_mcp_m8_wiring.py` (14 tests — tools, worker hook,
+failed batch, sectional progress, export guard, cross-project
+isolation) on top of the tracker unit tests in
+`tests/test_mcp_m8.py`.
+
 ## Tool versioning (P7) + deployment & recovery (P8)
 
 **Tool versioning (P7).** Every tool carries a semantic version
@@ -857,7 +911,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (47 / 4 / 2);
+- exact tool/resource/prompt inventory (52 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -918,7 +972,7 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 31 write tools of 47),
+inventory (`WRITE_TOOLS` = exactly the 34 write tools of 52),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired
@@ -1084,7 +1138,7 @@ idempotent repeat does not re-upload (`already_uploaded`);
 transport errors wrapped).
 
 Run: `.venv/bin/python -m pytest tests/test_mcp_server.py tests/test_mcp_http.py tests/test_mcp_members.py tests/test_mcp_dead_letter.py tests/test_mcp_batch.py tests/test_mcp_long_document.py tests/test_mcp_event_store.py tests/test_mcp_subscriptions.py tests/test_mcp_rate_limits.py tests/test_metrics_health.py tests/test_self_validation.py tests/test_mcp_m4_m5.py tests/test_style.py tests/test_mcp_m6_m7.py tests/test_drive_export.py -q`
-Full suite: `.venv/bin/python -m pytest tests/ -q` (329 passed, 1 skipped).
+Full suite: `.venv/bin/python -m pytest tests/ -q` (346 passed, 1 skipped).
 
 ## Verifikasi live
 

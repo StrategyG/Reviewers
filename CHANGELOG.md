@@ -6,6 +6,14 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **M8 — progress + cancellation (PR #18, wired).** Two new tools
+  at `1.0.0` (`stable`): `get_progress` (read) and `request_cancel`
+  (write, `WRITE_TOOLS` 33 → 34). Worker reports progress per
+  document / per section; `request_cancel` stops a running batch at
+  the next checkpoint; unfinished documents of a cancelled job are
+  excluded from exports. No breaking changes — every other tool
+  keeps its name and signature.
+
 ## 1.0.0 — P7/P8 (PR #25, 30 Nov 2026)
 
 - **P7 — tool versioning (baseline).** All 47 MCP tools stamped

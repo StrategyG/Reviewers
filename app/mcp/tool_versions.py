@@ -101,6 +101,9 @@ TOOL_VERSIONS: dict[str, dict] = {
     "get_export": _entry(),
     "upload_export_to_drive": _entry(),
     "get_job": _entry(),
+    # Progress + cancellation (M8)
+    "get_progress": _entry(),
+    "request_cancel": _entry(),
     # Dead-letter queue (R1.5-MCP)
     "list_dead_letters": _entry(),
     "requeue_dead_letter": _entry(),

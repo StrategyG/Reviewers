@@ -2312,3 +2312,123 @@ job CI `docker` (runner GitHub punya Docker + internet langsung).
 - R2.3 (template-change impact) dan M8 tetap terbuka.
 - `docs/MCP_ROADMAP.md` TIDAK disentuh — penanda P7/P8 DONE
   ada di body PR (file itu hanya ada di branch PR #7).
+
+## Addendum — M8: progress + cancellation, wired — 1 Des 2026 (branch `rebase/pr18-m8`, Draft PR #18)
+
+M8 (tracker `app/mcp/progress.py` + 3 tes unit) sudah ada di PR #18
+sejak awal sebagai service yang tidak dipanggil siapa pun. Addendum
+ini me-wire-nya ke jalur produksi: dua tool MCP baru, hook di loop
+worker, dan guard di export. Judul PR ("M8+P7") sudah usang — isi
+PR ini M8 saja sejak P7 di-strip 30 Nov (P7 selesai via PR #25).
+
+### Yang dibangun
+
+**Tool MCP baru (`app/mcp/server.py`, seksi "Progress +
+cancellation (M8)").**
+- `get_progress` (READ_ROLES): snapshot progress satu job
+  (`status`, `total_units`, `completed_units`, `percent`,
+  `current_document_id`, `completed_document_ids`,
+  `completed_revision_ids`, `unfinished_document_ids`,
+  `cancelled`/`cancelled_by`/`cancel_reason`). Snapshot None →
+  `NotFoundError`.
+- `request_cancel` (WRITE_ROLES): job terminal
+  (SUCCEEDED/FAILED/CANCELLED) → `ConflictError` 409; snapshot
+  sudah cancelled → `already_cancelled: True`; selain itu panggil
+  `generation_service.cancel_job` (jalur cancel existing: status
+  CANCELLED + `cancel_requested` + audit `JOB_CANCELLED` + event)
+  lalu `progress_tracker.request_cancel(actor_id, reason)`.
+  KeyError ditelan → `progress: None` untuk job QUEUED yang belum
+  terlacak. Total tool **52** (`WRITE_TOOLS` 33→34).
+- `app/mcp/tool_versions.py`: entri `get_progress` +
+  `request_cancel` (1.0.0/stable).
+
+**Tracker (`app/mcp/progress.py`).**
+- `filter_exportable_documents`: diperbaiki — hanya memfilter bila
+  snapshot CANCELLED (sesuai docstring; sebelumnya memfilter juga
+  untuk RUNNING).
+- `cancelled_unfinished_ids()` (baru): {job_id: set(node_ids)}
+  untuk snapshot CANCELLED (dict in-process + scan Redis
+  `gde:mcp:progress:*`), never raises.
+- `mark_failed(job_id)` (baru): KeyError bila tak terlacak; no-op
+  bila CANCELLED.
+
+**Hook worker (`app/services/generation_service.py`, fail-safe).**
+- Helper `_m8_tracker()` (lazy import — WAJIB lazy karena
+  `app/mcp/__init__.py` mengimpor server yang mengimpor modul
+  ini), `_m8_start_or_resume()` (restart hanya bila snapshot
+  SUCCEEDED/FAILED; snapshot RUNNING dan CANCELLED DIPERTAHANKAN
+  — CANCELLED dipertahankan agar cek cancel menembak di iterasi
+  pertama), `_m8_is_cancelled()` (fail-open False), `_m8_report()`,
+  `_m8_mark_failed()`. Semua helper menelan exception + log
+  warning: kegagalan progress TIDAK PERNAH menggagalkan generasi.
+- `_run_batch_items`: start/sync checkpoint SUCCEEDED sebelum
+  loop; kondisi cancel ditambah `or _m8_is_cancelled(job.id)`;
+  report setelah setiap commit checkpoint (`completed_units`,
+  `current_document_id` = node pending berikutnya,
+  `finished_document_id` + `finished_revision_id`); mark_failed di
+  cabang terminal FAILED.
+- `_run_sectional_items`: start dengan `document_ids=[node.node_id]`,
+  `total_units=len(checkpoints)`; sync section SUCCEEDED; cek
+  cancel sama; report per section (`finished_document_id`/
+  revision hanya di section terakhir); mark_failed di cabang
+  DomainError.
+
+**Guard export (`app/services/export_service.py`).**
+- `_m8_cancelled_unfinished_node_ids(db, project_id)` (lazy import,
+  never raises, di-scope ke proyek via lookup GenerationJob).
+- Guard di `create_export` SETELAH cek readiness lolos: node
+  unfinished-cancelled → blocker `cancelled_job_unfinished`
+  (required atau explicitly selected) atau excluded dengan reason
+  diawali `cancelled_job_unfinished:` (optional).
+
+**Konektor `custom.gde`.**
+- `client.py` ALLOWED_TOOLS += `get_progress` (reads) +
+  `request_cancel` (writes); `tools.json` di-refresh dari
+  list-tools live (52 tool, kedua tool baru meta 1.0.0/stable).
+
+### Tes + verifikasi (angka terverifikasi, bukan klaim)
+
+- `tests/test_mcp_m8_wiring.py` (baru): **14 tes, semua PASS**
+  (get_progress batch selesai/404 untracked/404 unknown;
+  request_cancel queued/409 terminal/404 unknown/idempotent dua
+  kali; worker mengamati cancel tracker-only sebelum dokumen
+  pertama → CANCELLED, 0 revisi; batch gagal → progress FAILED;
+  sectional long-document → SUCCEEDED 17 units; export guard block
+  required/exclude optional/abaikan proyek lain; filter hanya saat
+  cancelled). Run target gabungan (wiring + m8 unit + server + p6
+  + tool_versions + phase5_export): **61 passed**.
+- **Full suite: 346 passed, 1 skipped, 0 failed**
+  (`.venv/bin/python -m pytest -q`, 519 dtk, 1 Des 2026 ~00:09
+  WIB; baseline main 329 + 17: 14 wiring + 3 tracker unit).
+- **Live smoke `~/workspace/gde-smoke/gde-m8-live-smoke.py`:
+  16/16 passed** (1 Des 2026 ~00:12 WIB; uvicorn port 8131 +
+  worker subprocess + connector stdio; template engine, Redis
+  live, Postgres dev): list-tools 52 + meta; QUEUED job —
+  get_progress 404, request_cancel cancelled/progress None, get_job
+  CANCELLED, cancel kedua 409; batch penuh SUCCEEDED + progress
+  100%/2 doc/2 revisi; stop_after=1 → PAUSED + progress RUNNING
+  50%/1 unit; request_cancel → snapshot CANCELLED unfinished
+  [N002] + job CANCELLED; REVIEWER get_progress OK +
+  request_cancel forbidden; export guard live — create_export 409
+  `cancelled_job_unfinished`.
+- Tiga cacat harness smoke ditemukan dan diperbaiki selama
+  verifikasi (bukan cacat produk): ekspektasi hardcode 3 node
+  (brief smoke menghasilkan plan 2 node — node kini diturunkan
+  dari plan), worker bocor bila smoke crash di tengah jalan
+  (stop_worker kini di `finally`; antrean yatim proyek `m8-smoke`
+  di-drain otomatis di awal run), parser envelope `mcp()` pecah
+  pada error (baris terakhir stdout adalah log structlog, bukan
+  envelope — kini dipindai mundur; teks error non-JSON
+  dikembalikan apa adanya). Satu jalan buntu diagnosis: panggilan
+  manual create_export tanpa `REDIS_URL` tampak "lolos guard" —
+  itu artefak lingkungan (tracker tanpa Redis → fail-open),
+  bukan kegagalan guard; smoke (dengan REDIS_URL) membuktikan
+  guard memblokir.
+
+### Yang masih terbuka
+
+- PR #18 masih draft, **belum di-merge** (butuh perintah eksplisit
+  user). CI 4/4 harus dicek setelah push.
+- Jalur provider tetap stub test-only, **NOT_VERIFIED (live)**.
+- R2.3 (template-change impact) tetap terbuka; #21/#23/#24
+  draft, belum di-wire.

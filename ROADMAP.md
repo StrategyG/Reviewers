@@ -45,6 +45,7 @@ engine; authority stays with the human.
 | Frontend (Item C) | Done: `npm run dev` / `npm run build` / `npm start` verified; render in browser not verified |
 | Review fixes (PR #1) | Done: M1–M3 + m1–m9, CI green |
 | Worker redelivery + dead-letter | Done (merged PR #3, `main` @ `62967a2`): max 3 deliveries, backoff 5/15/45 s, Redis retry sorted set, Postgres `dead_letter_jobs`, manual CLI requeue, resume guard 409; post-merge full suite 185 passed, 1 skipped, 0 regressions |
+| M8 (progress + cancellation) | Done — Draft PR #18 (wired): `get_progress` / `request_cancel` tools (52 tools total), worker hook (start/sync/report per document + per section, tracker cancel check between documents/sections), export guard (cancelled-unfinished docs excluded/blocked, per-project), fail-safe hooks; tests: 14 wiring + 3 tracker unit (full suite: 346 passed, 1 skipped, 0 failed; live smoke `gde-m8-live-smoke.py`: 16/16 passed) |
 
 ## 2. R1 — Autonomous execution (worker 2.0)
 
@@ -194,10 +195,12 @@ Goal: external agents drive GDE autonomously, under the same gates.
   HTTP clients), P7 tool versioning (47 tools at `1.0.0` in
   `meta.tool_version` + `get_tool_versions` manifest), P8
   deployment + recovery (production Dockerfile + Compose stack,
-  pg_dump + storage backup with restore drill, runbook). Track B
+  pg_dump + storage backup with restore drill, runbook), M8
+  progress + cancellation (52 tools: `get_progress` /
+  `request_cancel`, worker hook, export guard). Track A and Track B
   complete — the MCP server is production-ready modulo the live
   provider gate (NOT_VERIFIED until a real provider call is
-  observed) and the remaining Track A item M8.
+  observed).
 
 Dependencies: R4.1–R4.2 need the HTTP transport (done, Item 2) plus a
 subscription store; R4.4 needs the R2.5 per-node outcomes.
