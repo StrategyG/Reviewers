@@ -6,6 +6,37 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R2.6 — prompt engine (PR pending).**
+  Four new tools at `1.0.0` (`stable`): `render_prompt` (write),
+  `submit_prompt_qc` (write), `list_prompt_variants` (read),
+  `get_prompt_variant` (read; 70 tools total); `generate_document`
+  is `1.1.0` for its new optional `prompt_text` +
+  `prompt_variant_key` (a key without text, or a prompt with
+  `engine="template"`, is rejected; a text without a key is ad-hoc —
+  only its sha is recorded). Plan nodes carry
+  `required_clauses` / `forbidden_clauses` (max 50 per node, max
+  2000 chars each); new validation rules `VAL-REQUIRED-TEXT` /
+  `VAL-FORBIDDEN-TEXT` (layer B, MAJOR, blocking, ruleset `1.1`,
+  deliberately not auto-repairable) check generated output against
+  them verbatim, and the same checks run as `GEN-REQUIRED-TEXT` /
+  `GEN-FORBIDDEN-TEXT` in post-generation checks. The renderer
+  (`prompt-render/1`) is pure and deterministic: required clauses in
+  a fenced verbatim block, forbidden clauses as prohibitions, plus
+  pinned template, glossary, brief, sources, and upstream; the
+  variant key is the SHA-256 of the canonical inputs. `submit_prompt_qc`
+  closes the QC loop around it: an external verdict (evidence_ref
+  required) that fails opens/refreshes a `prompt_qc` revision task,
+  renders a revised variant (attempt + 1, parent = the failed key),
+  and regenerates — bounded at 3 retakes, past which the outcome is
+  `NEEDS_HUMAN_REVISION` and the task stays OPEN. Variants are
+  tracked per node (uses, tokens from the `provider_usage` ledger,
+  QC outcomes; currency cost stays NULL until the R3.3 pricing table
+  — reported as `not_priced`, never 0). New `prompt_variants` table
+  + Alembic migration; new audit events `PROMPT_RENDERED` /
+  `PROMPT_QC_SUBMITTED` / `PROMPT_QC_ESCALATED`. The loop never
+  approves, waives, or releases — every revision stays DRAFT. No
+  breaking changes — every other tool keeps its name and signature.
+
 - **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR pending).**
   New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
   `OpenAICompatibleAdapter` speaks OpenAI Chat Completions

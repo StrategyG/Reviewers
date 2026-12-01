@@ -294,6 +294,13 @@ class AuditEventType(str, enum.Enum):
     # later successful run of the same node (automatic).
     REVISION_TASK_CREATED = "revision_task.created"
     REVISION_TASK_RESOLVED = "revision_task.resolved"
+    # R2.6 (prompt engine): a prompt was rendered deterministically
+    # (exact text + variant recorded); a QC verdict was submitted on
+    # a generated revision; the QC loop exhausted its retakes and
+    # escalated to a human instead of silently revising again.
+    PROMPT_RENDERED = "prompt.rendered"
+    PROMPT_QC_SUBMITTED = "prompt.qc.submitted"
+    PROMPT_QC_ESCALATED = "prompt.qc.escalated"
     # P6: agent-token lifecycle — a scoped MCP credential was
     # created, revoked, or rotated (rotation audits ROTATED on the
     # old token and CREATED on the new one).

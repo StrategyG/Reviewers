@@ -112,6 +112,17 @@ def _section_body(title: str, context: dict) -> str:
     node = context["node"]
     labels = _style.labels_for(context.get("style"))
     depth = (context.get("style") or {}).get("heading_depth") or 1
+    # R2.6: the "Required clauses" section carries the node's
+    # verbatim-clause contract as its whole body — each clause on its
+    # own [USER_REQUIREMENT] line, reproduced exactly, so a template
+    # draft satisfies VAL-REQUIRED-TEXT by construction.
+    if title.strip().lower() == "required clauses":
+        clauses = [c for c in (node.get("required_clauses") or [])
+                   if isinstance(c, str) and c.strip()]
+        if not clauses:
+            return ("[NEEDS_INPUT] No required clauses were declared "
+                    "for this document.")
+        return "\n\n".join(f"[USER_REQUIREMENT] {c}" for c in clauses)
     # Groups are (sub-heading, line) pairs; the sub-heading is only
     # used at depth 3 (per-fact ``####`` headings).
     preceding_lines: list[tuple[str | None, str]] = []
@@ -189,7 +200,10 @@ def _section_body(title: str, context: dict) -> str:
 
 def _template_sections(context: dict) -> list[dict]:
     """Section sequence: template sections first, then any node
-    required sections the template does not already define."""
+    required sections the template does not already define, then —
+    when the node declares verbatim clauses (R2.6) — a "Required
+    clauses" section carrying them (its body is the clause list;
+    see _section_body)."""
     sections: list[dict] = []
     tpl = context.get("template") or {}
     for s in (tpl.get("content") or {}).get("sections") or []:
@@ -198,6 +212,10 @@ def _template_sections(context: dict) -> list[dict]:
     for title in context["node"]["required_sections"]:
         if title.lower() not in have:
             sections.append({"title": title, "instruction": "", "required": True})
+    clauses = [c for c in (context["node"].get("required_clauses") or [])
+               if isinstance(c, str) and c.strip()]
+    if clauses and "required clauses" not in have:
+        sections.append({"title": "Required clauses", "instruction": "", "required": True})
     if not sections:
         sections = [{"title": "Content", "instruction": "", "required": True}]
     return sections
@@ -448,7 +466,22 @@ def render_draft(
                     notes.append(f"revised section '{title}' per explicit instruction")
                     break
         if not replaced:
-            sections.append(("Revision Notes", f"[GENERATED_PROPOSAL] Revision instruction: {instr or 'no instruction given'}\n\n[ASSUMPTION] Unrelated sections were preserved verbatim; only this note was added."))
+            # A second REVISE with an instruction that names no
+            # section must not append a second "Revision Notes"
+            # section (GEN-DUPLICATE-SECTION would block the
+            # revision): extend the existing note instead.
+            note_body = (
+                f"[GENERATED_PROPOSAL] Revision instruction: "
+                f"{instr or 'no instruction given'}\n\n"
+                "[ASSUMPTION] Unrelated sections were preserved verbatim; "
+                "only this note was added.")
+            for i, (title, _b) in enumerate(sections):
+                if title.lower() == "revision notes":
+                    sections[i] = (title, _b + "\n\n" + note_body)
+                    replaced = True
+                    break
+            if not replaced:
+                sections.append(("Revision Notes", note_body))
             notes.append("instruction did not name a section; added Revision Notes, preserved other sections")
         sections = _without_provenance(sections)
         body = "\n\n".join([f"# {node['title']}\n\n{_DRAFT_NOTICE}"] + [f"## {t}\n\n{b}" for t, b in sections])

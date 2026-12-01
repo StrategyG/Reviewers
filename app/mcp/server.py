@@ -120,6 +120,7 @@ from app.services import (
     plan_service,
     priority_queue,
     project_service,
+    prompt_engine,
     provider_feedback,
     redelivery,
     revision_tasks,
@@ -314,7 +315,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (66 tools, 39 write + 27 read).
+# against EXPECTED_TOOLS (70 tools, 41 write + 29 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -325,6 +326,7 @@ WRITE_TOOLS = frozenset({
     "requeue_dead_letter", "reconcile_stale_running", "bulk_job_action",
     "deprecate_template_version", "retire_template_version",
     "revalidate_template_documents", "resolve_revision_task",
+    "render_prompt", "submit_prompt_qc",  # R2.6 prompt engine (write)
     "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
@@ -926,6 +928,7 @@ def _generate(
     section: str | None = None, provider_name: str | None = None,
     allow_unapproved_plan: bool = False, style: dict | None = None,
     run_async: bool | None = None,
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> dict:
     doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
     plan = plan_service.get_plan(db, plan_id=doc.plan_id)
@@ -936,6 +939,7 @@ def _generate(
         instruction=instruction, section=section,
         allow_unapproved_plan=allow_unapproved_plan, style=style,
         run_async=run_async,
+        prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
     )
     if error is not None:
         # A failed job never creates a revision; surface the error
@@ -980,6 +984,8 @@ def generate_document(
     provider_name: Annotated[str | None, Field(description="Provider adapter name (engine='provider' only).")] = None,
     allow_unapproved_plan: Annotated[bool, Field(description="Generate from a DRAFT plan (explicit exception to the approved-plan gate).")] = False,
     style: Annotated[dict | None, Field(description="Style for this generation, e.g. {\"tone\": \"plain\", \"heading_depth\": 2}. Tone: 'formal' (default, historical wording), 'plain', or 'concise'. heading_depth: 1 (flat, default), 2 (### sub-headings per section), or 3 (+ #### per source fact). Omit for the default; an explicit style overrides the brief's tone. The style used is recorded in the revision's provenance.")] = None,
+    prompt_text: Annotated[str | None, Field(description="R2.6: exact prompt text the provider must use for this generation (from render_prompt). The text is stored verbatim in the job parameters so a worker replays the same call; generation from a prompt variant is attributed to that variant. Requires prompt_variant_key; forbidden with engine='template' (the template engine does not consume prompts).")] = None,
+    prompt_variant_key: Annotated[str | None, Field(description="R2.6: variant key of prompt_text (from render_prompt). Requires prompt_text.")] = None,
     run_async: Annotated[bool | None, Field(description="P3: None (default) = async-first — queue the generation for a worker when a Redis queue is available and return the QUEUED job immediately, else run synchronously. True = always queue (fails over to synchronous when the queue is unavailable). False = always run synchronously in-process, behind a timeout guard: past the timeout the call returns the still-RUNNING job (revision null, background true) and the generation finishes in-process; poll get_job.")] = None,
 ) -> dict:
     """Generate one document revision (OWNER/ADMIN/EDITOR).
@@ -990,6 +996,13 @@ def generate_document(
     content). With ``engine='provider'`` and no provider configured
     the call fails with ``provider_not_configured`` and no revision
     is created.
+
+    R2.6: pass ``prompt_text`` + ``prompt_variant_key`` (from
+    ``render_prompt``) to generate from an exact rendered prompt —
+    the provider receives that text verbatim instead of the
+    engine's assembled prompt, and the usage is attributed to the
+    variant. A ``prompt_text`` without its key, a key without text,
+    or a prompt with ``engine='template'`` is rejected.
 
     When the generation is queued or backgrounded (see ``run_async``)
     the result carries ``revision: null`` and a ``note`` — poll
@@ -1004,6 +1017,7 @@ def generate_document(
             provider_name=provider_name,
             allow_unapproved_plan=allow_unapproved_plan,
             style=style, run_async=run_async,
+            prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
         )
 
 
@@ -2124,6 +2138,111 @@ def resolve_revision_task(
         _check_project_rate_limit(user, task.project_id)
         resolved = revision_tasks.resolve_task(db, task=task, actor=user, note=note)
         return {"task": revision_tasks.task_to_dict(resolved)}
+
+
+# ---------------------------------------------------------------------------
+# Prompt engine (R2.6)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("render_prompt"))
+def render_prompt(
+    document_id: Annotated[str, Field(description="Document UUID (the plan node supplies the required/forbidden clauses, required sections, and acceptance criteria).")],
+    instruction: Annotated[str | None, Field(description="Optional user instruction included verbatim in the rendered prompt (recorded in the variant key).")] = None,
+    character_tags: Annotated[list[str] | None, Field(description="Optional character tags, e.g. [\"@NARA-7\"] — only included when given.")] = None,
+    media_refs: Annotated[list[str] | None, Field(description="Optional media reference ids/paths — only included when given.")] = None,
+    mode: Annotated[str, Field(description="Generation mode the prompt is rendered for: CREATE (default) or REVISE.")] = "CREATE",
+) -> dict:
+    """Render the exact prompt text for one document (R2.6,
+    OWNER/ADMIN/EDITOR): deterministic, from the approved plan's
+    node + template pin + glossary + brief snapshot + sources +
+    upstream documents. Required clauses are reproduced verbatim in
+    a fenced block; forbidden clauses are stated as prohibitions.
+    Idempotent — rendering the same inputs twice returns the same
+    variant_key + prompt_sha256 and the same variant row. Audited
+    (PROMPT_RENDERED). The text itself is returned so the caller
+    can inspect it before generating from it; generate from it via
+    ``generate_document`` with ``prompt_text`` + ``prompt_variant_key``."""
+    with _session("render_prompt") as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        plan = plan_service.get_plan(db, plan_id=doc.plan_id)
+        node = _plan_node(db, plan, doc)
+        _check_project_rate_limit(user, plan.project_id)
+        return prompt_engine.render_for_document(
+            db, project=plan.project, plan=plan, node=node, actor=user,
+            instruction=instruction, character_tags=character_tags,
+            media_refs=media_refs,
+            mode=_enum(mode, GenerationMode, "mode").value,
+        )
+
+
+@mcp.tool(meta=tool_meta("submit_prompt_qc"))
+def submit_prompt_qc(
+    document_id: Annotated[str, Field(description="Document UUID (its current revision is the one being judged).")],
+    verdict: Annotated[str, Field(description="QC verdict from an external check of a file/frame: 'pass' or 'fail'. The engine never invents a verdict.")],
+    evidence_ref: Annotated[str, Field(description="Required: the file/frame the verdict was checked against, e.g. a canonical image path. A verdict without evidence is rejected.")],
+    findings: Annotated[list[dict] | None, Field(description="Findings when verdict='fail': [{rule_id, message, evidence?}] — each finding is copied verbatim into the revised prompt's QC FEEDBACK block and into the revision task. At least one finding is required for 'fail'.")] = None,
+    regenerate: Annotated[bool, Field(description="When verdict='fail' and retakes remain: True (default) regenerates in this call (run_async=False) and reports REGENERATED / REGENERATION_BACKGROUNDED; False returns REVISED_PROMPT_READY with the revised prompt text for the caller to regenerate.")] = True,
+    engine: Annotated[str | None, Field(description="Engine for the regeneration ('template' or 'provider'; default: the current revision's engine).")] = None,
+    max_retakes: Annotated[int, Field(description="Retake bound for this call (1-3, default 3 — the roadmap hard bound). When the variant's attempt reaches it, the outcome is NEEDS_HUMAN_REVISION and the task stays OPEN.")] = 3,
+) -> dict:
+    """One iteration of the QC feedback loop (R2.6, OWNER/ADMIN/
+    EDITOR). A 'pass' resolves an open prompt_qc revision task for
+    the node (a batch-failure task is NOT resolved by a QC pass).
+    A 'fail' opens (or refreshes) a prompt_qc revision task, renders
+    a revised prompt variant carrying the findings as feedback, and
+    — unless ``regenerate`` is False — regenerates from it as a new
+    DRAFT revision. Retakes are bounded: after the bound the
+    outcome is NEEDS_HUMAN_REVISION, the task stays OPEN, and the
+    exhaustion is audited (PROMPT_QC_ESCALATED). Nothing here
+    approves, waives, or releases — every revision stays DRAFT."""
+    with _session("submit_prompt_qc") as (db, user):
+        doc = _document_for(db, user, document_id, allowed_roles=WRITE_ROLES)
+        _check_project_rate_limit(user, doc.project_id)
+        return prompt_engine.submit_qc(
+            db, document=doc, actor=user, verdict=verdict,
+            findings=findings, evidence_ref=evidence_ref,
+            regenerate=regenerate, engine=engine, max_retakes=max_retakes,
+        )
+
+
+@mcp.tool(meta=tool_meta("list_prompt_variants"))
+def list_prompt_variants(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    node_id: Annotated[str | None, Field(description="Optional plan node id filter (e.g. 'N002').")] = None,
+    document_id: Annotated[str | None, Field(description="Optional document UUID filter.")] = None,
+) -> dict:
+    """List a project's prompt variants (R2.6, any member), newest
+    first: per variant the key, renderer version, prompt sha, parent
+    key + attempt, clause/tag/media lists, use + token counters,
+    cost (``cost_usd`` is null while the variant is unpriced —
+    ``cost_basis`` says ``not_priced``, never 0), and QC counters
+    (passed/failed, last verdict). Prompt text is NOT returned here
+    — use ``get_prompt_variant`` for one variant's full text."""
+    with _session("list_prompt_variants") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        variants = prompt_engine.list_variants(
+            db, project_id=project.id, node_id=node_id,
+            document_id=document_id)
+        return {"project_id": str(project.id),
+                "variants": [prompt_engine.variant_to_dict(v)
+                             for v in variants]}
+
+
+@mcp.tool(meta=tool_meta("get_prompt_variant"))
+def get_prompt_variant(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    variant_key: Annotated[str, Field(description="Variant key (from render_prompt or list_prompt_variants).")],
+) -> dict:
+    """One prompt variant with its full text (R2.6, any member):
+    the exact prompt the variant renders, its key + sha, parent key
+    + attempt, QC history (last 20 verdicts with evidence refs),
+    use + token counters, and cost (null while unpriced)."""
+    with _session("get_prompt_variant") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        variant = prompt_engine.get_variant(
+            db, project_id=project.id, variant_key=variant_key)
+        return {"variant": prompt_engine.variant_to_dict(
+            variant, include_text=True)}
 
 
 # ---------------------------------------------------------------------------

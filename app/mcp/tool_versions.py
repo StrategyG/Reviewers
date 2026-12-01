@@ -81,7 +81,7 @@ TOOL_VERSIONS: dict[str, dict] = {
     "create_document": _entry(),
     "list_documents": _entry(),
     "get_document": _entry(),
-    "generate_document": _entry(),
+    "generate_document": _entry(version="1.1.0"),  # R2.6: prompt_text + prompt_variant_key (optional)
     "revise_document": _entry(),
     "generate_batch": _entry(),
     "generate_long_document": _entry(),
@@ -127,6 +127,11 @@ TOOL_VERSIONS: dict[str, dict] = {
     # Batch orchestration / revision tasks (R2.5)
     "list_revision_tasks": _entry(),
     "resolve_revision_task": _entry(),
+    # Prompt engine (R2.6)
+    "render_prompt": _entry(),
+    "submit_prompt_qc": _entry(),
+    "list_prompt_variants": _entry(),
+    "get_prompt_variant": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

@@ -1,7 +1,7 @@
 """ValidationRun + ValidationFinding models (spec sections 5, 9).
 
 - A ValidationRun is one persisted execution of the deterministic
-  validation ruleset (``validation-ruleset-1.0``) — and, when
+  validation ruleset (``validation-ruleset-1.1``) — and, when
   requested, the heuristic semantic-advisory ruleset
   (``semantic-advisory-1.0``) — against one exact document revision.
   Re-running validation creates a NEW run; runs are never updated, so
@@ -28,7 +28,9 @@ from app.domain.enums import ValidationSeverity, ValidationStatus
 from app.infra.db.session import Base
 
 # Deterministic document-validation ruleset (Fase 4, D21).
-VALIDATION_RULESET_VERSION = "validation-ruleset-1.0"
+# 1.1 adds the R2.6 verbatim-clause rules (VAL-REQUIRED-TEXT /
+# VAL-FORBIDDEN-TEXT); 1.0 runs stay readable as 1.0 runs.
+VALIDATION_RULESET_VERSION = "validation-ruleset-1.1"
 # Heuristic semantic-advisory ruleset (Fase 4, D21/D22). Advisory
 # findings are labelled and never become a deterministic PASS.
 SEMANTIC_ADVISORY_RULESET_VERSION = "semantic-advisory-1.0"

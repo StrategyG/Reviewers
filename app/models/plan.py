@@ -131,6 +131,14 @@ class DocumentNode(Base):
     format: Mapped[str] = mapped_column(String(50), nullable=False, default="markdown")
     required: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     required_sections: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    # R2.6 (prompt engine): exact clauses the generated output MUST
+    # contain verbatim (VAL-REQUIRED-TEXT) and MUST NOT contain
+    # (VAL-FORBIDDEN-TEXT). Declared on the node like required
+    # sections — the per-document contract — so the renderer embeds
+    # them in the prompt and validation checks the output against
+    # them. An empty list means "no clause constraint".
+    required_clauses: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
+    forbidden_clauses: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     optional_sections: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     inputs: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)
     source_requirements: Mapped[list] = mapped_column(JSONB, nullable=False, default=list)

@@ -76,7 +76,11 @@ from app.models.project import Project
 from app.models.review import Approval, Waiver
 from app.models.source import Source
 from app.models.user import User
-from app.models.validation import ValidationFinding, ValidationRun
+from app.models.validation import (
+    VALIDATION_RULESET_VERSION,
+    ValidationFinding,
+    ValidationRun,
+)
 from app.services import audit_service, review_service, validation_service
 
 logger = logging.getLogger(__name__)
@@ -466,7 +470,7 @@ def _build_validation_report(db: Session, included_docs, warnings, waivers, vali
     lines.append(f"Overall validation status: **{validation_status}**")
     lines.append("")
     lines.append("Checks executed: deterministic validation runs "
-                 "(ruleset `validation-ruleset-1.0`) for every included document, "
+                 f"(ruleset `{VALIDATION_RULESET_VERSION}`) for every included document, "
                  "against the exact exported revision. Advisory semantic findings "
                  "(ruleset `semantic-advisory-1.0`) are heuristic only and never "
                  "count as a deterministic PASS.")
@@ -850,7 +854,7 @@ def create_export(
         "- This package is a snapshot: it does not update when the project changes. "
         "A changed export is a new package version.",
         "- Validation findings in VALIDATION_REPORT.md are the checks actually "
-        "performed (deterministic ruleset `validation-ruleset-1.0`); advisory "
+        f"performed (deterministic ruleset `{VALIDATION_RULESET_VERSION}`); advisory "
         "semantic findings are heuristic and never a deterministic PASS.",
         "- No AI provider is configured; no model-assisted review was performed.",
         "- `PACKAGE_SETTINGS.json` is not included: no project-level export "

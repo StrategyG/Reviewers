@@ -73,7 +73,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, revision_tasks, style as style_service, template_service
+from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, revision_tasks, style as style_service, template_service, validation_service
 from app.services.context_service import assemble_context
 from app.services.sync_redelivery import execute_sync_with_redelivery
 
@@ -346,6 +346,21 @@ def run_post_generation_checks(content: str, *, node: DocumentNode, fmt: str,
                 if required.lower() not in titles:
                     findings.append({"rule_id": "GEN-REQUIRED-SECTIONS", "status": "FAIL", "severity": "MAJOR",
                                      "message": f"required section '{required}' is missing from the generated document"})
+            # R2.6: the verbatim-clause contract, checked at
+            # generation time like the required-section check above
+            # (same guard: a SUMMARIZE result is a derived digest and
+            # a partial M2 revision has no clause section yet — the
+            # final assembled document is checked instead).
+            for clause in node.required_clauses or []:
+                if (isinstance(clause, str) and clause.strip()
+                        and not validation_service._contains_verbatim(content, clause)):
+                    findings.append({"rule_id": "GEN-REQUIRED-TEXT", "status": "FAIL", "severity": "MAJOR",
+                                     "message": f"required clause missing verbatim: '{clause[:120]}'"})
+            for clause in node.forbidden_clauses or []:
+                if (isinstance(clause, str) and clause.strip()
+                        and validation_service._contains_verbatim(content, clause)):
+                    findings.append({"rule_id": "GEN-FORBIDDEN-TEXT", "status": "FAIL", "severity": "MAJOR",
+                                     "message": f"forbidden clause present: '{clause[:120]}'"})
         dupes = sorted({t for t in titles if titles.count(t) > 1})
         for dupe in dupes:
             findings.append({"rule_id": "GEN-DUPLICATE-SECTION", "status": "FAIL", "severity": "MODERATE",
@@ -359,6 +374,25 @@ def run_post_generation_checks(content: str, *, node: DocumentNode, fmt: str,
     return findings
 
 
+def _clause_lines(context: dict) -> list[str]:
+    """Required/forbidden clause block for provider prompts (R2.6):
+    the provider must reproduce required clauses verbatim and must
+    never emit forbidden text. Empty when the node declares none."""
+    node = context["node"]
+    lines: list[str] = []
+    required = [c for c in (node.get("required_clauses") or [])
+                if isinstance(c, str) and c.strip()]
+    forbidden = [c for c in (node.get("forbidden_clauses") or [])
+                 if isinstance(c, str) and c.strip()]
+    if required:
+        lines.append("REQUIRED CLAUSES — reproduce each of these verbatim in the document:")
+        lines.extend(f"- {c}" for c in required)
+    if forbidden:
+        lines.append("FORBIDDEN TEXT — none of these may appear anywhere in the document:")
+        lines.extend(f"- {c}" for c in forbidden)
+    return lines
+
+
 def _provider_prompt(context: dict) -> str:
     """Render the assembled context as the provider prompt. The
     prompt carries the required-section list explicitly so adapters
@@ -370,12 +404,15 @@ def _provider_prompt(context: dict) -> str:
         f"Intended reader: {node['intended_reader']}",
         "REQUIRED_SECTIONS: " + " | ".join(node["required_sections"]),
         "Acceptance criteria: " + "; ".join(node["acceptance_criteria"]),
+    ]
+    lines.extend(_clause_lines(context))
+    lines.extend([
         "",
         "Brief:",
         str(context["brief"]["snapshot"]),
         "",
         "Sources (quoted with locators):",
-    ]
+    ])
     for src in context["sources"]:
         lines.append(f"- [{src['authority']}] {src['title']} ({src['locator']}): {src['text']}")
     lines.append("")
@@ -428,12 +465,15 @@ def _provider_section_prompt(context: dict, title: str, preceding: list[tuple[st
         f"Intended reader: {node['intended_reader']}",
         f"SECTION: {title}",
         "Acceptance criteria: " + "; ".join(node["acceptance_criteria"]),
+    ]
+    lines.extend(_clause_lines(context))
+    lines.extend([
         "",
         "Brief:",
         str(context["brief"]["snapshot"]),
         "",
         "Sources (quoted with locators):",
-    ]
+    ])
     for src in context["sources"]:
         lines.append(f"- [{src['authority']}] {src['title']} ({src['locator']}): {src['text']}")
     if preceding:
@@ -536,6 +576,23 @@ def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: Ge
             model_name=adapter.model_name,
             usage=getattr(response, "usage", None),
         )
+        # R2.6: attribute this spend to the prompt variant whose exact
+        # text was used (own transaction, never raises — the tokens
+        # were spent even if the generation that used them later
+        # fails). Lazy import: prompt_engine calls generate_single,
+        # so a module-level import would be circular.
+        _variant_key = (job.parameters or {}).get("prompt_variant_key")
+        if _variant_key:
+            try:
+                from app.services import prompt_engine as _prompt_engine
+
+                _prompt_engine.record_variant_use(
+                    project_id=job.project_id, variant_key=_variant_key,
+                    job_id=job.id, usage=getattr(response, "usage", None))
+            except Exception:  # noqa: BLE001 - bookkeeping must never fail generation
+                logger.warning(
+                    "prompt variant use not recorded for job %s", job.id,
+                    exc_info=True)
         return response
     raise last_error  # pragma: no cover - loop always raises or returns
 
@@ -585,6 +642,12 @@ def _save_revision(
             # against (advisory only — the findings keep their own
             # NOT_VERIFIED status); [] when none were fed in.
             "provider_feedback": provider_feedback or [],
+            # R2.6: the exactly-rendered prompt this revision was
+            # generated from (variant key + sha of the text), when
+            # the caller supplied one — so the call is reproducible
+            # byte-for-byte from the variant record.
+            "prompt_variant_key": context.get("prompt_variant_key"),
+            "prompt_sha256": context.get("prompt_sha256"),
         },
         instruction=instruction,
         created_by_id=actor.id,
@@ -618,6 +681,13 @@ def _generate_one(
     schema_id: uuid.UUID | None, schema_version: int | None,
     allow_unapproved_plan: bool,
     style: dict | None = None, provider_feedback: list | None = None,
+    # R2.6: an exactly-rendered prompt (see prompt_render) to send
+    # to the provider instead of _provider_prompt(context), plus the
+    # variant it came from (for provenance + usage attribution).
+    # Meaningless for the template engine, which assembles its draft
+    # from the context, not from a prompt — passing one with
+    # engine='template' is a caller error.
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> DocumentRevision:
     """Generate one document revision. Raises DomainError on any
     failure; creates NO revision on failure (callers record the job
@@ -676,6 +746,11 @@ def _generate_one(
     markers: dict = {}
     notes: list = []
     provider_response = None
+    if prompt_text is not None and engine != GenerationEngine.PROVIDER:
+        raise ValidationError(
+            "prompt_text is only meaningful with engine='provider': "
+            "the template engine assembles its draft from the context, "
+            "not from a prompt")
     if engine == GenerationEngine.PROVIDER:
         # P4: hard stop before any provider spend — checked BEFORE
         # the adapter is resolved, so an over-budget project is
@@ -684,8 +759,23 @@ def _generate_one(
             db, project_id=project.id, actor_id=actor.id, job_id=job.id,
         )
         adapter = resolve_adapter(provider_name)  # raises ProviderNotConfiguredError when unset
+        # R2.6: an exactly-rendered prompt replaces the assembled
+        # one. Its sha + variant key are recorded on the job (so the
+        # variant-use hook in _call_provider_with_retry can attribute
+        # the spend) and in the revision provenance (via the context).
+        prompt = prompt_text if prompt_text is not None else _provider_prompt(context)
+        if prompt_text is not None:
+            import hashlib as _hashlib
+
+            context["prompt_sha256"] = _hashlib.sha256(
+                prompt_text.encode("utf-8")).hexdigest()
+            context["prompt_variant_key"] = prompt_variant_key
+            job.parameters = {**(job.parameters or {}),
+                              "prompt_text_sha256": context["prompt_sha256"],
+                              "prompt_variant_key": prompt_variant_key}
+            db.flush()
         provider_response = _call_provider_with_retry(
-            adapter, _provider_prompt(context),
+            adapter, prompt,
             parameters={"mode": mode.value, "template": template.name,
                         "template_version": template_rev.version},
             job=job, db=db, actor=actor,
@@ -982,6 +1072,10 @@ def _run_single_job_thread(job_id: uuid.UUID) -> None:
                 allow_unapproved_plan=bool(params.get("allow_unapproved_plan", False)),
                 style=params.get("style"), provider_feedback=params.get("provider_feedback"),
                 previous_state=previous_state,
+                # R2.6: the guard thread reconstructs the exact prompt
+                # from the job row (stored whole by _create_single_job).
+                prompt_text=params.get("prompt_text"),
+                prompt_variant_key=params.get("prompt_variant_key"),
             )
 
         def _on_retry(attempt: int, delay: float, exc: Exception) -> None:
@@ -1059,6 +1153,9 @@ def _create_single_job(
     schema_id: uuid.UUID | None, schema_version: int | None,
     allow_unapproved_plan: bool, style: dict | None,
     provider_feedback: list | None,
+    # R2.6: an exactly-rendered prompt (stored whole in parameters
+    # so the guard thread reconstructs the call exactly).
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> tuple[GenerationJob, ProjectState]:
     """Create the SINGLE job row (RUNNING) + GENERATION_STARTED audit
     and mark the project GENERATING. Committed on return — a guard
@@ -1083,6 +1180,10 @@ def _create_single_job(
                     "schema_id": str(schema_id) if schema_id else None,
                     "schema_version": schema_version,
                     "style": style, "provider_feedback": provider_feedback,
+                    # R2.6: an exactly-rendered prompt for the provider
+                    # (None = assemble from context as before).
+                    "prompt_text": prompt_text,
+                    "prompt_variant_key": prompt_variant_key,
                     # P3: the guard thread restores exactly this state.
                     "previous_state": previous_state.value},
         instruction=instruction, attempts=0,
@@ -1110,6 +1211,7 @@ def _run_single_job(
     schema_id: uuid.UUID | None, schema_version: int | None,
     allow_unapproved_plan: bool, style: dict | None,
     provider_feedback: list | None, previous_state: ProjectState,
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> tuple[DocumentRevision | None, DomainError | None]:
     """Run one single-document generation against an existing job
     row. Returns (revision, error): on failure ``revision`` is None
@@ -1124,6 +1226,7 @@ def _run_single_job(
             schema_id=schema_id, schema_version=schema_version,
             allow_unapproved_plan=allow_unapproved_plan,
             style=style, provider_feedback=provider_feedback,
+            prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
         )
     except DomainError as exc:
         db.rollback()
@@ -1157,6 +1260,12 @@ def generate_single(
     allow_unapproved_plan: bool = False,
     style: dict | None = None, provider_feedback: list | None = None,
     run_async: bool | None = None,
+    # R2.6: an exactly-rendered prompt (see prompt_render) to send
+    # to the provider instead of the assembled context prompt, plus
+    # the variant it came from. A prompt without a variant key is an
+    # ad-hoc prompt (recorded by sha only); a key without a prompt
+    # is a caller error.
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> tuple[GenerationJob, DocumentRevision | None, DomainError | None]:
     """Run one single-document generation. Returns (job, revision,
     error).
@@ -1193,6 +1302,10 @@ def generate_single(
     hide the refusal behind a poll. A budget that runs out
     mid-generation is still enforced by the in-run check in
     ``_generate_one`` (worker or guard thread)."""
+    if prompt_variant_key is not None and prompt_text is None:
+        raise ValidationError(
+            "prompt_variant_key requires prompt_text: a variant key "
+            "without the exact prompt text it names cannot be executed")
     if engine == GenerationEngine.PROVIDER:
         # P3/P4 pre-flight: the budget check is a cheap DB read and
         # makes no provider call — see provider_usage docstring.
@@ -1210,6 +1323,7 @@ def generate_single(
                 schema_id=schema_id, schema_version=schema_version,
                 allow_unapproved_plan=allow_unapproved_plan,
                 style=style, provider_feedback=provider_feedback,
+                prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
             )
             _fail_job(db, job=job, actor=actor, project_id=project.id,
                       error=exc)
@@ -1226,6 +1340,7 @@ def generate_single(
             mode=mode, section=section, target_format=target_format,
             target_revision_id=target_revision_id, provider_feedback=provider_feedback,
             allow_unapproved_plan=allow_unapproved_plan, style=style,
+            prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
         )
         if job_queue.enqueue_job(
             job.id, job.project_id,
@@ -1243,6 +1358,7 @@ def generate_single(
         schema_id=schema_id, schema_version=schema_version,
         allow_unapproved_plan=allow_unapproved_plan,
         style=style, provider_feedback=provider_feedback,
+        prompt_text=prompt_text, prompt_variant_key=prompt_variant_key,
     )
     future = _SYNC_EXECUTOR.submit(_run_single_job_thread, job.id)
     try:
@@ -1280,6 +1396,9 @@ def _create_batch_job(
     section: str | None = None, target_format: str | None = None,
     target_revision_id: uuid.UUID | None = None,
     provider_feedback: list | None = None,
+    # R2.6: an exactly-rendered prompt for a one-node job (only
+    # generate_single passes one — plain batches leave it None).
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> tuple[GenerationJob, ProjectState]:
     """Validate the batch and persist the job row in status QUEUED
     (all items PENDING). Returns (job, previous project state). The
@@ -1317,7 +1436,11 @@ def _create_batch_job(
                     "mode": mode.value, "section": section,
                     "target_format": target_format,
                     "target_revision_id": str(target_revision_id) if target_revision_id else None,
-                    "provider_feedback": provider_feedback},
+                    "provider_feedback": provider_feedback,
+                    # R2.6: an exactly-rendered prompt (one-node jobs
+                    # only; None for plain batches).
+                    "prompt_text": prompt_text,
+                    "prompt_variant_key": prompt_variant_key},
         instruction=instruction, attempts=0,
         max_attempts=settings.generation_max_attempts,
         created_by_id=actor.id, started_at=_utcnow(),
@@ -1339,6 +1462,7 @@ def _run_batch_sync(
     instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
     stop_after: int | None, allow_unapproved_plan: bool,
     previous_state: ProjectState, style: dict | None = None,
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> GenerationJob:
     """Run a batch job synchronously in the current process."""
     job.status = GenerationJobStatus.RUNNING
@@ -1347,7 +1471,8 @@ def _run_batch_sync(
                      engine=engine, provider_name=provider_name, instruction=instruction,
                      template_id=template_id, template_version=template_version,
                      stop_after=stop_after, allow_unapproved_plan=allow_unapproved_plan,
-                     previous_state=previous_state, style=style)
+                     previous_state=previous_state, style=style,
+                     prompt_text=prompt_text, prompt_variant_key=prompt_variant_key)
     db.refresh(job)
     # Single choke point for terminal events: sync runs, worker runs
     # and resumes all funnel through here (P2 push; best-effort).
@@ -1553,6 +1678,10 @@ def run_batch_job(db: Session, *, job_id: uuid.UUID) -> GenerationJob | None:
         # M6: the worker reconstructs the call from the job row, so
         # the style lives in job.parameters (set by _create_batch_job).
         style=params.get("style"),
+        # R2.6: the exact prompt lives in job.parameters too (set by
+        # _create_batch_job for one-node generate_single jobs).
+        prompt_text=params.get("prompt_text"),
+        prompt_variant_key=params.get("prompt_variant_key"),
     )
 
 
@@ -1562,6 +1691,11 @@ def _run_batch_items(
     instruction: str | None, template_id: uuid.UUID | None, template_version: int | None,
     stop_after: int | None, allow_unapproved_plan: bool,
     previous_state: ProjectState, style: dict | None = None,
+    # R2.6: an exactly-rendered prompt. It applies ONLY to a
+    # one-node job (async-first generate_single): one prompt text
+    # cannot describe several different documents, and sectional
+    # (M2) jobs never see it (they dispatch before this point).
+    prompt_text: str | None = None, prompt_variant_key: str | None = None,
 ) -> None:
     """Process the job's PENDING/FAILED items in dependency order.
     Commits after every document (checkpoint). A failed document's
@@ -1685,6 +1819,9 @@ def _run_batch_items(
         job.items = items
         job.status = GenerationJobStatus.RUNNING
         db.commit()
+        # R2.6: the exact prompt applies only to a one-node job.
+        item_prompt_text = prompt_text if len(job.node_ids or []) == 1 else None
+        item_prompt_key = prompt_variant_key if len(job.node_ids or []) == 1 else None
         try:
             revision = _generate_one(
                 db, project=project, plan=plan, node=node_obj, actor=actor, job=job,
@@ -1695,6 +1832,7 @@ def _run_batch_items(
                 template_version=template_version, schema_id=None, schema_version=None,
                 allow_unapproved_plan=allow_unapproved_plan, style=style,
                 provider_feedback=item_provider_feedback,
+                prompt_text=item_prompt_text, prompt_variant_key=item_prompt_key,
             )
         except DomainError as exc:
             db.rollback()

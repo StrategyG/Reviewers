@@ -3352,3 +3352,172 @@ This PR adds the second built-in production adapter,
   the module constant instead of settings. Fixed in the adapter
   (`base_url=None` → settings) before any live-shaped call ran;
   no real network call was ever made.
+
+## Addendum — R2.6 prompt engine (PR pending, 2 Des 2026)
+
+Branch `worker/prompt-engine` dari main `1c5cc51` (66 tool). Roadmap
+(ROADMAP.md §R2.6, proposed in PR #33): "The engine renders the exact
+prompt text a provider call uses — deterministically — and closes the
+QC feedback loop around it: an external QC verdict that fails opens a
+revision task, renders a revised prompt variant, and regenerates with
+a bounded number of retakes; exhaustion escalates to a human."
+
+**Baseline audit (terverifikasi dari kode main sebelum implementasi).**
+GDE kuat sebagai control plane prompt (approval mengikat revisi eksak,
+pin template, template berstruktur, glossary + cek konflik, TEMPLATE_DRAFT
+deterministik verbatim) tapi belum punya: (1) aturan klausa
+wajib/dilarang verbatim, (2) renderer dokumen → teks prompt eksak
+deterministik, (3) loop umpan balik QC generate → revisi prompt, (4)
+manajemen varian/biaya prompt. `local_draft` memancarkan klausa wajib
+sebagai baris `[USER_REQUIREMENT]` (lolos VAL-REQUIRED-TEXT by
+construction); `run_post_generation_checks` tidak mengenal klausa;
+`_provider_prompt` merakit prompt dari konteks tanpa jejak varian;
+`revision_tasks` hanya mengenal kegagalan batch, bukan vonis QC.
+
+### Design
+
+- **Klausa tinggal di `DocumentNode`** (`required_clauses` /
+  `forbidden_clauses`, JSONB, cermin `required_sections`) — kontrak
+  per-dokumen; diatur via `add_node`/`update_node` (plan DRAFT saja);
+  disalin saat `revise_plan`; masuk `NodeInput` + context node dict.
+  Verbatim = substring berurutan setelah melipat setiap run
+  whitespace jadi satu spasi, case-sensitive (tahan line-wrap,
+  menangkap parafrase). Skema membatasi maks 50 klausa/node, maks
+  2000 karakter/klausa, strip + buang yang kosong.
+- **VAL-REQUIRED-TEXT / VAL-FORBIDDEN-TEXT**: layer B, severity MAJOR,
+  blocking, TIDAK masuk `REPAIRABLE_RULES` (seperti VAL-PLACEHOLDER —
+  posisi klausa dalam teks adalah keputusan makna; perbaikan lewat
+  revise provider / loop QC, bukan bedah deterministik). Ruleset naik
+  `validation-ruleset-1.0` → `1.1` (run lama tetap terbaca sebagai 1.0).
+  Cek yang sama berjalan sebagai GEN-REQUIRED-TEXT / GEN-FORBIDDEN-TEXT
+  di `run_post_generation_checks` (di dalam guard `not partial`).
+- **Renderer** (`app/services/prompt_render.py`, `prompt-render/1`):
+  murni/deterministik. `variant_key` = sha256 JSON kanonis input
+  (renderer version, document/node, pin template, daftar klausa,
+  instruction, style, character tags, media refs, QC feedback — tanpa
+  timestamp/row id/job id). `prompt_sha256` = sha256 teks hasil render.
+  Urutan stabil (glossary terurut, sources per locator, upstream per
+  document_id, brief sebagai JSON sorted-key). Klausa wajib di blok
+  berpagar verbatim + instruksi reproduksi verbatim (pagar memanjang
+  melewati run backtick di dalam klausa); klausa terlarang sebagai
+  larangan. Tag karakter + media refs hanya bila caller memberikannya.
+- **Loop QC** (satu panggilan = satu iterasi, tool
+  `submit_prompt_qc`): vonis datang dari luar (file/frame — mesin tak
+  pernah mengarang vonis; `evidence_ref` wajib menyebut file/frame
+  yang diperiksa). Fail → buat/refresh revision task R2.5
+  (`error_code="prompt_qc"`) + render varian revisi (feedback QC
+  menempel, `parent_variant_key`, `attempt` +1) → regenerate opsional
+  via `generate_single` REVISE `run_async=False` (default
+  regenerate=True). Batas retake maks 3 (`MAX_PROMPT_QC_RETAKES`,
+  cermin `MAX_SELF_VALIDATION_ITERATIONS`); habis → outcome
+  `NEEDS_HUMAN_REVISION`, task tetap OPEN, audit
+  `PROMPT_QC_ESCALATED`. Pass → resolve hanya task `prompt_qc` node
+  itu (resolusi `"auto_resolved_on_qc_pass"`); auto-resolve R2.5 saat
+  batch sukses MELEWATI task `prompt_qc` (regenerasi sukses ≠ lolos QC).
+- **Varian** (`app/models/prompt_variant.py`): `uses` = generasi
+  provider dengan teks prompt persis itu; `tokens_total` dijumlah dari
+  ledger `provider_usage`; `cost_amount_usd` NUMERIC(12,6) nullable =
+  "not priced" sampai tabel harga R3.3 ada (jangan pernah laporkan NULL
+  sebagai nol); `qc_passed`/`qc_failed`, `last_qc_verdict`,
+  `qc_history` JSONB (dibatasi 20 entri terakhir).
+- **Seam generate**: `generate_single`/`_generate_one` menerima
+  `prompt_text` + `prompt_variant_key` (opsional); teks prompt disimpan
+  utuh di `job.parameters` agar guard thread/worker merekonstruksi
+  panggilan persis; `prompt_text` + engine template → `ValidationError`;
+  key tanpa teks → `ValidationError`; teks tanpa key = ad-hoc (hanya
+  sha di provenance). Provenance revisi mencatat `prompt_variant_key` +
+  `prompt_sha256`. Hook di `_call_provider_with_retry` mencatat
+  pemakaian varian (sesi sendiri, never raises). Berlaku hanya untuk
+  job satu node; job batch multi-node dan M2 sectional mengabaikannya.
+  Rantai varian bertahan di kedua engine: revisi provider membawa
+  `prompt_variant_key`, regenerasi template dicap `qc_variant_key` —
+  tanpa cap itu, vonis berikut akan jatuh ke baseline (attempt 1) dan
+  batas retake tak pernah tercapai.
+- **Tool MCP baru (4, total 66 → 70; write 39 → 41, read 27 → 29)**:
+  `render_prompt` (write, idempotent), `submit_prompt_qc` (write),
+  `list_prompt_variants` (read), `get_prompt_variant` (read). Tool baru
+  mulai versi `1.0.0`. `generate_document` dapat param opsional
+  `prompt_text` (+ `prompt_variant_key`) → bump MINOR `1.0.0` → `1.1.0`.
+  Konektor `custom.gde` TIDAK di-refresh ke angka cabang (melacak main;
+  refresh hanya setelah merge).
+- **Audit event baru**: `PROMPT_RENDERED`, `PROMPT_QC_SUBMITTED`,
+  `PROMPT_QC_ESCALATED` (nilai enum memakai NAME di migrasi).
+
+### Evidence
+
+- 21 new tests, all passing: `tests/test_prompt_engine.py` (13 —
+  renderer determinism + key sensitivity, fenced verbatim clause block
+  + fence escaping, QC feedback block, whitespace-collapse matching,
+  clause schema caps, VAL pass/fail via seeded revisions + the GEN
+  gate, rules not repairable, template REVISE twice without a
+  duplicate "Revision Notes" section) and
+  `tests/test_mcp_prompt_engine_wiring.py` (8 — 70-tool inventory +
+  versions, render determinism/idempotence, QC loop fail → revise →
+  pass resolving the task, exhaustion after 3 retakes, QC validation
+  errors, provider generation from the exact prompt with variant
+  attribution, seam mismatches, GEN gate blocking provider content
+  that dropped the clause).
+- Full suite (branch): 464 passed, 1 skipped, 0 failed (575.75 s).
+- Live smoke `~/workspace/gde-smoke/gde-mesin-prompt-live-smoke.py`
+  (real MCP server subprocess over stdio, real Postgres scratch DB
+  `gde_smoke_r26`, real Redis, local OpenAI-compatible stub provider —
+  no real vendor, no key, no network): 39/39 checks passed —
+  70-tool inventory, project/brief/plan via MCP, template generate +
+  VAL-REQUIRED-TEXT/VAL-FORBIDDEN-TEXT PASS (ruleset 1.1), render
+  determinism, provider generation from the exact rendered prompt
+  (stub received the text byte-for-byte), variant ledger 1 use /
+  15 tokens / cost unpriced, QC fail → REGENERATED v3 with the
+  finding in the revised prompt, QC pass resolving the task,
+  exhaustion REGENERATED ×2 → NEEDS_HUMAN_REVISION, audit rows
+  PROMPT_RENDERED / PROMPT_QC_SUBMITTED / PROMPT_QC_ESCALATED, Redis
+  PONG. The smoke uses a scratch DB (not dev `gde`): dev sits at the
+  Fase 4 migration head, which is not an ancestor of the R2.6
+  migration — `alembic upgrade head` there would fail until PR #32
+  merges. It spawns the server directly instead of the `custom.gde`
+  connector client, whose allowlist tracks main-66 and must not be
+  refreshed to branch numbers.
+- `alembic check` clean on scratch DB `gde_check` (model ↔ migrasi
+  sinkron; migrasi `a083b7a1438b`, down_revision `ddcb427dbb7f`).
+
+### Failures met & fixed
+
+- `ProposedNode` lacked `required_clauses`/`forbidden_clauses` while
+  `propose_plan` already read them — `AttributeError` on every
+  propose. Fixed by adding the two fields (defaults at the end of the
+  dataclass — non-default fields must precede them).
+- Renderer docstring promised a fenced verbatim clause block, but the
+  code listed clauses as `- ...` lines. Fixed: the renderer now emits
+  a real fenced block, with the fence lengthened past any backtick run
+  inside a clause.
+- The QC loop's retake bound never fired for template regenerations:
+  each fail resolved the variant from provenance, found no
+  `prompt_variant_key` (the template engine consumes no prompt), and
+  fell back to the baseline (attempt 1). Fixed: a template
+  regeneration is stamped `qc_variant_key` in provenance, and the
+  escalation check is `failed attempt > max_retakes`.
+- Template REVISE twice with a non-section instruction failed the
+  second time with GEN-DUPLICATE-SECTION (a second "Revision Notes"
+  section was appended). Fixed in `local_draft`: extend the existing
+  note instead of duplicating it. Regression test added.
+- PASS findings carry severity INFO, not MAJOR (MAJOR applies to the
+  FAIL case) — two tests asserted MAJOR on PASS and were corrected.
+- The template draft emits required clauses verbatim by construction,
+  so VAL-REQUIRED-TEXT FAIL cannot be produced by a template
+  generation — the FAIL test seeds a revision that dropped the clause
+  instead, and the GEN gate is proven through a provider mock that
+  drops it.
+
+### Yang masih terbuka
+
+- Provider live tetap NOT_VERIFIED (butuh endpoint + model pilihan
+  user + kunci via Secure Vault + persetujuan spend); smoke memakai
+  stub lokal.
+- Integrasi driver R4.4 (update allowlist 17 tool) adalah tindak
+  lanjut SETELAH PR ini merge, bukan bagian PR ini.
+- Biaya mata uang varian (R3.3 pricing table) — ledger siap, nilai
+  masih NULL / `not_priced`.
+- Operasi jangka panjang / multi-proyek (akumulasi varian, retensi
+  QC history) belum diuji di luar smoke.
+- Suite pasca-merge di main (PR #31 dan #32 masih DRAFT saat PR ini
+  dibuat; bila salah satunya merge lebih dulu, merge main ke cabang
+  ini dan selesaikan konflik dengan mempertahankan kedua sisi).
