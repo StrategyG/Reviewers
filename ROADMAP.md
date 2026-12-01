@@ -179,6 +179,35 @@ with evidence when it cannot.
   touched: none — provider selection stays server config; approval
   gates and the no-mock-content rule are unchanged. (Evidence:
   `IMPLEMENTATION_REPORT.md` addendum G-1.)
+- **R2.6 Prompt engine. Status: proposed (roadmap draft PR; implementation follows).**
+  The engine renders the exact prompt text a provider call uses —
+  deterministically, from the approved plan node + pinned template +
+  plan glossary + brief + sources, with required clauses embedded
+  verbatim and forbidden text listed as prohibitions — and closes
+  the QC feedback loop around it: an external QC verdict (from a
+  file/frame, never a claim) that fails opens a revision task
+  (R2.5), renders a revised prompt variant, and regenerates with a
+  bounded number of retakes; exhaustion escalates to a human
+  (`NEEDS_HUMAN_REVISION`). Prompt variants are tracked per node
+  (which variant was used, its QC outcomes, its token use; currency
+  cost once the R3.3 pricing table lands). New validation rules
+  `VAL-REQUIRED-TEXT` / `VAL-FORBIDDEN-TEXT` (layer B, MAJOR,
+  blocking, not auto-repairable) check generated output against
+  the node's clauses — the provider can no longer silently
+  paraphrase a key clause.
+  Acceptance: the renderer is byte-identical for identical inputs
+  (same variant key + prompt sha); the validation rules block on
+  violation; the QC loop creates/refreshes the revision task,
+  respects the retake bound, and escalates with evidence; the
+  variant ledger reports uses / QC outcomes / tokens per variant;
+  full suite green; live smoke against real Postgres/Redis + a
+  local provider stub.
+  Dependencies: R2.1 (self-validation loop), R2.5 (revision
+  tasks); R3.3 for currency cost (minimal token counter first);
+  the R4.4 driver is the first consumer.
+  Invariants touched: none — output stays DRAFT until a human
+  approves; the loop never approves, waives, or releases; every
+  render and every QC verdict is audited.
 
 Gate: R2.1–R2.4 need live provider verification (a real provider call
 via the generic OpenAI-compatible adapter — any vendor endpoint,
