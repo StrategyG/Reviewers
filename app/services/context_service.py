@@ -156,6 +156,8 @@ def assemble_context(
             "title": node.title, "purpose": node.purpose,
             "intended_reader": node.intended_reader, "format": node.format,
             "required_sections": list(node.required_sections or []),
+            "required_clauses": list(node.required_clauses or []),
+            "forbidden_clauses": list(node.forbidden_clauses or []),
             "optional_sections": list(node.optional_sections or []),
             "acceptance_criteria": list(node.acceptance_criteria or []),
             "source_requirements": list(node.source_requirements or []),

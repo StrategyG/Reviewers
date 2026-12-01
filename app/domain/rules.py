@@ -66,6 +66,9 @@ class NodeInput:
     format: str = "markdown"
     required: bool = True
     required_sections: list[str] = field(default_factory=list)
+    # R2.6 (prompt engine): verbatim-clause contract of the node.
+    required_clauses: list[str] = field(default_factory=list)
+    forbidden_clauses: list[str] = field(default_factory=list)
     optional_sections: list[str] = field(default_factory=list)
     acceptance_criteria: list[str] = field(default_factory=list)
     parent_node_id: str | None = None
@@ -450,6 +453,13 @@ class ProposedNode:
     rationale: str
     inferred: bool
     parent_node_id: str | None = None
+    # R2.6: exact clauses the generated output must contain verbatim
+    # (VAL-REQUIRED-TEXT) and must not contain (VAL-FORBIDDEN-TEXT).
+    # The deterministic proposer does not infer clauses — they are
+    # set per node via add_node/update_node. Defaults must sit after
+    # all non-default fields (dataclass ordering).
+    required_clauses: list[str] = field(default_factory=list)
+    forbidden_clauses: list[str] = field(default_factory=list)
 
 
 @dataclass

@@ -6,7 +6,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from app.domain.enums import (
     DependencyDirection,
@@ -15,6 +15,28 @@ from app.domain.enums import (
     DocumentNodeType,
     PlanStatus,
 )
+
+# R2.6 (prompt engine): bounds on the verbatim-clause contract a
+# node may declare. Clauses are matched verbatim against generated
+# output, so a blank clause would match everywhere (or nowhere
+# meaningful) and an unbounded list would bloat every prompt.
+MAX_CLAUSES_PER_NODE = 50
+MAX_CLAUSE_CHARS = 2000
+
+
+def _clean_clauses(value: list[str] | None) -> list[str] | None:
+    """Strip + drop blank clauses; reject oversized clause lists."""
+    if value is None:
+        return None
+    cleaned = [c.strip() for c in value if isinstance(c, str) and c.strip()]
+    if len(cleaned) > MAX_CLAUSES_PER_NODE:
+        raise ValueError(
+            f"at most {MAX_CLAUSES_PER_NODE} clauses per node")
+    for clause in cleaned:
+        if len(clause) > MAX_CLAUSE_CHARS:
+            raise ValueError(
+                f"each clause is at most {MAX_CLAUSE_CHARS} characters")
+    return cleaned
 
 
 class ProposePlanRequest(BaseModel):
@@ -43,6 +65,10 @@ class NodeCreate(BaseModel):
     format: str = "markdown"
     required: bool = True
     required_sections: list[str] = []
+    # R2.6: exact clauses the generated output must contain verbatim
+    # (VAL-REQUIRED-TEXT) and must not contain (VAL-FORBIDDEN-TEXT).
+    required_clauses: list[str] = []
+    forbidden_clauses: list[str] = []
     optional_sections: list[str] = []
     inputs: list[str] = []
     source_requirements: list[str] = []
@@ -52,6 +78,11 @@ class NodeCreate(BaseModel):
     inferred: bool = False
     parent_node_id: str | None = None
     sort_order: int = 0
+
+    @field_validator("required_clauses", "forbidden_clauses", mode="after")
+    @classmethod
+    def _clean_clause_lists(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_clauses(value)
 
 
 class NodeUpdate(BaseModel):
@@ -68,6 +99,8 @@ class NodeUpdate(BaseModel):
     format: str | None = None
     required: bool | None = None
     required_sections: list[str] | None = None
+    required_clauses: list[str] | None = None
+    forbidden_clauses: list[str] | None = None
     optional_sections: list[str] | None = None
     inputs: list[str] | None = None
     source_requirements: list[str] | None = None
@@ -77,6 +110,11 @@ class NodeUpdate(BaseModel):
     inferred: bool | None = None
     parent_node_id: str | None = None
     sort_order: int | None = None
+
+    @field_validator("required_clauses", "forbidden_clauses", mode="after")
+    @classmethod
+    def _clean_clause_lists(cls, value: list[str] | None) -> list[str] | None:
+        return _clean_clauses(value)
 
 
 class NodeMove(BaseModel):

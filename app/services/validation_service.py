@@ -1,12 +1,14 @@
 """ValidationService — deterministic document validation (spec 9).
 
-Layers (ruleset ``validation-ruleset-1.0``, D21):
+Layers (ruleset ``validation-ruleset-1.1``, D21):
   A. Package/file: safe + unique paths, allowed names/extensions,
      UTF-8, Markdown parse sanity, JSON validity + schema validity,
      CSV header/row validity.
   B. Structure: required sections (+ order) from the plan node,
      required front matter, unresolved mandatory placeholders,
-     required tables/data blocks and length limits when configured.
+     required tables/data blocks and length limits when configured,
+     verbatim-clause contract (R2.6: VAL-REQUIRED-TEXT /
+     VAL-FORBIDDEN-TEXT).
   C. Cross-document: document-ID / link references resolve,
      terminology + labelled-date conflicts, duplicate IDs/paths,
      mandatory dependencies resolve, stale upstream pins.
@@ -97,6 +99,19 @@ _TERM_LINE_RE = re.compile(r"^[-*\s]*\*?\*?([A-Za-z][A-Za-z0-9 _\-/]{1,60})\*?\*
 
 def _norm(text: str) -> str:
     return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _contains_verbatim(content: str, clause: str) -> bool:
+    """Verbatim clause match (R2.6): the clause appears as a
+    contiguous substring after collapsing every run of whitespace
+    (spaces, newlines, indentation) to a single space, case
+    sensitively. Line-wrapping never breaks a match; any changed
+    word does. A blank clause never matches."""
+    if not clause or not clause.strip():
+        return False
+    haystack = re.sub(r"\s+", " ", content or "")
+    needle = re.sub(r"\s+", " ", clause.strip())
+    return needle in haystack
 
 
 def _sentences(text: str) -> list[str]:
@@ -733,6 +748,42 @@ def _layer_b(c, *, document, node, template_content, content, fmt, fm, fm_error,
                 c.passed(layer="B", rule_id="VAL-REQUIRED-SECTIONS",
                          message=f"all {len(required)} required section(s) present and in order",
                          evidence={"required": required})
+    # R2.6: verbatim-clause contract from the plan node. A required
+    # clause must appear verbatim in the output; a forbidden clause
+    # must not appear at all. MAJOR + blocking, like required
+    # sections — and deliberately NOT auto-repairable: where a clause
+    # belongs in the text is a meaning decision (inserting it at an
+    # arbitrary position would change the document), so the repair
+    # path is the provider revise / QC loop, not deterministic
+    # surgery (the same reason VAL-PLACEHOLDER is not repairable).
+    required_clauses = [cl for cl in ((node.required_clauses or []) if node is not None else [])
+                        if isinstance(cl, str) and cl.strip()]
+    for clause in required_clauses:
+        if not _contains_verbatim(content, clause):
+            c.fail(layer="B", rule_id="VAL-REQUIRED-TEXT", severity=ValidationSeverity.MAJOR,
+                   message=f"required clause is missing verbatim: '{clause[:120]}'",
+                   evidence={"clause": clause},
+                   expected="Every required clause appears verbatim in the document.",
+                   explanation="The plan node declares this clause mandatory; a paraphrase does not satisfy it.",
+                   action="Reproduce the clause verbatim in the document (generate/revise with the clause in the prompt).")
+    if required_clauses and all(_contains_verbatim(content, cl) for cl in required_clauses):
+        c.passed(layer="B", rule_id="VAL-REQUIRED-TEXT",
+                 message=f"all {len(required_clauses)} required clause(s) present verbatim",
+                 evidence={"required_clauses": required_clauses})
+    forbidden_clauses = [cl for cl in ((node.forbidden_clauses or []) if node is not None else [])
+                         if isinstance(cl, str) and cl.strip()]
+    for clause in forbidden_clauses:
+        if _contains_verbatim(content, clause):
+            c.fail(layer="B", rule_id="VAL-FORBIDDEN-TEXT", severity=ValidationSeverity.MAJOR,
+                   message=f"forbidden clause appears in the document: '{clause[:120]}'",
+                   evidence={"clause": clause},
+                   expected="No forbidden clause appears in the document.",
+                   explanation="The plan node forbids this text; its presence is a contract violation.",
+                   action="Remove the forbidden clause from the document (generate/revise without it).")
+    if forbidden_clauses and not any(_contains_verbatim(content, cl) for cl in forbidden_clauses):
+        c.passed(layer="B", rule_id="VAL-FORBIDDEN-TEXT",
+                 message=f"none of the {len(forbidden_clauses)} forbidden clause(s) present",
+                 evidence={"forbidden_clauses": forbidden_clauses})
     # Required front matter (template-declared, else the default set).
     fm_required = (template_content or {}).get("front_matter_required") or DEFAULT_FRONT_MATTER_REQUIRED
     if fm is None:

@@ -130,7 +130,7 @@ def test_validate_generated_markdown_detects_placeholders_and_passes_structure(c
     resp = _generate(client, headers, doc["id"])
     assert resp.status_code == 201, resp.text
     run = _validate(client, headers, doc["id"])
-    assert run["ruleset_version"] == "validation-ruleset-1.0"
+    assert run["ruleset_version"] == "validation-ruleset-1.1"
     assert run["target_revision_version"] == 1
     # The generated draft honestly carries NEEDS_INPUT markers.
     placeholder = _findings(run, "VAL-PLACEHOLDER", "FAIL")

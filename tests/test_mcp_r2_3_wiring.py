@@ -12,7 +12,7 @@
   refused with a clear error.
 - ``get_job_dag`` refuses an impact job (it has no plan DAG) and
   points at ``get_template_impact`` instead.
-- Inventory: the live server exposes 66 tools (64 + 2 with R2.5),
+- Inventory: the live server exposes 70 tools (66 + 4 with R2.6),
   both R2.3 tools at 1.0.0/stable, ``revalidate_template_documents`` write,
   ``get_template_impact`` read.
 """
@@ -162,10 +162,10 @@ def test_get_job_dag_rejects_impact_job(client, fake_redis, monkeypatch):
     assert "get_template_impact" in err
 
 
-def test_tool_inventory_is_66_with_r2_3_and_r2_5_tools(client, monkeypatch):
+def test_tool_inventory_is_70_with_r2_3_r2_5_and_r2_6_tools(client, monkeypatch):
     _headers, project, _plan = _setup_approved(client)
     manifest = _call_tool(monkeypatch, _owner_email(project["id"]), "get_tool_versions", {})
-    assert manifest["tool_count"] == 66
+    assert manifest["tool_count"] == 70
     by_name = {t["name"]: t for t in manifest["tools"]}
     for name in ("revalidate_template_documents", "get_template_impact"):
         assert by_name[name]["version"] == "1.0.0"

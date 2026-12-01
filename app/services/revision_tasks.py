@@ -60,6 +60,10 @@ logger = logging.getLogger(__name__)
 
 RESOLUTION_AUTO = "auto_resolved_on_success"
 RESOLUTION_MANUAL = "manual"
+# R2.6: error_code of a revision task the QC loop opened. A batch
+# success does NOT auto-resolve these — only a QC pass does (the
+# task is about a verdict, not a generation failure).
+ERROR_CODE_QC = "prompt_qc"
 
 
 def _utcnow() -> datetime:
@@ -209,6 +213,33 @@ def _upsert_open_task(db, *, job: GenerationJob, plan: DocumentPlan,
     return task
 
 
+def open_qc_task(db, *, job: GenerationJob, plan: DocumentPlan,
+                 project: Project, actor: User, node_id: str,
+                 document_id: str | None, error: str,
+                 attempts: int) -> RevisionTask | None:
+    """R2.6 creation point: a QC verdict that failed opens (or
+    refreshes) the OPEN task for its node, with error_code
+    ``prompt_qc``. Same one-OPEN-task-per-node rule as batch
+    failures (via _upsert_open_task) — a node that fails QC run
+    after run is refreshed, not duplicated. Returns None only when
+    the fail-safe path in _upsert_open_task could not create it
+    (the caller treats that as "no task", never as a crash)."""
+    item = {"node_id": node_id, "document_id": document_id,
+            "error": error, "attempts": attempts}
+    try:
+        return _upsert_open_task(
+            db, job=job, plan=plan, project=project, actor=actor, item=item)
+    except Exception:  # noqa: BLE001 - fail-safe bookkeeping
+        logger.exception(
+            "QC revision-task sync failed for job %s node %s",
+            job.id, node_id)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001 - already failing
+            pass
+        return None
+
+
 def sync_tasks_for_failed_items(db, *, job: GenerationJob, plan: DocumentPlan,
                                 project: Project, actor: User,
                                 items: list[dict]) -> list[RevisionTask]:
@@ -250,6 +281,11 @@ def resolve_tasks_for_succeeded_nodes(db, *, job: GenerationJob,
             task = open_task_for_node(db, plan_id=plan.id, node_id=node_id)
             if task is None:
                 continue
+            # R2.6: a QC task is about a verdict, not a generation —
+            # a successful run does not clear it; only a QC pass
+            # does (see prompt_engine.submit_qc).
+            if task.error_code == ERROR_CODE_QC:
+                continue
             task.status = RevisionTaskStatus.RESOLVED
             task.resolution = RESOLUTION_AUTO
             task.resolved_by_id = None
@@ -274,23 +310,27 @@ def resolve_tasks_for_succeeded_nodes(db, *, job: GenerationJob,
 
 
 def resolve_task(db, *, task: RevisionTask, actor: User,
-                 note: str | None = None) -> RevisionTask:
+                 note: str | None = None,
+                 resolution: str = RESOLUTION_MANUAL) -> RevisionTask:
     """Manual resolve (human decision): the node still needs a human
     revision, and the human says it is done — e.g. the node was
     fixed outside the engine, or the failure was superseded by a
-    plan change. Refuses an already-RESOLVED task."""
+    plan change. Refuses an already-RESOLVED task. ``resolution``
+    records how it was resolved (``manual`` by default; the QC loop
+    passes ``auto_resolved_on_qc_pass`` when a QC pass closes a QC
+    task)."""
     if task.status != RevisionTaskStatus.OPEN:
         raise ConflictError(
             f"revision task {task.id} is already {task.status.value}")
     task.status = RevisionTaskStatus.RESOLVED
-    task.resolution = RESOLUTION_MANUAL
+    task.resolution = resolution
     task.resolution_note = note
     task.resolved_by_id = actor.id
     task.resolved_job_id = None
     task.resolved_at = _utcnow()
     _audit(db, event_type=AuditEventType.REVISION_TASK_RESOLVED, actor=actor,
            project_id=task.project_id, entity_type="revision_task", entity_id=task.id,
-           detail={"node_id": task.node_id, "resolution": RESOLUTION_MANUAL,
+           detail={"node_id": task.node_id, "resolution": resolution,
                    "note": note})
     db.commit()
     db.refresh(task)

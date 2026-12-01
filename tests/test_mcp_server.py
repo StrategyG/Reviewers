@@ -69,6 +69,9 @@ EXPECTED_TOOLS = {
     "revalidate_template_documents", "get_template_impact",
     # R2.5: revision tasks (64 -> 66): 1 write + 1 read.
     "list_revision_tasks", "resolve_revision_task",
+    # R2.6: prompt engine (66 -> 70): 2 write + 2 read.
+    "render_prompt", "submit_prompt_qc",
+    "list_prompt_variants", "get_prompt_variant",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).
