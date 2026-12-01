@@ -124,6 +124,9 @@ TOOL_VERSIONS: dict[str, dict] = {
     # Template-change impact (R2.3)
     "revalidate_template_documents": _entry(),
     "get_template_impact": _entry(),
+    # Batch orchestration / revision tasks (R2.5)
+    "list_revision_tasks": _entry(),
+    "resolve_revision_task": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

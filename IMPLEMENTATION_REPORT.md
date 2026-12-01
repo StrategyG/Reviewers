@@ -3071,3 +3071,173 @@ eksplisit.
 - ROADMAP.md menandai R2.3 "**Status: MCP DONE**" — didukung angka
   suite + smoke di atas.
 - Tidak ada migrasi baru di #TBD (alembic head tetap `59eec2d58166`).
+
+## Addendum — R2.5 batch generation orchestration / revision tasks (PR #29, 1 Des 2026)
+
+Branch `worker/r2-5-batch-orchestration` dari main `93bef31` (post-#28,
+64 tool). Roadmap (ROADMAP.md §R2.5): "`generate-batch` runs nodes in
+dependency order, tolerates partial failure (failed nodes become
+revision tasks, the rest proceed), and reports a per-node outcome
+table."
+
+**Baseline audit (terverifikasi dari kode main sebelum wiring).**
+Driver batch lewat `job_dag.execute_dag` (R1.3): node jalan dalam
+urutan dependensi topologis; node gagal hanya memblokir dependennya
+(BLOCKED → SKIPPED dengan alasan eksak — "Blocked by upstream
+dependency failure: N001 — <error>"); pause/cancel (`DagStop`)
+berhenti bersih di batas antar-node (node tersisa PENDING, bukan
+BLOCKED); resume (`resume_job`) hanya BATCH PAUSED/FAILED, me-reset
+FAILED/SKIPPED → PENDING dan me-retry hanya node itu. Laporan per
+node via `get_job_dag` → `build_dag_report(items, plan)`: status per
+node (SUCCEEDED/FAILED/SKIPPED-dari-BLOCKED/PENDING), `blocked_by`,
+`blocked_reasons`, `execution_order`, `failed_ids`/`blocked_ids`.
+Redelivery (`redelivery.handle_worker_failure`): hanya run yang raise
+exception TAK TERDUGA yang di-retry (maks 3 delivery, backoff 5/15/45
+dtk); batch yang berakhir dengan item FAILED selesai normal dengan
+`batch_partial_failure`. YANG BELUM ADA: konversi node gagal menjadi
+revision task, dan kunci `revision_task` di tabel outcome per node.
+
+**Keputusan desain (revision task — didokumentasikan di sini).**
+- **Apa itu revision task.** Baris di tabel baru `revision_tasks`
+  (bukan turunan `job.items`: butuh query lintas job + lifecycle +
+  audit): `plan_id`, `node_id`, `document_id`, `job_id` (run yang
+  memunculkan kegagalan), `error` ("`<code>: <message>`" eksak dari
+  item), `error_code`, `attempts`, `status` OPEN/RESOLVED, `resolution`
+  (`auto_resolved_on_success` | `manual`), `resolution_note`,
+  `resolved_by_id`, `resolved_job_id`, timestamps. Audit event
+  `revision_task.created` / `revision_task.resolved`.
+- **Satu OPEN task per (plan_id, node_id)** — partial unique index
+  `uq_revision_task_open_plan_node` WHERE status='OPEN'. Node yang
+  gagal berulang kali di-REFRESH (error/job/attempts terbaru), bukan
+  diduplikasi. Task RESOLVED tidak pernah dibuka lagi; kegagalan
+  berikutnya membuat task BARU.
+- **Kapan dibuat.** Saat run batch SETTLES dengan item FAILED —
+  selesainya normal, ATAU clean `DagStop` (pause/cancel). Alasan:
+  tidak ada retry otomatis untuk item itu (redelivery hanya me-retry
+  run yang raise tak terduga; batch dengan item FAILED selesai normal).
+  Bila run sendiri raise tak terduga, sync point tidak tercapai
+  sehingga tidak ada task — dan run hasil redelivery me-retry item
+  FAILED.
+- **BUKAN revision task:** dependen BLOCKED/SKIPPED (tidak pernah
+  jalan — task upstream sudah mencakup pekerjaannya), item PENDING,
+  kegagalan yang akan di-retry redelivery, dan kegagalan section M2
+  sectional (entitas berbeda — di luar cakupan R2.5, follow-up).
+- **Kapan ter-resolve.** Otomatis saat run berikutnya (resume ATAU job
+  baru) sukses men-generate node itu (`auto_resolved_on_success`,
+  `resolved_job_id` = job yang sukses); manual via tool
+  `resolve_revision_task` (teraudit; menolak task yang sudah RESOLVED
+  dengan ConflictError).
+- **Fail-safe.** Bookkeeping task tidak boleh menggagalkan run: kedua
+  sync point (create + auto-resolve) menangkap semua exception,
+  rollback hanya pekerjaannya sendiri, dan log.
+
+**Implementasi.**
+- `app/domain/enums.py`: `RevisionTaskStatus` (OPEN/RESOLVED) +
+  `AuditEventType.REVISION_TASK_CREATED/RESOLVED`.
+- `app/models/revision_task.py` (BARU) + registrasi di
+  `app/models/__init__.py`: model + Index dideklarasikan persis
+  seperti migrasi (pelajaran PR #24).
+- `alembic/versions/ddcb427dbb7f_r2_5_revision_tasks.py` (BARU,
+  down_revision `59eec2d58166`): ALTER TYPE audit_event_type ADD VALUE
+  ×2; CREATE TYPE `revision_task_status`; tabel `revision_tasks` + FK;
+  partial unique index + 2 index. Head baru `ddcb427dbb7f`;
+  `alembic check` bersih di dev DB.
+- `app/services/revision_tasks.py` (BARU): `task_to_dict`,
+  `_split_error`, `open_task_for_node`, `tasks_by_node_for_plan` (OPEN
+  diutamakan), `list_tasks` (filter project/plan/status, newest first),
+  `get_task`, `_upsert_open_task` (SELECT-first + jalur IntegrityError
+  untuk race dua worker), `sync_tasks_for_failed_items` (fail-safe),
+  `resolve_tasks_for_succeeded_nodes` (fail-safe), `resolve_task`
+  (manual, ConflictError bila sudah RESOLVED), `parse_status`.
+- `app/services/generation_service.py`: `build_dag_report(items, plan,
+  tasks_by_node=None)` + kunci `"revision_task"` per hasil node;
+  `_run_dag_node` success branch — setelah checkpoint commit, panggil
+  `resolve_tasks_for_succeeded_nodes(node_ids=[node.node_id])`;
+  `_run_batch_items` — setelah `execute_dag` normal (sesudah
+  sinkronisasi BLOCKED→SKIPPED) DAN di branch `except DagStop`
+  (sebelum return), panggil `sync_tasks_for_failed_items(items=items)`.
+- `app/mcp/server.py`: `"resolve_revision_task"` ke `WRITE_TOOLS`;
+  `get_job_dag` memuat `tasks_by_node_for_plan` dan meneruskannya ke
+  `build_dag_report`; dua tool baru 1.0.0/stable dalam section
+  "Revision tasks (R2.5)": `list_revision_tasks` (read, any member;
+  project_id wajib, plan_id + status opsional; summary per status)
+  dan `resolve_revision_task` (write, OWNER/ADMIN/EDITOR; task_id +
+  note opsional).
+- `app/mcp/tool_versions.py`: kedua tool baru 1.0.0/stable.
+- Perilaku yang dipertahankan (tanpa perubahan): partial failure,
+  dependen terblokir dengan alasan eksak, semantik pause/cancel,
+  tier prioritas per proyek, redelivery.
+
+**Tes.**
+- `tests/test_r2_5_revision_tasks.py` (9 tes, pola mock adapter dari
+  `tests/test_phase3_generation.py`): failed node → OPEN task dengan
+  error eksak; SKIPPED dependents tanpa task; transient failure yang
+  pulih → tanpa task; resume sukses → auto-resolve; gagal berulang →
+  refresh bukan duplikat; task RESOLVED tidak dibuka lagi; manual
+  resolve + double-resolve ConflictError; pause setelah node gagal
+  tetap membuat task (jalur DagStop) + resume sehat auto-resolve;
+  list filter + 404 + status tidak valid.
+- `tests/test_mcp_r2_5_wiring.py` (5 tes, pola
+  `tests/test_mcp_r1_2_r1_3_wiring.py`): inventory 66 tool + kedua
+  tool 1.0.0/stable; list filter + peran (REVIEWER boleh list, tidak
+  boleh resolve) + 404 + status tidak valid; `get_job_dag` membawa
+  revision_task id per node gagal (null untuk node lain); manual
+  resolve + conflict + DAG menunjukkan task RESOLVED; resume sukses
+  via MCP → auto-resolve.
+- Inventory: `EXPECTED_TOOLS` 64→66 (`tests/test_mcp_server.py`),
+  `tests/test_mcp_p6.py` 38/26→39/27,
+  `tests/test_mcp_tool_versions.py` 64→66 (3 assert),
+  `tests/test_mcp_r2_3_wiring.py` test inventory 64→66.
+- Konektor `custom.gde`: ALLOWED_TOOLS + `tools.json` di-refresh dari
+  list-tools live cabang (66 tool).
+
+**Verifikasi.**
+- Full suite cabang: **420 passed, 1 skipped, 0 failed** (550,82 dtk,
+  jalan sendiri; baseline main `93bef31`: 405 passed, 1 skipped —
+  +15 tes R2.5 baru: 10 service + 5 wiring MCP).
+- Live smoke `~/workspace/gde-smoke/gde-r2-5-live-smoke.py`: **17/17
+  checks passed** (list-tools 66, batch gagal → 2 task OPEN →
+  `get_job_dag` membawa task id → resume sukses → auto-resolve →
+  re-poison → manual resolve + conflict → resume kedua → manual
+  tetap manual, N003 auto-resolve; Redis PONG di akhir).
+- List-tools live cabang: **66 tool, 39 write / 27 read** (kedua tool
+  baru 1.0.0/stable).
+- PR: **#29 (draft)** — https://github.com/StrategyG/Reviewers/pull/29.
+
+**Kegagalan yang ditemui / diperbaiki selama pengerjaan.**
+- Tabrakan suite parent di `gde_test` (1 Des ~23:40 WIB): probe saya
+  jalan bersamaan dengan full suite main pasca-merge (PID 9741) di DB
+  yang sama; lock contention (DROP TABLE menunggu AccessExclusiveLock
+  dari satu sesi "idle in transaction" 9,5 menit). Saya membunuh
+  sesi probe sendiri dan membiarkan suite parent jalan; setelah
+  12 menit saya menghentikan sesi idle-in-transaction yang memblokir
+  (pid 9880, `pg_terminate_backend`) — rantai lock bersih, suite
+  parent lanjut dan selesai 405 passed / 1 skipped / 0 failed
+  (1180 dtk). Pelajaran: jangan pernah menjalankan pytest saat suite
+  lain masih berjalan di `gde_test` yang sama.
+- Migrasi menambah nilai enum audit yang SALAH (ditangkap live smoke,
+  1 Des ~17:12 WIB): versi pertama `ddcb427dbb7f` menambah
+  `'revision_task.created'` / `'revision_task.resolved'` (dotted
+  VALUE), padahal SQLAlchemy `Enum(AuditEventType)` mengikat member
+  NAME (`'REVISION_TASK_CREATED'`). Dampak: worker run batch gagal
+  melempar `InvalidTextRepresentation: invalid input value for enum
+  audit_event_type` di `_upsert_open_task` → `PendingRollbackError`
+  → job RETRY_QUEUED (bukan FAILED) + 0 task. Pytest TIDAK menangkap
+  ini (gde_test dibangun `create_all` dari model — enum NAME sudah
+  benar di sana; migrasi tak pernah jalan di gde_test) dan `alembic
+  check` juga tidak (env.py tak mengaktifkan `compare_type` untuk
+  label enum). Perbaikan: migrasi diubah ke NAME (preseden
+  59eec2d58166: `'TEMPLATE_DEPRECATED'`); DB dev diperbaiki manual
+  (ADD VALUE nama yang benar; nilai dotted yang terlanjur ada
+  dibiarkan sebagai label ekstra yang tak berbahaya — pg tak bisa
+  DROP VALUE). Verifikasi perbaikan: retry job repro → FAILED + 2
+  task; smoke penuh 17/17.
+- Smoke: satu `--once` tidak cukup setelah revisi template — R2.3
+  auto-enqueue membuat impact job BATCH yang antre SEBELUM batch
+  berikutnya (tier sama, FIFO), jadi worker pertama mengambil impact
+  job, bukan batch. Smoke memakai `run_worker_until(job_id)` (loop
+  sampai job target terminal, maks 5 percobaan). Catatan terkait:
+  `finally` smoke yang memanggil `drain_project_queues` bisa
+  mengorphan-kan job QUEUED yang entrinya terhapus dari Redis —
+  satu job yatim run-1 di-enqueue ulang manual + dijalankan sampai
+  terminal sebelum smoke ulang.

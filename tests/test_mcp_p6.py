@@ -9,7 +9,7 @@ the HTTP bearer path in ``app/mcp/http.py`` (raw JSON-RPC):
   once, scope normalisation (``write`` implies ``read``);
 - validation + conflict errors; authenticate refuses unknown /
   revoked / expired secrets and other users' tokens;
-- inventory: WRITE_TOOLS is exactly the 38 write tools of the 64
+- inventory: WRITE_TOOLS is exactly the 39 write tools of the 66
   (R1.5-MCP added list_dead_letters [read] + requeue_dead_letter
   and reconcile_stale_running [write]; M8 added get_progress [read]
   + request_cancel [write]; R1.8 added bulk_job_action [write];
@@ -220,10 +220,14 @@ def test_p6_write_tools_inventory():
     # (revalidate_template_documents) + 1 read
     # (get_template_impact), so write tools are 38 and read
     # tools are 26.
-    assert len(EXPECTED_TOOLS) == 64
+    # R2.5 added 2 tools (64 -> 66): 1 write
+    # (resolve_revision_task) + 1 read
+    # (list_revision_tasks), so write tools are 39 and read
+    # tools are 27.
+    assert len(EXPECTED_TOOLS) == 66
     assert WRITE_TOOLS <= EXPECTED_TOOLS
-    assert len(WRITE_TOOLS) == 38
-    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 26
+    assert len(WRITE_TOOLS) == 39
+    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 27
     # Spot checks both ways.
     for name in ("create_agent_token", "revoke_agent_token",
                  "rotate_agent_token", "generate_document", "run_validation",

@@ -157,10 +157,14 @@ with evidence when it cannot.
   is also done in the same PR: a per-call `style` object
   (`tone` formal/plain/concise, `heading_depth` 1–3) on the four
   generation tools, recorded in `provenance["style"]`.
-- **R2.5 Batch generation orchestration.** `generate-batch` runs nodes in
-  dependency order, tolerates partial failure (failed nodes become
-  revision tasks, the rest proceed), and reports a per-node outcome
-  table.
+- **R2.5 Batch generation orchestration. Status: MCP DONE** — branch
+  `worker/r2-5-batch-orchestration` (draft PR #29, pending merge). `generate-batch`
+  runs nodes in dependency order (R1.3 DAG driver), tolerates partial
+  failure — a node that fails terminally becomes a persistent, audited
+  revision task (OPEN) and the rest proceed; a later run that generates
+  the node successfully auto-resolves its task — and `get_job_dag`
+  reports the per-node outcome table including the revision task per
+  failed node. (Evidence: `IMPLEMENTATION_REPORT.md` addendum R2.5.)
 
 Gate: R2.1–R2.4 need live provider verification (a real Gemini call,
 which needs a user-approved API key and cost approval) before any of
