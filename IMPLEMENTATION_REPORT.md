@@ -3241,3 +3241,114 @@ revision task, dan kunci `revision_task` di tabel outcome per node.
   mengorphan-kan job QUEUED yang entrinya terhapus dari Redis —
   satu job yatim run-1 di-enqueue ulang manual + dijalankan sampai
   terminal sebelum smoke ulang.
+
+## Addendum — Fase 1 / G-1 universal provider: generic OpenAI-compatible adapter (PR pending, 2 Des 2026)
+
+User decision 2 Des 2026 01:40 WIB (approved design 01:46 WIB): the
+API does not have to be Gemini — the provider must be universal.
+This PR adds the second built-in production adapter,
+`openai_compatible`, next to `gemini` (untouched). No new MCP tools
+(66 total), no migration, no breaking changes.
+
+### Design
+
+- `app/infra/providers/openai_compatible.py` (new):
+  `OpenAICompatibleAdapter(BaseProviderAdapter)`, registry name
+  `openai_compatible`. Real HTTP via httpx (`trust_env=False` — the
+  VM quirk from the Gemini live smoke applies here too):
+  `POST {base_url}/chat/completions`, `Authorization: Bearer <key>`,
+  body `{model, messages: [{role: "user", content: prompt}]}` +
+  parameter mapping (`temperature`, `top_p`, `max_tokens`,
+  `response_format` passthrough). Parses `choices[0].message.content`
+  (empty/missing → non-transient `ProviderError` with the
+  `finish_reason`), `usage` → `prompt_tokens`/`completion_tokens`/
+  `total_tokens`, `id` → `provider_request_id`, `finish_reason`.
+  Error split mirrors `gemini.py`: 429/5xx → transient; 400/401/403/
+  404 → non-transient; timeout → `ProviderTimeoutError`; network
+  failure → transient `ProviderError`; non-JSON / non-object →
+  non-transient. Timeout 120 s, max retries 2, no internal retry
+  (the generation service owns the bounded retry).
+- `app/core/config.py`: `openai_compat_api_key` (env
+  `OPENAI_COMPAT_API_KEY`), `openai_compat_base_url` (env
+  `OPENAI_COMPAT_BASE_URL`, default `https://api.openai.com/v1`).
+  The key is sent only as the Bearer header, never logged, never in
+  a URL. The model comes from `settings.ai_model` — there is
+  deliberately NO universal default model: a model id that exists on
+  one vendor means nothing on another.
+- `app/infra/providers/registry.py`: `_build_openai_compatible_adapter`
+  mirrors `_build_gemini_adapter` (lazy, no client/network at import
+  time). Missing key → `ProviderNotConfiguredError` naming
+  `OPENAI_COMPAT_API_KEY`; missing/blank model → same naming
+  `AI_MODEL`; missing/blank base URL → same naming
+  `OPENAI_COMPAT_BASE_URL`. Never a fallback to template or mock.
+  `is_provider_configured` requires key + non-blank model + non-blank
+  base URL (or an explicitly registered adapter). `resolve_adapter`
+  resolves `openai_compatible` the same lazy way as `gemini`.
+- `capabilities` reports honestly: `structured_output=True` because
+  `response_format` passthrough IS implemented (sent verbatim when
+  the caller asks); whether a given server honors it is the server's
+  contract — a server that rejects it answers 400 (non-transient).
+  Token limits are `None`: they depend on the model behind the
+  endpoint, which a generic adapter cannot know.
+
+### Decisions taken (and why)
+
+- One generic adapter instead of one adapter per vendor: the
+  OpenAI Chat Completions shape is the de-facto lingua franca
+  (OpenAI, DeepSeek, Groq, OpenRouter, Together, Mistral, local
+  Ollama / vLLM / LM Studio). Per-vendor adapters would be more
+  code per vendor without being more universal.
+- Default base URL is the real OpenAI endpoint (not a placeholder):
+  the adapter must work out of the box for the most common vendor,
+  and the registry + direct construction both honor
+  `OPENAI_COMPAT_BASE_URL` overrides.
+- `base_url=None` in direct construction means "from settings"
+  (not the module constant): during the smoke run this caught a
+  real trap — a directly-constructed adapter would otherwise have
+  silently called `api.openai.com` even with `OPENAI_COMPAT_BASE_URL`
+  pointed at a stub. Fixed before the smoke re-run (see below).
+- Keyless local servers still need a non-empty placeholder key:
+  the task's contract is missing key → `ProviderNotConfiguredError`,
+  so the adapter cannot distinguish "keyless server" from
+  "misconfigured". Documented in the config comment.
+
+### Evidence
+
+- 22 new tests (`tests/test_provider_openai_compatible.py`,
+  MockTransport, no network): success + usage/id/finish_reason +
+  request contract (endpoint, Bearer header, body), parameter
+  mapping, default base URL + trailing-slash strip, model from
+  settings, capabilities, empty choices / empty content, 4xx ×4
+  non-transient, 429/5xx ×4 transient, timeout, missing key (adapter
+  + registry), missing model (adapter `ProviderError` non-transient
+  + registry `ProviderNotConfiguredError`), missing base URL.
+  22 passed.
+- Live smoke `~/workspace/gde-smoke/gde-openai-compat-live-smoke.py`
+  (real httpx to a local `http.server` stub, NOT MockTransport):
+  11/11 checks passed — round-trip content, identity, usage/id/
+  finish_reason, request contract seen by the stub, 401
+  non-transient, 429 + 500 transient, registry resolve +
+  `is_provider_configured`, missing key, slow-stub timeout
+  (3 s stub + 0.5 s client → `ProviderTimeoutError`).
+- `--live` mode exists (one real `generate()` against
+  `OPENAI_COMPAT_BASE_URL` / `OPENAI_COMPAT_API_KEY` / `AI_MODEL`
+  from env, key never printed) and is DOCUMENTED, not run: it needs
+  a user-chosen endpoint + key via Secure Vault + spend approval.
+  Until then the provider gate stays NOT_VERIFIED for a real vendor
+  call — stub + MockTransport evidence is not live evidence.
+- Full suite (branch): see PR checks. `alembic check` clean (no
+  migration in this PR).
+
+### Failures met & fixed
+
+- Smoke 10/11 on the first run: `is_provider_configured()` returned
+  False — the smoke set key/model/base URL but not `AI_PROVIDER`
+  itself. Smoke bug, not adapter bug: the script now sets
+  `settings.ai_provider = "openai_compatible"` in stub setup.
+  Re-run: 11/11.
+- Direct-construction base-URL trap (above): first smoke draft
+  would have called the real OpenAI endpoint from a bare
+  `OpenAICompatibleAdapter()` because the constructor defaulted to
+  the module constant instead of settings. Fixed in the adapter
+  (`base_url=None` → settings) before any live-shaped call ran;
+  no real network call was ever made.

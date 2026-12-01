@@ -78,6 +78,28 @@ class Settings(BaseSettings):
     # override ONLY to point the adapter at a local stub server for
     # live smoke tests (GEMINI_API_BASE_URL). Never set in production.
     gemini_api_base_url: str = "https://generativelanguage.googleapis.com"
+    # Generic OpenAI-compatible provider API key (Fase 1 / G-1:
+    # universal provider — user decision 2 Des 2026: the API does not
+    # have to be Gemini). One key works with any OpenAI-compatible
+    # endpoint: OpenAI, DeepSeek, Groq, OpenRouter, Together, Mistral,
+    # or a local Ollama / vLLM / LM Studio server. Never logged, never
+    # sent as a URL query parameter — the adapter sends it only as the
+    # ``Authorization: Bearer`` header. Unset means the
+    # openai_compatible provider is not configured (generation via
+    # provider fails with provider_not_configured, never with mock
+    # content). A local server may accept any non-empty value (or
+    # none at all — but the adapter still requires the setting to be
+    # present, so set a placeholder for keyless local servers).
+    openai_compat_api_key: str | None = Field(
+        default=None,
+        validation_alias=AliasChoices("OPENAI_COMPAT_API_KEY"),
+    )
+    # Base URL for the OpenAI-compatible API. Default is the real
+    # OpenAI endpoint; override to point the adapter at any other
+    # vendor or a local server (OPENAI_COMPAT_BASE_URL). The adapter
+    # appends ``/chat/completions``. No trailing-slash handling is
+    # needed from the caller — the adapter strips it.
+    openai_compat_base_url: str = "https://api.openai.com/v1"
     # Bounded retry for transient provider errors only (spec 7/14).
     generation_max_attempts: int = 3
 
