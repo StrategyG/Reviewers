@@ -40,6 +40,7 @@ from app.infra.providers.base import (
     BaseProviderAdapter,
     ProviderCapabilities,
     ProviderResponse,
+    parse_retry_after,
 )
 
 # Stable (GA) Flash model, recommended replacement for
@@ -202,10 +203,15 @@ class GeminiAdapter(BaseProviderAdapter):
                 f"Gemini request failed: {exc}", transient=True
             ) from exc
         if response.status_code == 429 or response.status_code >= 500:
+            # Fase 4 (R1.7): a provider 429 is a 429 (not a 503), and
+            # the provider's Retry-After — when sent — rides on the
+            # error so the retry loop honours it instead of guessing.
             raise ProviderError(
                 f"Gemini API returned HTTP {response.status_code} "
                 f"(transient; retryable): {response.text[:300]}",
-                status_code=503, transient=True,
+                status_code=429 if response.status_code == 429 else 503,
+                transient=True,
+                retry_after_seconds=parse_retry_after(response.headers),
             )
         if response.status_code >= 400:
             raise ProviderError(

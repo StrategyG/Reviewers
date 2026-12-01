@@ -3352,3 +3352,165 @@ This PR adds the second built-in production adapter,
   the module constant instead of settings. Fixed in the adapter
   (`base_url=None` → settings) before any live-shaped call ran;
   no real network call was ever made.
+
+## Addendum — Fase 4: cost tracking (R3.3) + shared rate limit (R1.7) — 2 Des 2026 (branch `worker/fase-4-cost-rate-limit`, PR pending)
+
+Branch dari main `1c5cc51` (post-#30, 66 tool). Roadmap: R3.3 "Per-call
+token + cost accounting, per-project budgets, alerts at 80%/100%,
+hard stop at budget. Never a silent overspend." + R1.7 "Redis-backed
+token bucket shared across processes; per-provider budgets; 429
+handling with backoff." R3.3 dikerjakan dulu — R1.7 memakai budget
+R3.3 sebagai hard stop fail-closed di samping bucket fail-open-nya
+sendiri (keputusan audit baseline; dependensi roadmap terpenuhi
+tanpa "minimal counter dulu").
+
+**Baseline audit (terverifikasi dari kode main sebelum implementasi).**
+Ledger `provider_usage` hanya token (1 baris/panggilan, transaksi
+sendiri, tidak pernah raise); budget harian per-proyek = setting
+server-wide `mcp_provider_tokens_per_day_per_project` (0 = unlimited),
+fail-closed, dicek SEBELUM adapter di-resolve di 3 titik
+generation_service (`_generate_one`, pre-flight `generate_single`,
+`_generate_section`) + 1 titik validation_service, DomainError
+`rate_limited` 429, diaudit `RATE_LIMITED`. Tidak ada: biaya mata
+uang, alert, budget per-provider, tool laporan — operator hanya bisa
+baca via DB langsung. 429 hari ini: adapter memetakan 429/5xx →
+transient `ProviderError` status 503, tanpa parsing `Retry-After`,
+tanpa field `retry_after`; `_call_provider_with_retry` retry LANGSUNG
+tanpa jeda (sampai `job.max_attempts`); backoff hanya di level job
+(`worker_backoff_seconds` "5,15,45"). Validasi semantik memanggil
+`adapter.generate` langsung (tanpa retry/bucket; budget dicek
+sebelumnya, usage dicatat sesudah). Rate limiting hari ini: P4 MCP
+tool-call limits — Redis fixed-window counter, fail-OPEN tanpa Redis;
+budget Postgres satu-satunya backstop fail-closed. `fakeredis` TIDAK
+mendukung Lua `eval` (diverifikasi empiris) — token bucket wajib
+transaksi optimistis WATCH/MULTI, bukan Lua. Postgres 16 (mendukung
+NULLS NOT DISTINCT). Read tool MCP pakai `_session(nama)` +
+`_project_for(..., READ_ROLES)`; read TIDAK diaudit di codebase
+(hanya aksi + penolakan) — karena itu "teraudit" pada tool laporan
+diartikan: laporan dibangun dari ledger yang teraudit
+(`provider_usage` + `cost_alerts` + audit events).
+
+**Keputusan desain.**
+- Harga tidak pernah dikarang: tabel berversi
+  `app/infra/providers/pricing.json` (2026-12-02; Gemini 2.5 Pro
+  $1.25/$10.00, Flash $0.30/$2.50, Flash-Lite $0.10/$0.40; OpenAI
+  gpt-4o $2.50/$10.00, 4o-mini $0.15/$0.60, 4.1 $2.00/$8.00,
+  4.1-mini $0.40/$1.60, 4.1-nano $0.10/$0.40 per 1M input/output —
+  harga list publik Nov 2026, multi-sumber konsisten). Model tanpa
+  entri = unpriced → `cost_usd NULL`. Model default `gemini-3.6-flash`
+  TIDAK ada harga publik terverifikasi — tetap NULL sampai operator
+  menambahkannya. Hanya rate input/output standar yang dimodelkan;
+  cached/audio/image/batch/long-context TIDAK — angka biaya adalah
+  lower bound untuk panggilan itu.
+- Alert hanya audit log + tabel `cost_alerts` + tool MCP (tanpa
+  email/webhook/channel lain). Threshold tetap 80%/100%, sekali per
+  hari UTC per budget (dedupe via unique index + tangkap
+  IntegrityError).
+- Bucket fail-open, budget Postgres fail-closed (filosofi P4).
+- Prometheus cost series SENGAJA tidak ditambahkan (ledger + laporan
+  sudah mencakup R3.3; metrik in-process akan menduplikasi ledger).
+- Tidak ada REST API / UI baru (keputusan user 29 Nov: MCP saja);
+  plafon otonomi G-3 tidak berubah (DRAFT valid + siap review; tanpa
+  auto-approval/auto-release).
+
+**Implementasi.**
+- Migrasi `0a27331ba8b6` (down `ddcb427dbb7f`): enum `COST_ALERT`;
+  `provider_usage.cost_usd NUMERIC(12,6)` + `pricing_version` +
+  indeks provider; tabel `cost_alerts` + unique index
+  `uq_cost_alerts_scope_window` (NULLS NOT DISTINCT).
+- `app/infra/providers/pricing.py` + `pricing.json`: loader +
+  `price_call()` (Decimal, 6 desimal; file custom malformed →
+  `ValueError` keras; file custom hilang → fallback bundled +
+  warning).
+- `app/services/cost_service.py`: `get_provider_budgets()`
+  (validasi ketat), `check_provider_budgets()` (fail-closed, audit
+  `RATE_LIMITED` scope `provider_tokens`/`provider_cost`),
+  `evaluate_cost_alerts()` (tidak pernah raise; deteksi crossing
+  dari total sebelum vs sesudah baris), `cost_report()`
+  (total + by_provider/by_model + budgets + alerts;
+  `unpriced_calls`/`unpriced_tokens` dipisah), `list_alerts()`
+  (project_id set → hanya alert proyek itu; tanpa project_id →
+  hanya alert provider-scope).
+- `app/core/provider_rate_limit.py`: `RedisTokenBucket` (HASH
+  `tokens`+`updated_at`, refill lazy, WATCH/MULTI, max 5 percobaan),
+  `acquire_provider_slot()` (blokir sampai
+  `provider_rate_limit_max_wait_seconds`, default 30,0 dtk),
+  `provider_retry_delay()` (Retry-After menang, cap 60 dtk; else
+  eksponensial basis 0,5 dtk cap 30 dtk), `get_rate_limit_config()`
+  (validasi ketat; pasangan per-project both-or-neither).
+- `app/domain/errors.py`: `ProviderError.retry_after_seconds`;
+  `app/infra/providers/base.py`: `parse_retry_after()`; kedua
+  adapter: 429 kini `status_code=429` (5xx tetap 503) +
+  `retry_after_seconds`.
+- `generation_service._call_provider_with_retry`: acquire slot
+  bucket SEBELUM `adapter.generate` (gagal acquire → transient
+  `provider_rate_limited` 429); jeda antar percobaan via
+  `provider_retry_delay()`; 3 titik cek budget + 1 titik validasi
+  ditambah `check_provider_budgets()`.
+- MCP: 2 tool baru (read, READ_ROLES) `get_cost_report` +
+  `list_cost_alerts` (1.0.0/stable) — **68 tool total**.
+- Setting baru: `provider_pricing_file`,
+  `mcp_provider_daily_budgets_json`, `mcp_provider_rate_limits_json`,
+  `provider_rate_limit_max_wait_seconds`.
+- Docs: `docs/COST_AND_RATE_LIMITS.md` (baru: sumber harga + cara
+  update, konfigurasi budget, alert, bucket, fail-open, runbook
+  operator); `docs/MCP.md` (§P4 diperbarui — biaya + bucket;
+  pernyataan "no currency cost accounting" lama dicabut);
+  `docs/MCP_TOOL_VERSIONS.md` (68 tool); ROADMAP (R3.3/R1.7 Done);
+  CHANGELOG (entri Fase 4 di Unreleased).
+
+**Tes + verifikasi.**
+- Tes baru: `tests/test_fase4_cost_tracking.py` (25 tes) +
+  `tests/test_fase4_rate_limit.py` (22 tes) = **47 tes, 47 lulus**
+  saat ditulis. `tests/conftest.py`: teardown `_clean_state` kini
+  me-reset cache Fase 4 (`reset_rate_limit_config`,
+  `reset_provider_budgets`, `reset_pricing_table`) agar setting yang
+  di-monkeypatch tidak bocor antar-tes.
+- Full suite cabang, run pertama: **483 passed, 1 skipped,
+  6 failed** (629,99 dtk) — keenamnya tes inventaris tool yang
+  meng-hardcode 66 (`test_mcp_p6`, `test_mcp_r2_3_wiring`,
+  `test_mcp_r2_5_wiring`, `test_mcp_tool_versions` ×3); BUKAN
+  regresi fungsional. Diperbaiki mekanis 66 → 68 (pola yang sama
+  seperti PR R2.5: 64 → 66) + komentar `app/mcp/server.py` +
+  `docs/MCP_TOOL_VERSIONS.md`.
+- Full suite cabang, run ulang setelah perbaikan: **489 passed,
+  1 skipped, 0 failed** (984,49 dtk) — tepat target main 442 + 47
+  tes baru.
+- Live smoke `~/workspace/gde-smoke/gde-fase4-live-smoke.py`
+  (baru, 21 checks): API + worker + Redis nyata, stub
+  OpenAI-compatible lokal (usage tetap 8+6=14 token; pricing stub
+  $1000/$2000 per 1M → 1 panggilan = $0.020000): **21/21 checks
+  passed** (flow A: 2 call sukses $0.04, ke-3 ditolak pada budget
+  biaya provider; flow B: 1 call sukses 42 token total, ke-2 ditolak
+  pada budget token provider; flow C: dua klien Redis independen
+  berbagi satu bucket).
+- List-tools live dari cabang: **68 tool** (66+2), kedua tool baru
+  hadir dengan meta 1.0.0/stable; `tools.json` + allowlist
+  `client.py` konektor custom.gde di-refresh ke 68.
+
+### Failures met & fixed
+
+- `_fire_alert` membaca `alert.id` / `alert_to_dict(alert)` SETELAH
+  `db.close()` → `DetachedInstanceError` (commit me-expire atribut,
+  close me-detach instance); exception ditelan
+  `evaluate_cost_alerts`, sehingga baris `cost_alerts` tersimpan
+  tapi event audit `COST_ALERT` hilang dan `fired` kosong.
+  Ditemukan oleh tes alert baru (4 gagal). Perbaikan: baca `alert.id`
+  + bangun dict hasil selagi session masih terikat, sebelum close.
+  Tes ulang: 47/47.
+- Tes `parse_retry_after("-5")`: implementasi meng-clamp negatif ke
+  0.0 (retry segera), bukan None — ekspektasi tes diperbaiki.
+- Tes `provider_retry_delay(retry_after=-3.0)`: implementasi
+  mengembalikan 0.0 (clamp), bukan fallback eksponensial —
+  ekspektasi tes diperbaiki.
+- Adapter 429 mempertahankan code default `provider_error`
+  (yang membedakan adalah `status_code=429` + `transient` +
+  `retry_after_seconds`); hanya bucket gate yang memakai code
+  `provider_rate_limited`. Tes disesuaikan.
+- `acquire_provider_slot` dengan sleep recorder: loop menunggu
+  tidak pernah maju karena `time.monotonic()` nyata tidak bergerak
+  — tes memakai jam palsu yang dimajukan sleep recorder.
+- `get_rate_limit_config()` / `get_provider_budgets()` memakai
+  cache per proses: tes harus memanggil fungsi reset setelah
+  monkeypatch setting; teardown conftest diperkeras untuk me-reset
+  ketiganya.

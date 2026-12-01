@@ -127,6 +127,9 @@ TOOL_VERSIONS: dict[str, dict] = {
     # Batch orchestration / revision tasks (R2.5)
     "list_revision_tasks": _entry(),
     "resolve_revision_task": _entry(),
+    # Cost tracking (Fase 4 / R3.3)
+    "get_cost_report": _entry(),
+    "list_cost_alerts": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

@@ -45,6 +45,8 @@ import uuid
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
+from app.core.provider_rate_limit import acquire_provider_slot
 from app.domain.enums import (
     AuditEventType,
     DocumentStatus,
@@ -68,7 +70,7 @@ from app.models.validation import (
     ValidationFinding,
     ValidationRun,
 )
-from app.services import audit_service, local_draft, provider_usage, review_service
+from app.services import audit_service, cost_service, job_queue, local_draft, provider_usage, review_service
 
 ALLOWED_EXTENSIONS = {"md", "json", "csv", "txt"}
 DEFAULT_FRONT_MATTER_REQUIRED = [
@@ -444,6 +446,13 @@ def run_validation(
         # adapter is resolved.
         provider_usage.check_token_budget(
             db, project_id=document.project_id, actor_id=actor.id,
+        )
+        # Fase 4 (R3.3): per-provider daily budgets, same hard stop.
+        # The provider here is the configured default (no per-request
+        # override exists on this path).
+        cost_service.check_provider_budgets(
+            db, provider_name=settings.ai_provider,
+            project_id=document.project_id, actor_id=actor.id,
         )
         adapter = resolve_adapter()
         provider_info = {
@@ -1250,6 +1259,21 @@ def _provider_semantic_review(c, *, adapter, document, content: str, actor=None)
     counts against the same daily budget.
     """
     try:
+        # Fase 4 (R1.7): same shared bucket as generation — a
+        # validation review is a provider call like any other.
+        if not acquire_provider_slot(
+            provider_name=adapter.provider_name,
+            project_id=document.project_id,
+            client=job_queue.get_redis_client(),
+        ):
+            raise ProviderError(
+                "provider rate limit: no token available for "
+                f"{adapter.provider_name} within the wait window; "
+                "retry with backoff",
+                code="provider_rate_limited",
+                status_code=429,
+                transient=True,
+            )
         response = adapter.generate(
             _provider_semantic_prompt(document=document, content=content),
             parameters={"response_mime_type": "application/json"},

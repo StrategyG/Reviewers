@@ -47,6 +47,10 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.core.metrics import observe_provider_call
+from app.core.provider_rate_limit import (
+    acquire_provider_slot,
+    provider_retry_delay,
+)
 from app.domain.enums import (
     AuditEventType,
     DeadLetterState,
@@ -73,7 +77,7 @@ from app.models.job import GenerationJob
 from app.models.plan import Dependency, DocumentNode, DocumentPlan
 from app.models.project import Project
 from app.models.user import User
-from app.services import audit_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, revision_tasks, style as style_service, template_service
+from app.services import audit_service, cost_service, job_dag, job_events, job_queue, local_draft, priority_queue, provider_usage, redelivery, revision_tasks, style as style_service, template_service
 from app.services.context_service import assemble_context
 from app.services.sync_redelivery import execute_sync_with_redelivery
 
@@ -505,12 +509,35 @@ def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: Ge
     daily token budget is checked by the callers (``_generate_one``,
     ``_generate_section``) BEFORE resolving the adapter, so an
     over-budget project never reaches this function.
+
+    Fase 4 (R1.7): before each attempt, the call waits for a token
+    from the shared per-provider (+ per-project) Redis bucket, so
+    parallel workers pace themselves instead of hammering the
+    provider into a 429. A bucket that stays empty past the wait
+    raises a transient ``provider_rate_limited`` error (the job
+    retries with backoff). Between attempts the loop sleeps: the
+    provider's ``Retry-After`` when sent (capped), else exponential
+    backoff — previously attempts retried immediately, which
+    re-triggered the same 429.
     """
     last_error: ProviderError | None = None
     for attempt in range(1, job.max_attempts + 1):
         job.attempts = attempt
         started = time.monotonic()
         try:
+            if not acquire_provider_slot(
+                provider_name=adapter.provider_name,
+                project_id=job.project_id,
+                client=job_queue.get_redis_client(),
+            ):
+                raise ProviderError(
+                    f"provider rate limit: no token available for "
+                    f"{adapter.provider_name} within the wait window; "
+                    "retry with backoff",
+                    code="provider_rate_limited",
+                    status_code=429,
+                    transient=True,
+                )
             response = adapter.generate(prompt, parameters=parameters)
         except ProviderError as exc:
             observe_provider_call(
@@ -523,6 +550,10 @@ def _call_provider_with_retry(adapter, prompt: str, *, parameters: dict, job: Ge
                 raise
             job.status = GenerationJobStatus.RETRY_QUEUED
             db.commit()
+            time.sleep(provider_retry_delay(
+                attempt=attempt,
+                retry_after_seconds=getattr(exc, "retry_after_seconds", None),
+            ))
             continue
         observe_provider_call(
             adapter.provider_name, adapter.model_name, "ok",
@@ -682,6 +713,14 @@ def _generate_one(
         # refused with rate_limited even when no provider is set up.
         provider_usage.check_token_budget(
             db, project_id=project.id, actor_id=actor.id, job_id=job.id,
+        )
+        # Fase 4 (R3.3): the same hard stop for the per-provider
+        # daily token / cost budgets (skipped when no provider will
+        # be called — the effective name is the request's, else the
+        # server default).
+        cost_service.check_provider_budgets(
+            db, provider_name=provider_name or settings.ai_provider,
+            project_id=project.id, actor_id=actor.id, job_id=job.id,
         )
         adapter = resolve_adapter(provider_name)  # raises ProviderNotConfiguredError when unset
         provider_response = _call_provider_with_retry(
@@ -1199,6 +1238,11 @@ def generate_single(
         try:
             provider_usage.check_token_budget(
                 db, project_id=project.id, actor_id=actor.id)
+            # Fase 4 (R3.3): per-provider daily budgets, same
+            # pre-flight refusal as the project token budget.
+            cost_service.check_provider_budgets(
+                db, provider_name=provider_name or settings.ai_provider,
+                project_id=project.id, actor_id=actor.id)
         except DomainError as exc:
             job, previous_state = _create_single_job(
                 db, project=project, plan=plan, node=node, actor=actor,
@@ -1876,6 +1920,11 @@ def _generate_section(
         # resolved — one section call is one provider call.
         provider_usage.check_token_budget(
             db, project_id=project.id, actor_id=actor.id, job_id=job.id,
+        )
+        # Fase 4 (R3.3): per-provider daily budgets, same hard stop.
+        cost_service.check_provider_budgets(
+            db, provider_name=provider_name or settings.ai_provider,
+            project_id=project.id, actor_id=actor.id, job_id=job.id,
         )
         adapter = resolve_adapter(provider_name)
         response = _call_provider_with_retry(

@@ -112,6 +112,7 @@ from app.services import (
     audit_service,
     brief_service,
     bulk_job_service,
+    cost_service,
     export_service,
     generation_service,
     glossary_service,
@@ -314,7 +315,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (66 tools, 39 write + 27 read).
+# against EXPECTED_TOOLS (68 tools, 39 write + 29 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -2124,6 +2125,65 @@ def resolve_revision_task(
         _check_project_rate_limit(user, task.project_id)
         resolved = revision_tasks.resolve_task(db, task=task, actor=user, note=note)
         return {"task": revision_tasks.task_to_dict(resolved)}
+
+
+# ---------------------------------------------------------------------------
+# Cost tracking (Fase 4 / R3.3)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("get_cost_report"))
+def get_cost_report(
+    project_id: Annotated[str, Field(description="Project UUID.")],
+    day: Annotated[str | None, Field(description="UTC day as YYYY-MM-DD (default: today).")] = None,
+) -> dict:
+    """Cost report for one project, one UTC day (R3.3, any member):
+    token + USD spend from the audited provider_usage ledger, split
+    by provider and model, next to the configured budgets (the
+    per-project daily token budget and the per-provider token/cost
+    budgets) and the alerts fired that day. ``cost_usd`` sums priced
+    calls only; ``unpriced_calls`` / ``unpriced_tokens`` count the
+    spend whose model has no price-table entry (never an invented
+    price). Every figure derives from the audited ledger, so the
+    report itself is traceable — reads are not written to the audit
+    log (the codebase audits actions and refusals, not reads)."""
+    with _session("get_cost_report") as (db, user):
+        project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, project.id)
+        return cost_service.cost_report(
+            db, project_id=project.id, day=cost_service.parse_day(day))
+
+
+@mcp.tool(meta=tool_meta("list_cost_alerts"))
+def list_cost_alerts(
+    project_id: Annotated[str | None, Field(description="Optional project UUID: only that project's alerts. Without it, only provider-scope alerts (project alerts never leak across projects).")] = None,
+    scope: Annotated[str | None, Field(description="Optional scope filter: 'project_tokens', 'provider_tokens' or 'provider_cost'.")] = None,
+    day: Annotated[str | None, Field(description="Optional UTC day as YYYY-MM-DD.")] = None,
+    limit: Annotated[int, Field(description="Max rows returned (1-200, default 50).")] = 50,
+) -> dict:
+    """List cost-budget alerts, newest first (R3.3, any member): one
+    row per 80% / 100% threshold crossing, at most one firing per
+    (scope, project, provider, threshold, UTC day). The row snapshots
+    the totals at firing time; the same firing is also in the audit
+    log as COST_ALERT."""
+    if limit < 1 or limit > 200:
+        raise ValidationError("limit must be between 1 and 200")
+    with _session("list_cost_alerts") as (db, user):
+        pid = None
+        if project_id is not None:
+            project = _project_for(db, user, project_id, allowed_roles=READ_ROLES)
+            _check_project_rate_limit(user, project.id)
+            pid = project.id
+        alerts = cost_service.list_alerts(
+            db, project_id=pid, scope=scope,
+            day=cost_service.parse_day(day) if day is not None else None,
+            limit=limit)
+        summary: dict[str, int] = {}
+        for alert in alerts:
+            key = f"{alert['scope']}:{alert['threshold_percent']}%"
+            summary[key] = summary.get(key, 0) + 1
+        return {"project_id": str(pid) if pid is not None else None,
+                "scope": scope, "day": day, "summary": summary,
+                "alerts": alerts}
 
 
 # ---------------------------------------------------------------------------
