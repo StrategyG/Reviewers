@@ -6,6 +6,26 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **R2.3 — template-change impact (PR #28, wired).**
+  Two new tools at `1.0.0` (`stable`): `revalidate_template_documents`
+  (write), `get_template_impact` (read; `WRITE_TOOLS` 37 → 38;
+  64 tools total). When a template revision lands, the engine
+  autonomously re-validates every document built on it — one BATCH
+  impact job per affected project (no new enum, no new table, no
+  migration; marker `parameters["template_impact"]`). A regression
+  is a FAIL validation run against the new template, recorded per
+  document with the failing rule ids; the document itself is never
+  rewritten and stays DRAFT. `run_validation` gains an optional
+  `template_revision_id` override (layer B + schema layer A checked
+  against the new revision; checked vs pinned version recorded in
+  `run.evidence["template_impact"]`). Impact jobs ride the BATCH
+  tier even with one document (marker checked before the shape
+  rule), resume re-checks only PENDING/FAILED items, pause/cancel
+  stop cleanly between documents, and `get_job_dag` refuses impact
+  jobs (no plan DAG). Manual trigger + report via the two new MCP
+  tools. No breaking changes — every other tool keeps its name and
+  signature.
+
 - **R1.2+R1.3 — per-project priority queues + Job DAG driver (PR #21, wired).**
   Two new tools at `1.0.0` (`stable`): `get_priority_queue_depths`,
   `get_job_dag` (read; `WRITE_TOOLS` stays 37; 62 tools total). R1.2:

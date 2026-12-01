@@ -55,7 +55,13 @@ from app.domain.enums import (
     SourceAuthority,
     WaiverScopeType,
 )
-from app.domain.errors import ConflictError, DomainError, ForbiddenError, NotFoundError
+from app.domain.errors import (
+    ConflictError,
+    DomainError,
+    ForbiddenError,
+    NotFoundError,
+    ValidationError,
+)
 from app.infra.db.session import SessionLocal
 from app.mcp import live_sessions, subscriptions
 from app.mcp.auth import (
@@ -97,6 +103,7 @@ from app.models.review import Review, Waiver
 from app.models.template import Template
 from app.models.user import User
 from app.models.validation import ValidationFinding, ValidationRun
+from app.infra.providers.registry import is_provider_configured
 from app.schemas.brief import BriefContent
 from app.schemas.plan import ProposePlanRequest
 from app.schemas.validation import DocumentReadinessResponse
@@ -118,6 +125,7 @@ from app.services import (
     review_service,
     self_validation,
     source_service,
+    template_impact,
     template_lifecycle_service,
     template_service,
     validation_service,
@@ -305,7 +313,7 @@ def _check_project_rate_limit(user, project_id) -> None:
 # This is an EXPLICIT set over tool names — adding a new write tool
 # without adding it here silently grants it to read-scoped tokens,
 # so the inventory test in tests/test_mcp_p6.py asserts this set
-# against EXPECTED_TOOLS (60 tools, 37 write + 23 read).
+# against EXPECTED_TOOLS (64 tools, 38 write + 26 read).
 WRITE_TOOLS = frozenset({
     "create_project", "add_project_member", "remove_project_member",
     "update_brief", "add_source",
@@ -315,6 +323,7 @@ WRITE_TOOLS = frozenset({
     "generate_batch", "generate_long_document", "resume_job",
     "requeue_dead_letter", "reconcile_stale_running", "bulk_job_action",
     "deprecate_template_version", "retire_template_version",
+    "revalidate_template_documents",
     "request_cancel",
     "run_validation", "run_self_validation", "revise_with_provider_feedback",
     "mark_ready_for_export", "submit_review", "decide_review",
@@ -1959,11 +1968,98 @@ def get_job_dag(
         job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
         require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
         _check_project_rate_limit(user, job.project_id)
+        # R2.3: an impact job has no plan, so there is no DAG to
+        # report — its per-document report lives in get_template_impact.
+        if template_impact.is_template_impact_job(job):
+            raise ValidationError(
+                f"job {job.id} is a template-impact job and has no plan DAG; "
+                "use get_template_impact for its per-document report")
         plan = db.get(DocumentPlan, job.plan_id) if job.plan_id else None
         report = generation_service.build_dag_report(job.items or [], plan)
         return {"job_id": str(job.id), "project_id": str(job.project_id),
                 "kind": job.kind.value, "status": job.status.value,
                 "dag": report}
+
+
+# ---------------------------------------------------------------------------
+# Template-change impact (R2.3)
+# ---------------------------------------------------------------------------
+
+@mcp.tool(meta=tool_meta("revalidate_template_documents"))
+def revalidate_template_documents(
+    template_id: Annotated[str, Field(description="Template UUID.")],
+    template_version: Annotated[int | None, Field(description="Template revision to check against (default: latest).")] = None,
+    semantic_mode: Annotated[str, Field(description="'advisory' (default): labelled heuristic review, never PASS. 'provider': provider-backed semantic review — fails with provider_not_configured when no provider is configured.")] = "advisory",
+) -> dict:
+    """Re-validate every document built on a template against one of
+    its revisions (R2.3, OWNER/ADMIN/EDITOR of the template's
+    project; any authenticated MCP user for a global template).
+
+    One impact job is created per affected project — the current
+    revision of every document whose current revision pins this
+    template (any version) is checked against the given revision.
+    The jobs run asynchronously on the worker (or synchronously
+    in-process when the queue is down); poll them with
+    ``get_template_impact``. Zero affected documents creates no job
+    at all. A regression is a validation run that FAILS against the
+    new template — the document itself is never rewritten and stays
+    DRAFT; only the findings are recorded.
+    """
+    with _session("revalidate_template_documents") as (db, user):
+        template = _template_for(db, user, template_id,
+                                 allowed_roles=WRITE_ROLES)
+        if semantic_mode not in ("advisory", "provider"):
+            raise ToolError("[validation_error] semantic_mode must be 'advisory' or 'provider'")
+        if semantic_mode == "provider" and not is_provider_configured():
+            raise ToolError(
+                "[provider_not_configured] no AI provider configured: "
+                "provider-backed semantic review is unavailable; "
+                "use semantic_mode='advisory' for the labelled heuristic review, "
+                "or configure a provider adapter")
+        revision = template_service.get_template_revision(
+            db, template=template, version=template_version)
+        jobs = template_impact.create_impact_jobs(
+            db, template=template, template_revision=revision,
+            actor=user, semantic_mode=semantic_mode, enqueue=True)
+        affected_by_project: dict[str, list[str]] = {}
+        for job in jobs:
+            affected_by_project.setdefault(str(job.project_id), []).extend(
+                str(d) for d in (job.node_ids or []))
+        return {
+            "template_id": str(template.id),
+            "template_version": revision.version,
+            "semantic_mode": semantic_mode,
+            "total_affected": sum(len(v) for v in affected_by_project.values()),
+            "affected_by_project": affected_by_project,
+            "job_ids": [str(job.id) for job in jobs],
+            "jobs": [{"job_id": str(job.id), "project_id": str(job.project_id),
+                      "status": job.status.value} for job in jobs],
+        }
+
+
+@mcp.tool(meta=tool_meta("get_template_impact"))
+def get_template_impact(
+    job_id: Annotated[str, Field(description="Template-impact job UUID (from revalidate_template_documents).")],
+) -> dict:
+    """Per-document impact report for a template-impact job (R2.3,
+    any member): which documents were checked, which regressed
+    (validation run FAIL against the new template, with the failing
+    rule ids), and the validation run id per document. A regression
+    is a finding, not a job failure — the job SUCCEEDS when every
+    document was validated; only a validation that could not run
+    fails its item (and the job)."""
+    with _session("get_template_impact") as (db, user):
+        job = generation_service.get_job(db, job_id=_uuid(job_id, "job_id"))
+        require_membership(db, project_id=job.project_id, user=user, allowed_roles=READ_ROLES)
+        _check_project_rate_limit(user, job.project_id)
+        if not template_impact.is_template_impact_job(job):
+            raise ValidationError(
+                f"job {job.id} is not a template-impact job "
+                "(no template_impact marker in its parameters); "
+                "use get_job_dag for batch jobs")
+        return {"job_id": str(job.id), "project_id": str(job.project_id),
+                "kind": job.kind.value, "status": job.status.value,
+                **template_impact.impact_report(job)}
 
 
 # ---------------------------------------------------------------------------

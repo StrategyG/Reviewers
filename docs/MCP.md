@@ -150,7 +150,7 @@ command = the repo's `.venv/bin/python`, args = `["-m",
 "app.mcp_server"]`, working directory = the repo root, environment =
 `GDE_MCP_USER_EMAIL` (+ `DATABASE_URL` if it differs from `.env`).
 
-## Tools (62)
+## Tools (64)
 
 All tools return JSON. Errors are returned as MCP tool errors of the
 form `[code] message`, using the same codes as the REST API
@@ -213,6 +213,8 @@ form `[code] message`, using the same codes as the REST API
 | `get_template_migration_guide` | any member of the template's project (any user for a global template) | Lifecycle record for one template revision (R5.4): state, replacement version, migration guide |
 | `get_priority_queue_depths` | any member | Waiting jobs per priority tier for one project (R1.2): plan_generation / batch / export counts, the pre-wiring per-project queue (drain tier), and the total |
 | `get_job_dag` | any member | DAG execution report for one job (R1.3): topological execution order, per-node status (SUCCEEDED / FAILED / BLOCKED / PENDING), and for blocked nodes exactly which upstream nodes failed and why |
+| `revalidate_template_documents` | OWNER/ADMIN/EDITOR of the template's project (any user for a global template) | Template-change impact (R2.3): re-validate every document whose current revision pins the template against one of its revisions — one BATCH impact job per affected project; returns job ids + affected document ids per project; zero affected documents creates no job |
+| `get_template_impact` | any member | Per-document impact report for an impact job (R2.3): status, failing rules, validation run id and checked template version per document; a regression is a FAIL validation run, not a job failure |
 | `subscribe_to_job` | any member | Subscribe this user to push notifications for one job (see "Push notifications" below) |
 | `subscribe_to_project` | any member | Subscribe this user to push notifications for every job of a project |
 | `unsubscribe` | any member | Unsubscribe from a job and/or a project (`job_id` and/or `project_id`; both omitted → `validation_error`) |
@@ -798,6 +800,16 @@ plus the two MCP tools' roles/errors) on top of the service unit
 tests in `tests/test_worker_r1_2_r1_3.py` (9 tests, incl. the
 per-project guard isolation and the legacy-queue drain tier).
 
+## Template-change impact (R2.3)
+
+- **Automatic.** When a template revision lands (`create_template_revision`), the engine re-validates every document built on it: one BATCH impact job per affected project (the per-project queues of R1.2 — a global template can touch many projects), each job checking the CURRENT revision of every document whose current revision pins the template (any version). Zero affected documents creates no job. If the queue is down, the revision call runs the impact jobs synchronously in-process behind the P3 timeout guard instead of failing — the revision itself never fails because the impact path broke (fail-safe try/except around the auto-enqueue).
+- **The check.** `run_validation` takes an optional `template_revision_id` override: layer B (front matter / data blocks / length) and the schema part of layer A are checked against the NEW template revision (its `content.schema_id` / `schema_version`, falling back to the newest schema revision, then the pinned schema), while the pinned template version is recorded alongside the checked one in `run.evidence["template_impact"] = {template_id, checked_version, pinned_version}`. No new table, no migration — the override is a call parameter, the record is JSONB evidence.
+- **A regression is a finding, not a failure.** An item whose validation run FAILS (with `failing_rules` naming the rules the new template broke) is itself SUCCEEDED — the check ran — and the job SUCCEEDS when every document was checked. Only a validation that could not run fails its item (and the job, `template_impact_partial_failure`). Re-validation never rewrites a document: no new revision, status stays DRAFT.
+- **Manual.** `revalidate_template_documents(template_id, template_version?=latest, semantic_mode?="advisory")` creates the same fan-out on demand (provider mode refuses with `provider_not_configured` when no provider is configured); `get_template_impact(job_id)` reads the per-document report. `get_job_dag` refuses an impact job — it has no plan DAG — and points at `get_template_impact`.
+- **Priority + resume.** The marker `parameters["template_impact"]` is checked BEFORE the shape rule in `priority_for_job`, so even a one-document impact job rides the BATCH tier (and `redelivery.resolve_job_priority` keeps the tier on retry). The driver runs sequentially per document with a checkpoint commit after each one and checks pause/cancel BETWEEN documents (never from inside a validation call — a second session's UPDATE on the job row mid-run would deadlock, PR #21 lesson). Resume re-checks only PENDING/FAILED items and never re-validates a SUCCEEDED one.
+
+Tests: `tests/test_r2_3_template_impact.py` (12 tests — validation override flags a new front-matter field / compatible change is silent, discovery spans projects and only counts current revisions, auto-enqueue fan-out per project on the BATCH tier, zero-affected creates nothing, sync fallback without a queue, one-document tier, driver end-to-end + isolated item failure with resume + pause between documents) and `tests/test_mcp_r2_3_wiring.py` (6 tests — the two tools end-to-end incl. reviewer read, zero-affected, argument/provider errors, `get_template_impact` refusing a non-impact job, `get_job_dag` refusing an impact job, 64-tool inventory).
+
 ## Tool versioning (P7) + deployment & recovery (P8)
 
 **Tool versioning (P7).** Every tool carries a semantic version
@@ -1076,7 +1088,7 @@ document bodies.
 `tests/test_mcp_server.py` (in-memory FastMCP client against
 `gde_test`):
 
-- exact tool/resource/prompt inventory (62 / 4 / 2);
+- exact tool/resource/prompt inventory (64 / 4 / 2);
 - full happy path: project → brief → plan → approve → generate
   (template, TEMPLATE_DRAFT) → validate → waive placeholder
   finding → submit review → decide APPROVE as the assigned
@@ -1137,7 +1149,7 @@ answers 202 when backgrounded.
 `tests/test_mcp_p6.py` (14 tests): token service (create/list/
 revoke/rotate, hash-only storage, `write` implies `read`,
 validation + conflict errors, expired/other-user refusal),
-inventory (`WRITE_TOOLS` = exactly the 37 write tools of 62),
+inventory (`WRITE_TOOLS` = exactly the 38 write tools of 64),
 scope enforcement via the token ContextVar (read token reads but
 gets `[forbidden]` on writes, write token passes, revoked token
 `[unauthorized]`), HTTP bearer flow (unknown/revoked/expired

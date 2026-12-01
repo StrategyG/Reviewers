@@ -121,6 +121,9 @@ TOOL_VERSIONS: dict[str, dict] = {
     # Priority queues + Job DAG (R1.2+R1.3)
     "get_priority_queue_depths": _entry(),
     "get_job_dag": _entry(),
+    # Template-change impact (R2.3)
+    "revalidate_template_documents": _entry(),
+    "get_template_impact": _entry(),
     # Subscriptions (P2)
     "subscribe_to_job": _entry(),
     "subscribe_to_project": _entry(),

@@ -9,11 +9,13 @@ the HTTP bearer path in ``app/mcp/http.py`` (raw JSON-RPC):
   once, scope normalisation (``write`` implies ``read``);
 - validation + conflict errors; authenticate refuses unknown /
   revoked / expired secrets and other users' tokens;
-- inventory: WRITE_TOOLS is exactly the 37 write tools of the 62
+- inventory: WRITE_TOOLS is exactly the 38 write tools of the 64
   (R1.5-MCP added list_dead_letters [read] + requeue_dead_letter
   and reconcile_stale_running [write]; M8 added get_progress [read]
   + request_cancel [write]; R1.8 added bulk_job_action [write];
-  R5 added 5 read + 2 write tools; R1.2+R1.3 added 2 read tools).
+  R5 added 5 read + 2 write tools; R1.2+R1.3 added 2 read tools;
+  R2.3 added revalidate_template_documents [write] +
+  get_template_impact [read]).
 - scope enforcement: a read-scoped token may call read tools but
   gets ``[forbidden]`` on write tools; a write-scoped token passes;
   a revoked token id gets ``[unauthorized]``.
@@ -214,10 +216,14 @@ def test_p6_write_tools_inventory():
     # R1.2+R1.3 added 2 read tools (60 -> 62): priority queue
     # depths + job DAG report, so write tools stay 37 and read
     # tools are 25.
-    assert len(EXPECTED_TOOLS) == 62
+    # R2.3 added 2 tools (62 -> 64): 1 write
+    # (revalidate_template_documents) + 1 read
+    # (get_template_impact), so write tools are 38 and read
+    # tools are 26.
+    assert len(EXPECTED_TOOLS) == 64
     assert WRITE_TOOLS <= EXPECTED_TOOLS
-    assert len(WRITE_TOOLS) == 37
-    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 25
+    assert len(WRITE_TOOLS) == 38
+    assert len(EXPECTED_TOOLS - WRITE_TOOLS) == 26
     # Spot checks both ways.
     for name in ("create_agent_token", "revoke_agent_token",
                  "rotate_agent_token", "generate_document", "run_validation",
