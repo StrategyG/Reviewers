@@ -158,6 +158,24 @@ class Settings(BaseSettings):
     # not a separate knob.
     worker_concurrency: int = 1
 
+    # --- Worker heartbeat (R3.1, Fase 5) ---
+    # The long-running worker writes its liveness to this file every
+    # ``worker_heartbeat_interval_seconds`` from a daemon thread,
+    # independent of job processing: a slot blocked inside a long
+    # generation must not make the process look dead. The Compose
+    # worker healthcheck reads the same file (``app.worker.
+    # heartbeat_is_fresh``). Empty/None means the platform default
+    # (the OS temp dir); override with WORKER_HEARTBEAT_FILE
+    # (e.g. /tmp/gde-worker.heartbeat in Compose).
+    worker_heartbeat_file: str | None = None
+    worker_heartbeat_interval_seconds: float = 10.0
+    # A heartbeat older than this is stale — the process is presumed
+    # dead (or wedged) and the supervisor should restart it. Must
+    # exceed the heartbeat interval by a wide margin: the writer
+    # thread only runs while the process is alive, so a stale file
+    # means the process stopped making progress.
+    worker_heartbeat_max_age_seconds: float = 180.0
+
     @property
     def worker_backoff(self) -> tuple[int, ...]:
         """Parsed ``worker_backoff_seconds`` (at least one entry)."""

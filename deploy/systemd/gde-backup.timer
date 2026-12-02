@@ -1,0 +1,19 @@
+# GDE daily backup timer (R3.4, Fase 5).
+#
+# Installed by scripts/schedule_backup.sh. Runs the backup once a
+# day (midnight local time, up to 15 minutes of jitter so a fleet of
+# machines does not stampede the same minute). Persistent=true
+# catches up a missed run after the machine was off — a backup
+# skipped by downtime is still better late than never, and the
+# script's retention (last 7) bounds the disk it can use.
+[Unit]
+Description=Daily GDE backup (database + file storage)
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=900
+Unit=gde-backup.service
+
+[Install]
+WantedBy=timers.target

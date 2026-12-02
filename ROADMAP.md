@@ -194,6 +194,14 @@ Goal: the system deploys, monitors, and recovers itself.
 
 - **R3.1 Docker + Compose.** One-command local stack (API, worker,
   frontend, Postgres, Redis); production image with health checks.
+  *(Done — Fase 5, PR pending)* Worker + frontend healthchecks added
+  (worker: heartbeat file, since the image `/health` check can never
+  pass in a container with no HTTP server; frontend: `wget /`). The
+  full `docker compose up` is NOT_VERIFIED on this dev VM — the
+  sandbox blocks bridge/nftables and registry blob downloads time
+  out (see `docs/DEPLOYMENT.md`); it must be verified on a normal
+  host. `docker compose config -q` passes; config-level tests in
+  `tests/test_fase5_ops.py`.
 - **R3.2 Health, metrics, logs.** `/health` per service, Prometheus
   metrics (jobs, retries, dead-letters, provider latency/cost),
   structured JSON logs.
@@ -203,8 +211,19 @@ Goal: the system deploys, monitors, and recovers itself.
 - **R3.4 Backup & restore.** Scheduled `pg_dump` + storage snapshots; a
   documented restore procedure; a restore drill (restore to a scratch
   DB and verify) as part of the release checklist.
+  *(Done — Fase 5, PR pending)* Scheduled via systemd timer
+  (`deploy/systemd/gde-backup.{service,timer}`, daily, Persistent;
+  installer `scripts/schedule_backup.sh` with cron fallback,
+  `--dry-run`, `--uninstall`); release checklist
+  (`docs/RELEASE_CHECKLIST.md`) gates on the drill; drill
+  re-verified live, see the Fase 5 addendum in
+  `IMPLEMENTATION_REPORT.md`.
 - **R3.5 Deployment targets.** Local Docker, single VPS, cloud — each
   with env-based config and a deployment checklist.
+  *(Done — Fase 5, PR pending)* `docs/DEPLOYMENT.md` (Local Docker /
+  Single VPS / Cloud, each with env-based config + checklist; cloud
+  is Compose-on-a-cloud-VM and/or managed Postgres/Redis — no
+  Terraform/Kubernetes manifests exist or are claimed).
 
 Dependencies: R3.3 feeds the R1.7 budgets; R3.1 is a prerequisite for
 any hosted deployment.

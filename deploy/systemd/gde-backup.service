@@ -1,0 +1,30 @@
+# GDE daily backup (R3.4, Fase 5).
+#
+# Installed by scripts/schedule_backup.sh — the repo directory and
+# the user are substituted at install time (the repo lives in a user
+# home directory, so the unit cannot hard-code either value).
+# Runs scripts/backup_db.sh once: a pg_dump of the `gde` database
+# plus a tarball of file storage/, both under backups/ with one
+# shared timestamp and SHA-256 checksums (retention: last 7 pairs,
+# enforced by the script itself).
+#
+# The backup never prints credentials: the script parses DATABASE_URL
+# from the repo .env into PGPASSWORD (same-user environment only).
+# The restore drill is NOT part of this timer — run it manually
+# before a release (docs/RELEASE_CHECKLIST.md) because a restore
+# touches data and must stay a human-gated action.
+[Unit]
+Description=GDE daily backup (database + file storage)
+After=postgresql.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@USER@
+WorkingDirectory=@REPO_DIR@
+ExecStart=@REPO_DIR@/scripts/backup_db.sh
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

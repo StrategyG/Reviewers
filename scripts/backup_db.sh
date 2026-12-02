@@ -117,6 +117,13 @@ do_backup() {
     prune_old "$BACKUP_DIR/storage-*.tar.gz" 7
     echo "$file"
     [ -f "$storage_file" ] && echo "$storage_file"
+    # A missing storage/ directory is a warning, not a failure (a
+    # fresh checkout has no uploads yet): the DB backup above
+    # succeeded, so this function must exit 0. Without this, the
+    # `[ -f ... ]` test above — false when there is no snapshot —
+    # would make `set -e` fail the whole backup (found live by the
+    # Fase 5 timer run: DB backup OK, service FAILED).
+    return 0
 }
 
 do_test_restore() {

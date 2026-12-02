@@ -6,7 +6,39 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
-- **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR pending).**
+- **Fase 5 — operations: R3.1 / R3.4 / R3.5 (PR pending).** No new MCP
+  tools (66 total), no migration, no breaking changes.
+  - R3.1: every service now has a healthcheck. The worker gets a
+    heartbeat: the long-running process writes its liveness to a
+    file every 10 s from a daemon thread (`app.worker.
+    heartbeat_is_fresh`, `WORKER_HEARTBEAT_FILE`, default
+    `/tmp/gde-worker.heartbeat`), and the Compose worker
+    healthcheck reads that file — the image HEALTHCHECK
+    (`curl /health`) could never pass in the worker container,
+    which runs no HTTP server, so Compose now overrides it.
+    The frontend image gains a `wget /` HEALTHCHECK. `docker
+    compose config -q` passes; the full `docker compose up` is
+    NOT_VERIFIED on this dev VM (sandbox blocks bridge/nftables;
+    registry blob downloads time out — see
+    `docs/DEPLOYMENT.md`) and must be verified on a normal host.
+  - R3.4: backups are now scheduled — systemd timer
+    (`deploy/systemd/gde-backup.{service,timer}`, daily,
+    `Persistent=true`; installer `scripts/schedule_backup.sh`
+    with cron fallback, `--dry-run`, `--uninstall`) — plus a
+    release checklist (`docs/RELEASE_CHECKLIST.md`) that gates on
+    the restore drill. Fixed: `scripts/backup_db.sh` exited 1
+    when `storage/` did not exist (the trailing `[ -f ... ]`
+    test under `set -e`), so the timer reported FAILED even
+    though the DB backup had succeeded. All three ops scripts
+    (`backup_db.sh`, `setup_db.sh`, `docker-entrypoint.sh`)
+    are now executable in git (they were mode 644).
+  - R3.5: `docs/DEPLOYMENT.md` covers Local Docker, Single VPS,
+    and Cloud (Compose on a cloud VM and/or managed
+    Postgres/Redis), each with env-based config + checklist.
+    Cloud explicitly has no Terraform/Kubernetes manifests.
+    RUNBOOK §5 no longer states a stale tool count; §8 points
+    at the deployment doc. `.env.example` documents the
+    Compose ports + DB credentials.
   New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
   `OpenAICompatibleAdapter` speaks OpenAI Chat Completions
   (`POST {base_url}/chat/completions`, `Authorization: Bearer`) against any
