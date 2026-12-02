@@ -3352,3 +3352,175 @@ This PR adds the second built-in production adapter,
   the module constant instead of settings. Fixed in the adapter
   (`base_url=None` → settings) before any live-shaped call ran;
   no real network call was ever made.
+
+## Addendum — Fase 5 operations: R3.1 / R3.4 / R3.5 (PR pending, 2 Des 2026)
+
+User order 2 Des 2026 03:16 WIB ("Tingkatkan repository penghasil
+text secara autonomus") — Fase 5 is the next step after the prompt
+engine (PR #33/#34). R3.1/R3.4 were largely delivered by P8 (PR
+#25); this PR closes the gaps the audit found, and adds R3.5. No
+new MCP tools (66 total), no migration, no breaking changes.
+
+### Audit (baseline, main `1c5cc51`)
+
+- R3.1: Dockerfile + Compose stack + postgres/redis/api
+  healthchecks existed (P8). Missing: worker + frontend
+  healthchecks; a local `docker compose up` had never been
+  verified (P8: "local Docker build NOT_VERIFIED (VM egress
+  limits)"); RUNBOOK §5 stated a stale "47 tools" (main is 66).
+- R3.4: `scripts/backup_db.sh` (pg_dump + storage tarball,
+  retention 7) + `--test-restore` drill + RUNBOOK §3/§4 existed
+  (P8). Missing: any schedule — no cron, no systemd timer, no
+  cron.d entry; and no standalone release checklist (RUNBOOK §4
+  claimed the role).
+- R3.5: only Local Docker existed (RUNBOOK §1); RUNBOOK §8 said
+  VPS/cloud was "out of scope for P8". No VPS or cloud checklist.
+
+### Design
+
+- `app/worker.py`: worker heartbeat (R3.1). `heartbeat_path()`
+  (`WORKER_HEARTBEAT_FILE`, default
+  `<tmp>/gde-worker.heartbeat`), `write_heartbeat()` (best-effort,
+  never raises), `heartbeat_is_fresh()` (default max age 180 s),
+  `start_heartbeat_thread()` (daemon thread, 10 s interval,
+  shares `main()`'s SIGINT/SIGTERM event). The thread is
+  independent of the job slots: a slot blocked inside a long
+  generation must not make the process look dead. New settings in
+  `app/core/config.py`: `worker_heartbeat_file`,
+  `worker_heartbeat_interval_seconds` (10.0),
+  `worker_heartbeat_max_age_seconds` (180.0).
+- `docker-compose.yml`: worker healthcheck reads the heartbeat
+  (`python -c "from app.worker import heartbeat_is_fresh; ..."`).
+  This REPLACES the image HEALTHCHECK for the worker: the
+  Dockerfile's `curl /health` could never pass in a container
+  that runs no HTTP server, so every worker container was
+  permanently "unhealthy" under the old file. Frontend image:
+  `wget /` HEALTHCHECK (busybox wget in node:22-alpine).
+- `deploy/systemd/gde-backup.{service,timer}` + installer
+  `scripts/schedule_backup.sh` (R3.4): daily timer
+  (`OnCalendar=daily`, `Persistent=true`, `RandomizedDelaySec=900`).
+  The installer substitutes the real repo dir + invoking user
+  (preferring `SUDO_USER`), installs into `/etc/systemd/system`
+  with `systemctl enable --now`, and falls back to a cron line
+  when systemd is unavailable. `--dry-run` prints the rendered
+  units; `--dest-dir DIR` stages them (tests); `--uninstall`
+  removes the schedule. The restore drill stays manual and
+  human-gated (it touches data) — it is a release-checklist gate,
+  not a timer job.
+- `docs/RELEASE_CHECKLIST.md` (R3.4): suite + CI 4/4 + MCP
+  surface + restore drill + compose config + docs + the standing
+  merge rule (explicit user order naming the PR; connector
+  refresh only after merge).
+- `docs/DEPLOYMENT.md` (R3.5): Local Docker / Single VPS / Cloud
+  checklists, env-based config on every target. Cloud is
+  Compose-on-a-cloud-VM and/or managed Postgres/Redis — no
+  Terraform/Kubernetes manifests exist or are claimed, and the
+  file says so. RUNBOOK §8 now points here; §5 no longer states
+  a tool count. `.env.example` documents the Compose ports +
+  DB credentials.
+- `scripts/backup_db.sh` bug fix (found live by the timer run):
+  `do_backup` exited 1 when `storage/` did not exist — the
+  trailing `[ -f "$storage_file" ] && echo ...` under `set -e`
+  failed the whole script even though the DB backup had
+  succeeded. `do_backup` now ends with an explicit `return 0`.
+  All three ops scripts (`backup_db.sh`, `setup_db.sh`,
+  `docker-entrypoint.sh`) are now executable in git (they were
+  mode 644, although the docs invoke them directly).
+
+### Evidence
+
+- 16 new tests (`tests/test_fase5_ops.py`): heartbeat write /
+  freshness / thread, Compose worker healthcheck + frontend
+  HEALTHCHECK, systemd unit rendering + `systemd-analyze verify`,
+  installer dry-run / dest-dir / unknown-flag, backup without
+  `storage/` (regression), release checklist + deployment doc +
+  RUNBOOK + `.env.example` + ROADMAP content, `docker compose
+  config -q`. 16 passed (with the 7 P8 deployment tests: 23
+  passed).
+- Full suite (branch, re-run clean — the first run was invalidated
+  by my own parallel work: I recreated the dev databases and ran
+  the restore drill while the suite was using them, 211 failed /
+  313 errors; the clean re-run with no concurrent mutations):
+  **458 passed, 1 skipped, 0 failed (546.73 s)** — 442 main + 16
+  new Fase 5 tests.
+- Live smoke `~/workspace/gde-smoke/gde-fase5-live-smoke.py`:
+  **19/19 checks passed** — live worker heartbeat (file fresh at
+  age 0.9 s while running, stale after SIGTERM, clean exit rc=0),
+  a real backup + restore drill (`Restore test PASSED`), the
+  installed timer (enabled, next elapse listed), `docker compose
+  config -q`, the Docker boundary probe (below), Redis PONG.
+  First run was 17/19; the two failures are documented under
+  "Failures met & fixed".
+  (fresh while running, stale after SIGTERM), a real backup +
+  restore drill, the installed timer, and the Docker boundary
+  probe (below).
+- Timer installed for real on this VM (`systemctl enable --now
+  gde-backup.timer`; next elapse shown by `systemctl list-timers`).
+  A manual `systemctl start gde-backup.service` run succeeded
+  (Result=success) and produced a backup pair. Restore drill
+  run live: `Restore test PASSED` (35 tables, alembic_version
+  `ddcb427dbb7f`, storage snapshot verified).
+- `docker compose config -q` passes (client-side; no daemon
+  needed).
+
+### Failures met & fixed
+
+- Timer first run FAILED with `FATAL: database "gde" does not
+  exist` — the VM restart during the prompt-engine work had
+  wiped the dev Postgres, and only `gde_test` /
+  `gde_smoke_r26` had been recreated. Restored with the
+  documented recipe (`scripts/setup_db.sh`, `alembic upgrade
+  head`, seed admin + templates); dev `gde` is back at head
+  `ddcb427dbb7f`.
+- Timer second run FAILED with the DB backup OK — the
+  `backup_db.sh` exit-1 bug above (no `storage/` in the fresh
+  worktree). Fixed in the script + regression test; the timer
+  run then succeeded.
+- `docker compose up` CANNOT run on this VM (verified, not
+  assumed): `dockerd` only starts with `--iptables=false
+  --bridge=none` (sandbox denies netlink bridge creation and
+  nftables: "Failed to create bridge docker0 via netlink:
+  operation not permitted"), and every registry blob download
+  fails with `TLS handshake timeout` to
+  `production.cloudfront.docker.com` (4 attempts, 2 images;
+  the registry API itself answers through the egress proxy).
+  No image can be pulled, so no container can run here. The
+  limitation is documented verbatim in `docs/DEPLOYMENT.md`
+  and the smoke asserts the documentation matches the live
+  probe. Full compose-up verification must happen on a normal
+  host (VPS/cloud) and be recorded in the release notes.
+- Wrong env-var name for the heartbeat path (found by the smoke):
+  I wrote `GDE_WORKER_HEARTBEAT_FILE` in Compose, the smoke and
+  the docs — but pydantic-settings maps the field
+  `worker_heartbeat_file` to `WORKER_HEARTBEAT_FILE` (no
+  `GDE_` prefix; the sibling worker settings use the same
+  `WORKER_` prefix). The worker silently used the default
+  `/tmp/gde-worker.heartbeat`, so the smoke's file check failed
+  while the freshness probe passed by accident (both fell back
+  to the default). Fixed everywhere to `WORKER_HEARTBEAT_FILE`;
+  smoke re-run: 19/19. Lesson: a fallback default that silently
+  applies makes a misconfigured path invisible — the smoke now
+  checks the exact file the worker was told to write.
+- The registry blob failure wording varies per attempt (`TLS
+  handshake timeout` vs `context deadline exceeded`, same
+  CloudFront host, same never-completing download). The smoke's
+  boundary check now accepts both.
+- Two test bugs of mine (not implementation bugs): a heartbeat
+  timestamp rounded up a millisecond past `time.time()` (added
+  an epsilon) and doc phrases wrapping across lines (moved
+  them onto one line).
+- One process mistake of mine: `pkill -f "dockerd --iptables"`
+  matched my own exec session and killed it (the AGENTS.md
+  warning). Dockerd is now killed only by exact PID
+  (`pgrep -x dockerd`).
+
+### NOT_VERIFIED
+
+- `docker compose up` on a normal host (see above); the stack's
+  RAM appetite is unmeasured here (RUNBOOK's "~1 GB free" is
+  P8's estimate, not a measurement).
+- Google Drive live upload (out of scope for Fase 5 — needs the
+  user's service-account credentials + folder ID).
+- Long-term operation: whether the daily timer actually fires
+  on schedule (only a manual run + the next-elapse listing
+  have been observed); multi-host/cloud operation.

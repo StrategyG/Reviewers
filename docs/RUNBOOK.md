@@ -155,8 +155,8 @@ the runbook, the drill found a runbook bug — fix the runbook.
 ```bash
 curl -fsS localhost:8000/health            # status ok, database ok
 curl -fsS localhost:8000/metrics -H "Authorization: Bearer <operator-token>" | head
-# MCP (stdio, local): list-tools shows 47 tools incl. get_tool_versions
-# MCP (HTTP): POST /mcp with a valid token, list_tools -> 47 tools
+# MCP (stdio, local): list-tools shows the tool list incl. get_tool_versions
+# MCP (HTTP): POST /mcp with a valid token, list_tools -> the tool list
 ```
 
 ## 6. Common failures — what to check first
@@ -190,8 +190,8 @@ curl -fsS localhost:8000/metrics -H "Authorization: Bearer <operator-token>" | h
 - Live provider keys (Gemini): obtain from the user, store in
   `.env` / the vault, never in git or chat. Provider-live
   verification is a separate gate (NOT_VERIFIED until observed).
-- Cloud/VPS deployment beyond Compose: R3.5 — same Compose file
-  on a single VPS is the supported path; multi-host/cloud is
-  out of scope for P8.
+- Cloud/VPS deployment beyond Compose: R3.5 — see
+  `docs/DEPLOYMENT.md` (single VPS + cloud checklists; the
+  Compose file is the same on every target).
 - Frontend production hardening: the frontend is a Phase 0
   placeholder; do not present it as the production UI.

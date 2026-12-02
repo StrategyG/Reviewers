@@ -81,6 +81,17 @@ services:
       APP_ENV: ${APP_ENV:-development}
       APP_SECRET_KEY: ${APP_SECRET_KEY:-dev-only-change-me-in-production}
       STORAGE_DIR: /app/storage
+      # R3.1 (Fase 5): liveness file the healthcheck below reads. The
+      # image HEALTHCHECK (curl /health) cannot pass here — the worker
+      # container runs no HTTP server — so the Compose healthcheck
+      # REPLACES it with a heartbeat-age check (app/worker.py).
+      WORKER_HEARTBEAT_FILE: /tmp/gde-worker.heartbeat
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; from app.worker import heartbeat_is_fresh; sys.exit(0 if heartbeat_is_fresh() else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
     volumes:
       - gde-storage:/app/storage
       - gde-backups:/app/backups

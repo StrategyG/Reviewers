@@ -68,9 +68,12 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import logging
+import os
 import signal
 import sys
+import tempfile
 import threading
+import time
 import uuid
 
 from app.core.config import settings
@@ -81,6 +84,82 @@ from app.services import generation_service, job_queue, redelivery
 from app.services.watchdog_service import WatchdogLoop
 
 logger = logging.getLogger("gde.worker")
+
+
+# --- Worker heartbeat (R3.1, Fase 5) -------------------------------------
+# The Compose worker healthcheck needs a liveness signal the HTTP
+# /health endpoint cannot give: the worker container runs no HTTP
+# server, so the image HEALTHCHECK (curl /health) could never pass
+# there. Instead the long-running worker writes its liveness to a
+# file every few seconds from a daemon thread, and the healthcheck
+# reads that file. The writer thread is independent of the job
+# slots: a slot blocked inside a long generation must not make the
+# process look dead.
+
+
+def heartbeat_path() -> str:
+    """Path of the worker liveness file."""
+    configured = (settings.worker_heartbeat_file or "").strip()
+    if configured:
+        return configured
+    return os.path.join(tempfile.gettempdir(), "gde-worker.heartbeat")
+
+
+def write_heartbeat(path: str | None = None) -> str:
+    """Write the current epoch seconds to the heartbeat file.
+
+    Best-effort: a failure is logged at debug and never raises — a
+    liveness probe must not kill the worker it watches. Returns the
+    path written (or attempted)."""
+    target = path or heartbeat_path()
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(f"{time.time():.3f}\n")
+    except OSError as exc:
+        logger.debug("worker: heartbeat write failed (%s): %s", target, exc)
+    return target
+
+
+def heartbeat_is_fresh(path: str | None = None, *,
+                       max_age_seconds: float | None = None) -> bool:
+    """True when the heartbeat file exists and is younger than
+    ``max_age_seconds`` (default
+    ``settings.worker_heartbeat_max_age_seconds``). Used by the
+    Compose worker healthcheck (``python -c`` imports this module
+    and calls it — a broken import already means the worker cannot
+    run, so failing the healthcheck then is correct)."""
+    target = path or heartbeat_path()
+    limit = (settings.worker_heartbeat_max_age_seconds
+             if max_age_seconds is None else max_age_seconds)
+    try:
+        return (time.time() - os.path.getmtime(target)) < limit
+    except OSError:
+        return False
+
+
+def start_heartbeat_thread(stop_event: threading.Event, *,
+                           interval_seconds: float | None = None
+                           ) -> threading.Thread:
+    """Start a daemon thread writing the heartbeat every
+    ``interval_seconds`` (default
+    ``settings.worker_heartbeat_interval_seconds``) until
+    ``stop_event`` is set. The caller owns ``stop_event`` (``main``
+    passes its SIGINT/SIGTERM event); the thread is a daemon, so it
+    never blocks process exit."""
+    interval = (settings.worker_heartbeat_interval_seconds
+                if interval_seconds is None else interval_seconds)
+
+    def _loop() -> None:
+        while not stop_event.is_set():
+            write_heartbeat()
+            stop_event.wait(interval)
+
+    thread = threading.Thread(target=_loop, name="gde-worker-heartbeat",
+                              daemon=True)
+    thread.start()
+    logger.info("worker: heartbeat thread started (interval=%.1fs, file=%s)",
+                interval, heartbeat_path())
+    return thread
 
 
 def process_next(client, *, timeout: int = 5) -> bool:
@@ -340,6 +419,12 @@ def main(argv: list[str] | None = None) -> int:
     # --once mode, which exits after one job). It is stopped in the
     # finally below so a clean shutdown never leaves it sweeping.
     watchdog = start_watchdog_loop(client=client)
+    # R3.1 (Fase 5): the heartbeat thread writes the liveness file
+    # the Compose worker healthcheck reads. It shares the main
+    # stop event: SIGINT/SIGTERM stops the heartbeat together with
+    # the slots (the process is exiting then anyway), and the thread
+    # is a daemon, so it never blocks exit.
+    start_heartbeat_thread(stop_event)
     try:
         rc = run_worker(client, timeout=args.timeout, concurrency=concurrency,
                         stop_event=stop_event)
