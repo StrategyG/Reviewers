@@ -183,6 +183,37 @@ class Settings(BaseSettings):
     # 0 (default) = unlimited. Counts prompt + completion tokens
     # from the recorded usage rows (``provider_usage``).
     mcp_provider_tokens_per_day_per_project: int = 0
+    # Fase 4 (R3.3): price table for per-call cost accounting.
+    # None (default) = the bundled ``app/infra/providers/pricing.json``
+    # (a dated snapshot of vendor list prices — see that file and
+    # ``docs/COST_AND_RATE_LIMITS.md``). Point at a JSON file with the
+    # same schema to price other models/vendors or correct a rate.
+    provider_pricing_file: str | None = None
+    # Fase 4 (R3.3): per-provider DAILY budgets (UTC day), enforced
+    # before every provider call, next to the per-project token
+    # budget above. JSON object: {"<provider>": {"tokens": <int>,
+    # "cost_usd": <number>}} — either key optional, absent = unlimited
+    # for that dimension. "" (default) = no per-provider budgets.
+    # A breach refuses with rate_limited (429) and is audited, the
+    # same as the project budget. Malformed JSON fails loudly at
+    # first use (a typo'd budget must not silently disable a limit).
+    mcp_provider_daily_budgets_json: str = ""
+    # Fase 4 (R1.7): shared provider rate limits — one Redis token
+    # bucket per provider (+ one per project per provider for
+    # fairness), enforced before every provider call in the worker
+    # path. JSON object: {"<provider>": {"capacity": <number>,
+    # "refill_per_second": <number>, "per_project_capacity":
+    # <number>, "per_project_refill_per_second": <number>}} —
+    # per_project_* optional (omit = no per-project bucket). A
+    # provider with no entry is unthrottled. "" (default) = no
+    # buckets. Without REDIS_URL the buckets fail open (allowed,
+    # warned once per process) — the Postgres budgets above are the
+    # hard stop that never fails open.
+    mcp_provider_rate_limits_json: str = ""
+    # Fase 4 (R1.7): longest a provider call waits for a bucket token
+    # before giving up with a transient provider_rate_limited error
+    # (the job then retries with backoff). 0 = do not wait at all.
+    provider_rate_limit_max_wait_seconds: float = 30.0
     # P3: synchronous generations (a single-document call, or the
     # no-Redis fallback of a batch / long-document run) execute in a
     # worker thread and are waited on for at most this many seconds.

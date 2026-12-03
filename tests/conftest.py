@@ -83,6 +83,16 @@ def _clean_state():
     from app.core.rate_limit import limiter
 
     limiter.reset()
+    # Fase 4 caches are keyed by settings values: a monkeypatched
+    # setting restored at test end would otherwise leave a stale
+    # parsed value behind for the next test.
+    from app.core.provider_rate_limit import reset_rate_limit_config
+    from app.infra.providers import pricing as pricing_module
+    from app.services import cost_service
+
+    reset_rate_limit_config()
+    cost_service.reset_provider_budgets()
+    pricing_module.reset_pricing_table()
 
 
 @pytest.fixture()

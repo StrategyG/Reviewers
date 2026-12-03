@@ -11,6 +11,45 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+
+def parse_retry_after(headers) -> float | None:
+    """Parse a ``Retry-After`` header value, in seconds.
+
+    Accepts a delay in seconds (``"120"``) or an HTTP date. Returns
+    ``None`` when the header is absent or unparseable — the caller
+    then falls back to exponential backoff. Never raises.
+    """
+    if headers is None:
+        return None
+    raw = None
+    for name in ("retry-after", "Retry-After"):
+        try:
+            raw = headers.get(name)
+        except Exception:
+            raw = None
+        if raw is not None:
+            break
+    if raw is None:
+        return None
+    try:
+        return max(float(str(raw)), 0.0)
+    except (TypeError, ValueError):
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        moment = parsedate_to_datetime(str(raw))
+        if moment is None:
+            return None
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return max(
+            (moment - datetime.now(timezone.utc)).total_seconds(), 0.0
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 @dataclass

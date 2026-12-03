@@ -6,7 +6,10 @@ Two responsibilities, both small and explicit:
   provider call that returned a response, written from its own
   short transaction: the tokens were spent even when the generation
   that used them later fails, so the spend must survive the
-  caller's rollback. Never raises.
+  caller's rollback. Never raises. Fase 4 (R3.3): the row also
+  carries the USD cost from the price table (NULL when the
+  provider/model is unpriced) and, after the commit, evaluates the
+  80%/100% cost alerts for the budgets this spend crossed.
 - :func:`check_token_budget` — the hard stop. Before a provider
   call, sums this project's ``total_tokens`` since UTC midnight and
   refuses (``DomainError`` ``rate_limited``, HTTP 429) when the
@@ -110,6 +113,20 @@ def record_provider_usage(
     prompt = _tokens("prompt_tokens")
     completion = _tokens("completion_tokens")
     total = _tokens("total_tokens") or (prompt + completion)
+    # Fase 4 (R3.3): price the call; unpriced models cost NULL.
+    cost_usd = None
+    pricing_version = None
+    try:
+        from app.infra.providers import pricing as pricing_table
+
+        cost_usd, pricing_version = pricing_table.price_call(
+            provider_name, model_name, prompt, completion,
+        )
+    except Exception:
+        logger.warning(
+            "pricing failed for provider %s model %s; call recorded "
+            "with cost NULL", provider_name, model_name, exc_info=True,
+        )
     db = SessionLocal()
     try:
         db.add(ProviderUsage(
@@ -121,9 +138,11 @@ def record_provider_usage(
             prompt_tokens=prompt,
             completion_tokens=completion,
             total_tokens=total,
+            cost_usd=cost_usd,
+            pricing_version=pricing_version,
         ))
         db.commit()
-        return True
+        recorded = True
     except Exception:
         logger.warning(
             "provider usage row not recorded for project %s", project_id,
@@ -133,3 +152,21 @@ def record_provider_usage(
         return False
     finally:
         db.close()
+    if recorded:
+        # Alert evaluation never raises and never blocks the caller:
+        # the spend is already recorded; a missed alert is a logging
+        # problem, not a generation failure.
+        try:
+            from app.services import cost_service
+
+            cost_service.evaluate_cost_alerts(
+                project_id=project_id, provider_name=provider_name,
+                tokens_added=total, cost_added=cost_usd,
+                user_id=user_id, job_id=job_id,
+            )
+        except Exception:
+            logger.warning(
+                "cost alert evaluation failed for project %s", project_id,
+                exc_info=True,
+            )
+    return True

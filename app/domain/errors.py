@@ -47,15 +47,20 @@ class ProviderError(DomainError):
 
     ``transient`` decides retry: transient provider/network errors may
     be retried (bounded); deterministic/config errors must not be.
+    ``retry_after_seconds`` carries the provider's ``Retry-After``
+    (seconds; ``None`` when the provider sent none): the retry loop
+    honours it (capped) instead of guessing a delay.
     """
 
     status_code = 503
     code = "provider_error"
 
     def __init__(self, message: str, *, code: str = "provider_error",
-                 status_code: int = 503, transient: bool = False):
+                 status_code: int = 503, transient: bool = False,
+                 retry_after_seconds: float | None = None):
         super().__init__(message, code=code, status_code=status_code)
         self.transient = transient
+        self.retry_after_seconds = retry_after_seconds
 
 
 class ProviderNotConfiguredError(ProviderError):

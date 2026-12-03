@@ -69,6 +69,8 @@ EXPECTED_TOOLS = {
     "revalidate_template_documents", "get_template_impact",
     # R2.5: revision tasks (64 -> 66): 1 write + 1 read.
     "list_revision_tasks", "resolve_revision_task",
+    # Fase 4 / R3.3: cost tracking (66 -> 68): 2 read.
+    "get_cost_report", "list_cost_alerts",
     "subscribe_to_job", "subscribe_to_project", "unsubscribe",
     "list_subscriptions",
     # P6: agent tokens (42 -> 46).

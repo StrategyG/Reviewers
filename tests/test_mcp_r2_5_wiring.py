@@ -81,10 +81,11 @@ def _list(monkeypatch, email, project_id, **filters):
 
 # --- inventory -------------------------------------------------------------
 
-def test_mcp_inventory_66_tools_with_revision_tasks():
+def test_mcp_inventory_68_tools_with_revision_tasks():
     """R2.5 adds 2 tools (64 -> 66): 1 write (resolve) + 1 read
-    (list). Both are 1.0.0/stable."""
-    assert len(EXPECTED_TOOLS) == 66
+    (list). Both are 1.0.0/stable. Fase 4 adds 2 more read tools
+    (66 -> 68: get_cost_report, list_cost_alerts)."""
+    assert len(EXPECTED_TOOLS) == 68
     assert "list_revision_tasks" in EXPECTED_TOOLS
     assert "resolve_revision_task" in EXPECTED_TOOLS
     for name in ("list_revision_tasks", "resolve_revision_task"):

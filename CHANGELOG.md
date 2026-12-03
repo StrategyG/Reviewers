@@ -6,6 +6,35 @@ here, in the same PR as the change. See
 
 ## Unreleased
 
+- **Fase 4 / R3.3 + R1.7 — cost tracking + shared rate limit (PR pending).**
+  R3.3: every provider call now records USD cost as well as tokens
+  (`provider_usage.cost_usd` + `pricing_version`, migration
+  `0a27331ba8b6`; prices from the versioned table
+  `app/infra/providers/pricing.json`, 2026-12-02 snapshot of vendor
+  list prices — Gemini 2.5 Pro/Flash/Flash-Lite, OpenAI gpt-4o/
+  4o-mini/4.1/4.1-mini/4.1-nano; unpriced models record `NULL`,
+  never an invented price; `PROVIDER_PRICING_FILE` overrides the
+  table). Per-provider daily budgets (`MCP_PROVIDER_DAILY_BUDGETS_JSON`:
+  `tokens` and/or `cost_usd` per provider) join the per-project token
+  budget; all three are fail-closed hard stops checked before the
+  provider is called (refused generations become FAILED jobs with
+  `error_code == "rate_limited"`, audited `RATE_LIMITED` with scope
+  `project_tokens` / `provider_tokens` / `provider_cost`). Alerts at
+  80%/100% fire once per UTC day per budget (row in new table
+  `cost_alerts` + `COST_ALERT` audit event; no other channel). Two new
+  read tools at `1.0.0` (`stable`): `get_cost_report` (per-project,
+  per-day totals + by-provider/by-model + budgets + alerts) and
+  `list_cost_alerts` (68 tools total). R1.7: shared Redis token bucket
+  (`app/core/provider_rate_limit.py`, WATCH/MULTI, fail-open without
+  Redis; per-project sub-bucket for fairness), consulted before each
+  provider attempt; 429 now carries `Retry-After` (`parse_retry_after`)
+  and retries back off (`Retry-After` capped 60 s, else exponential
+  0.5 s doubling capped 30 s). New tests: 47 (25 cost + 22 rate limit);
+  live smoke `gde-fase4-live-smoke.py` 21/21. Docs:
+  `docs/COST_AND_RATE_LIMITS.md`. No breaking changes — every other
+  tool keeps its name and signature; provider live still NOT_VERIFIED
+  (stub only).
+
 - **Fase 1 / G-1 — universal provider: generic OpenAI-compatible adapter (PR pending).**
   New built-in provider `openai_compatible` (`AI_PROVIDER=openai_compatible`):
   `OpenAICompatibleAdapter` speaks OpenAI Chat Completions

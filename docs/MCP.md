@@ -934,6 +934,10 @@ purpose — a single local user should never notice them.
 | `MCP_TOOL_CALLS_PER_HOUR_PER_USER` | 600 | per user, per UTC hour |
 | `MCP_TOOL_CALLS_PER_HOUR_PER_PROJECT` | 1200 | per project, per UTC hour |
 | `MCP_PROVIDER_TOKENS_PER_DAY_PER_PROJECT` | 0 (off) | per project, per UTC day |
+| `MCP_PROVIDER_DAILY_BUDGETS_JSON` | `""` (off) | per provider, per UTC day (`tokens` and/or `cost_usd`) |
+| `MCP_PROVIDER_RATE_LIMITS_JSON` | `""` (off) | per provider (+ per project) token bucket |
+| `PROVIDER_RATE_LIMIT_MAX_WAIT_SECONDS` | 30.0 | longest a call waits for a bucket token |
+| `PROVIDER_PRICING_FILE` | bundled table | price table override (same schema) |
 
 - Tool-call limit: Redis fixed-window counter
   (`SET NX EX` + `INCR`, key
@@ -955,9 +959,23 @@ purpose — a single local user should never notice them.
   is never called** — the check runs before adapter resolution,
   so an over-budget project is refused even with no provider
   configured. The breach is audited (`RATE_LIMITED`, scope
-  `project_tokens`). There is deliberately **no currency cost
-  accounting** in this step — tokens only; no REST quota endpoint
-  and no UI.
+  `project_tokens`).
+- **Currency cost accounting (Fase 4, R3.3 — the "no cost
+  accounting" line above is superseded).** Every provider call
+  also records `cost_usd` (from the versioned price table
+  `app/infra/providers/pricing.json`; unpriced models record
+  `NULL`, never an invented price) plus per-provider token and
+  cost budgets (`MCP_PROVIDER_DAILY_BUDGETS_JSON`), 80%/100%
+  alerts (table `cost_alerts` + `COST_ALERT` audit event), and two
+  read tools `get_cost_report` / `list_cost_alerts` (68 tools
+  total). Full operator doc: `docs/COST_AND_RATE_LIMITS.md`.
+- **Shared provider rate limit (Fase 4, R1.7).** A Redis token
+  bucket shared across processes paces provider calls
+  (`MCP_PROVIDER_RATE_LIMITS_JSON`); a 429 from the provider is
+  honoured with `Retry-After` (capped 60 s) or exponential
+  backoff (0.5 s doubling, capped 30 s). The bucket fails open
+  without Redis; the Postgres budgets above are the hard stop.
+  Full doc: `docs/COST_AND_RATE_LIMITS.md`.
 
 **P5 — health, metrics, logs.** The release checklist can prove
 the MCP service is up and what it did from these alone:

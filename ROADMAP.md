@@ -93,8 +93,23 @@ Goal: the worker runs unattended, safely, under load.
   runs `reconcile_stale_running` (apply) + promotes due retries; a failed
   sweep is logged, never crashes the worker. Tests: 4 service unit +
   wiring tests (full suite: 354 passed, 1 skipped, 0 failed; live smoke `gde-r1-6-r1-8-live-smoke.py`: 13/13 passed).
-- **R1.7 Shared rate-limit store.** Redis-backed token bucket shared
-  across processes; per-provider budgets; 429 handling with backoff.
+- **R1.7 Shared rate-limit store.** *(Done — Fase 4, PR pending)*
+  Redis-backed token bucket shared across processes
+  (`app/core/provider_rate_limit.py`: one HASH per provider bucket +
+  one per-project bucket; WATCH/MULTI optimistic transaction, no
+  Lua; fail-open without Redis, the Postgres budgets are the
+  fail-closed backstop); per-provider budgets (see R3.3);
+  429 handling with backoff (`Retry-After` wins, capped 60 s, else
+  exponential 0.5 s doubling capped 30 s; both adapters map 429 →
+  status 429 + `retry_after_seconds`). The bucket is consulted in
+  `_call_provider_with_retry` before each attempt and in the
+  provider semantic-review path; a bucket that stays empty past
+  `PROVIDER_RATE_LIMIT_MAX_WAIT_SECONDS` (default 30 s) raises a
+  transient `provider_rate_limited` error. Tests:
+  `tests/test_fase4_rate_limit.py` (22 tests) + live smoke
+  `~/workspace/gde-smoke/gde-fase4-live-smoke.py` (21/21; two
+  independent Redis clients share one bucket). Docs:
+  `docs/COST_AND_RATE_LIMITS.md`.
 - **R1.8 Bulk job operations.** *(Done — Draft PR #23, wired)* Pause/resume/cancel across a project's
   jobs in one audited action. Wired: `bulk_job_action` MCP tool (53 tools
   total, 35 write) — terminal jobs never mutated, other projects never
@@ -197,9 +212,22 @@ Goal: the system deploys, monitors, and recovers itself.
 - **R3.2 Health, metrics, logs.** `/health` per service, Prometheus
   metrics (jobs, retries, dead-letters, provider latency/cost),
   structured JSON logs.
-- **R3.3 Cost tracking.** Per-call token + cost accounting, per-project
-  budgets, alerts at 80%/100%, hard stop at budget. Never a silent
-  overspend.
+- **R3.3 Cost tracking.** *(Done — Fase 4, PR pending)* Per-call
+  token + cost accounting (`provider_usage.cost_usd` /
+  `pricing_version`, migration `0a27331ba8b6`), per-project token
+  budget + per-provider token/cost budgets (env JSON, fail-closed,
+  hard stop before the provider is called), alerts at 80%/100%
+  (one row in `cost_alerts` + one `COST_ALERT` audit event per
+  threshold per UTC day per budget; no other channel), and a
+  per-project cost report (`get_cost_report` + `list_cost_alerts`
+  MCP tools, read, 68 tools total). Prices live in the versioned
+  table `app/infra/providers/pricing.json` (2026-12-02 snapshot of
+  vendor list prices; unpriced models record `cost_usd NULL`, never
+  an invented price). Never a silent overspend. Tests:
+  `tests/test_fase4_cost_tracking.py` (25 tests) + live smoke
+  `~/workspace/gde-smoke/gde-fase4-live-smoke.py` (21/21; two stub
+  calls = $0.040000, the third refused on the provider cost
+  budget). Docs: `docs/COST_AND_RATE_LIMITS.md`.
 - **R3.4 Backup & restore.** Scheduled `pg_dump` + storage snapshots; a
   documented restore procedure; a restore drill (restore to a scratch
   DB and verify) as part of the release checklist.

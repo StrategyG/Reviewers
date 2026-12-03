@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import uuid
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, func
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, Numeric, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -42,8 +42,15 @@ class ProviderUsage(Base):
     prompt_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     completion_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     total_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    # Fase 4 (R3.3): USD cost of this call from the price table
+    # (NULL = provider/model unpriced — never an invented price) and
+    # the price-table version the cost was computed against, so a
+    # later reader can reproduce or correct the figure.
+    cost_usd: Mapped[object | None] = mapped_column(Numeric(12, 6), nullable=True)
+    pricing_version: Mapped[str | None] = mapped_column(String(50), nullable=True)
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
         Index("ix_provider_usage_project_created", "project_id", "created_at"),
+        Index("ix_provider_usage_provider_created", "provider_name", "created_at"),
     )
