@@ -131,17 +131,28 @@ do_test_restore() {
     echo "Verifying checksum of $file ..."
     (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$file").sha256")
     echo "Restoring into scratch database '$RESTORE_DB' ..."
-    # CREATE/DROP DATABASE needs a superuser; the app role (gde_app)
-    # cannot create databases. The scratch DB is created owned by the
-    # app role.
-    sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
-        -c "DROP DATABASE IF EXISTS $RESTORE_DB" \
-        -c "CREATE DATABASE $RESTORE_DB OWNER $DB_USER" >/dev/null
-    # Restore as the postgres superuser: the dump contains ALTER
-    # DEFAULT PRIVILEGES / GRANT statements owned by the postgres role,
-    # which the app role cannot replay. Object ownership is preserved
-    # by the dump's OWNER TO statements.
-    gunzip -c "$file" | sudo -u postgres psql -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -q
+    # CREATE/DROP DATABASE needs a privileged role. Prefer the
+    # DATABASE_URL connection (host/port/user from .env) so the drill
+    # also works against Docker/remote PostgreSQL; fall back to the
+    # local `sudo -u postgres` socket path for bare-metal installs
+    # where the app role (gde_app) cannot create databases.
+    if psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
+            -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS $RESTORE_DB" \
+            -c "CREATE DATABASE $RESTORE_DB OWNER $DB_USER" >/dev/null 2>&1; then
+        gunzip -c "$file" | psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" \
+            -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -q
+        ADMIN_VIA="url"
+    else
+        sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE IF EXISTS $RESTORE_DB" \
+            -c "CREATE DATABASE $RESTORE_DB OWNER $DB_USER" >/dev/null
+        # Restore as the postgres superuser: the dump contains ALTER
+        # DEFAULT PRIVILEGES / GRANT statements owned by the postgres
+        # role, which the app role cannot replay.
+        gunzip -c "$file" | sudo -u postgres psql -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -q
+        ADMIN_VIA="sudo"
+    fi
     echo "Restore OK. Verifying scratch database ..."
     psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$RESTORE_DB" -v ON_ERROR_STOP=1 -tAc "
         SELECT 'tables=' || count(*) FROM information_schema.tables
@@ -175,8 +186,13 @@ do_test_restore() {
         echo "WARNING: no matching storage snapshot $storage_file — DB backup predates P8 storage snapshots" >&2
     fi
     echo "Dropping scratch database '$RESTORE_DB' ..."
-    sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
-        -c "DROP DATABASE $RESTORE_DB" >/dev/null
+    if [ "${ADMIN_VIA:-sudo}" = "url" ]; then
+        psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d postgres \
+            -v ON_ERROR_STOP=1 -c "DROP DATABASE $RESTORE_DB" >/dev/null
+    else
+        sudo -u postgres psql -d postgres -v ON_ERROR_STOP=1 \
+            -c "DROP DATABASE $RESTORE_DB" >/dev/null
+    fi
     echo "Restore test PASSED: $file restores cleanly and verifies."
 }
 

@@ -1,0 +1,13 @@
+# Daily backup at 02:30 local time; Persistent=true runs a missed
+# backup at next boot. Retention (last 7 pairs) is enforced by
+# scripts/backup_db.sh itself.
+[Unit]
+Description=Daily Generative Document Engine backup
+
+[Timer]
+OnCalendar=*-*-* 02:30:00
+Persistent=true
+Unit=gde-backup.service
+
+[Install]
+WantedBy=timers.target

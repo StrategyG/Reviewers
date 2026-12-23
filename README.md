@@ -18,6 +18,33 @@ downstream human or generative workflows.
 **Scope boundary (spec §2):** text documents only. No image/audio/video/
 3D generation, no downstream production execution, no automatic approval.
 
+## Deployment status (honest)
+
+- **Stack:** FastAPI + PostgreSQL 16 + Redis 7 (queue wake-up only) +
+  batch worker; MCP over streamable HTTP (`/mcp`) and stdio. Frontend
+  is a Phase 0 placeholder (opt-in Compose profile), not a production UI.
+- **Deploy path:** `docker compose up -d --build` (api + worker +
+  postgres + redis, healthchecks, self-migrating entrypoint) or the
+  bare-metal path — both in `docs/RUNBOOK.md`, including backup,
+  restore drill, and rollback (§3–§4, §7).
+- **Secrets:** production (`APP_ENV=production`) fail-fasts on the
+  shipped default signing secret or one shorter than 32 characters.
+  Compose database/dev-secret defaults are loopback-dev only; set real
+  values before any non-loopback deployment (see `SECURITY.md`).
+- **MCP tool versioning (P7):** implemented — every tool carries
+  `meta.tool_version`/`status`, registry in `app/mcp/tool_versions.py`,
+  policy in `docs/MCP_TOOL_VERSIONS.md`. Pinning is client-side; the
+  MCP protocol has no server-side version negotiation.
+- **Scheduled backup:** `scripts/backup_db.sh` (DB + storage, checksums,
+  keeps last 7 pairs) plus ready-to-install units in `deploy/`
+  (systemd timer or cron example). Scheduling is an operator install
+  step, not active by default.
+- **Live AI provider: NOT VERIFIED.** Adapters for Gemini and
+  OpenAI-compatible providers exist; without a configured key,
+  generation fails with `provider_not_configured` (never mock content).
+  A live provider run requires the operator's own key and is a
+  separate verification gate.
+
 ## Stack
 
 | Layer | Choice | Why |

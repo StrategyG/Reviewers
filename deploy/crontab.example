@@ -1,0 +1,4 @@
+# Alternative to the systemd timer: daily GDE backup via cron.
+# Install with `crontab -e` on the deployment host; adjust the path.
+# Retention (last 7 backup pairs) is enforced by the script itself.
+30 2 * * * cd /opt/generative-document-engine && scripts/backup_db.sh >> backups/backup.log 2>&1

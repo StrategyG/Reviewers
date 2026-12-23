@@ -1,0 +1,12 @@
+# Scheduled GDE backup (systemd). Install:
+#   sudo cp deploy/gde-backup.{service,timer} /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now gde-backup.timer
+# Adjust WorkingDirectory/User to the deployment checkout first.
+[Unit]
+Description=Generative Document Engine database + storage backup
+After=network.target postgresql.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/generative-document-engine
+ExecStart=/opt/generative-document-engine/scripts/backup_db.sh
